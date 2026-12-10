@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+.worktrees/
+webui/node_modules/
+webui/dist/

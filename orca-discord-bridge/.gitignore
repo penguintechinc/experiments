@@ -1,0 +1,9 @@
+/target
+Cargo.lock
+.env
+.env.*
+*.key
+*.pem
+credentials.json
+secrets/
+.worktrees/

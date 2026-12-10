@@ -1,0 +1,6 @@
+{
+  "name": "agentic-kanban-panel",
+  "version": "0.1.0",
+  "description": "Right-side Kanban board panel for cross-provider AI agent collaboration",
+  "types": "./types/index.d.ts"
+}

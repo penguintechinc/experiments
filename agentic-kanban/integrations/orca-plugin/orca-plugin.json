@@ -1,0 +1,44 @@
+{
+  "manifestVersion": 2,
+  "id": "agentic-kanban",
+  "name": "Agentic Kanban",
+  "version": "0.1.0",
+  "description": "Agentic Kanban board panel and server launcher for Orca IDE.",
+  "engines": {
+    "orca": ">=1.4.246"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "agentic-kanban",
+        "title": "Agentic Kanban",
+        "icon": "layers",
+        "entry": "panel/index.html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "agentic-kanban.start-server",
+        "title": "Agentic Kanban: Start Server"
+      },
+      {
+        "id": "agentic-kanban.status",
+        "title": "Agentic Kanban: Server Status"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "terminal:send"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}

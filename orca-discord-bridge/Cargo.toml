@@ -1,0 +1,17 @@
+[package]
+name = "orca-discord-bridge"
+version = "0.1.0"
+edition = "2024"
+description = "Discord Rich Presence and bot bridge for local Orca bots"
+license = "AGPL-3.0-only"
+
+[dependencies]
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

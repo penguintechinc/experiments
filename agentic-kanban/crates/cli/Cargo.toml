@@ -1,0 +1,21 @@
+[package]
+name = "agentic-kanban"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "agentic-kanban"
+path = "src/main.rs"
+
+[dependencies]
+agentic-kanban-db = { path = "../db" }
+agentic-kanban-mcp = { path = "../mcp" }
+agentic-kanban-server = { path = "../server" }
+agentic-kanban-sync = { path = "../sync" }
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

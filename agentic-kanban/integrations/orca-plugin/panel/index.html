@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Agentic Kanban</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        font: 13px/1.4 system-ui, -apple-system, sans-serif;
+        color: var(--orca-foreground, #e5e7eb);
+        background: var(--orca-background, #111827);
+      }
+      .shell {
+        display: flex;
+        flex-direction: column;
+        width: 100%;
+        height: 100%;
+      }
+      .toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 10px;
+        border-bottom: 1px solid var(--orca-border, rgba(255, 255, 255, 0.12));
+        flex-shrink: 0;
+      }
+      .status {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+      .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #9ca3af;
+        flex-shrink: 0;
+      }
+      .dot.online {
+        background: #22c55e;
+      }
+      .dot.offline {
+        background: #f59e0b;
+      }
+      .url {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px;
+        opacity: 0.85;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+      button {
+        appearance: none;
+        border: 1px solid var(--orca-border, rgba(255, 255, 255, 0.18));
+        background: transparent;
+        color: inherit;
+        border-radius: 5px;
+        padding: 4px 8px;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      button:hover:not(:disabled) {
+        background: rgba(255, 255, 255, 0.08);
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      button.primary {
+        background: #2563eb;
+        border-color: #2563eb;
+        color: #ffffff;
+      }
+      button.primary:hover:not(:disabled) {
+        background: #1d4ed8;
+      }
+      .content {
+        position: relative;
+        flex: 1;
+        min-height: 0;
+      }
+      iframe {
+        width: 100%;
+        height: 100%;
+        border: 0;
+        display: none;
+        background: var(--orca-background, #111827);
+      }
+      iframe.visible {
+        display: block;
+      }
+      .empty {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+        height: 100%;
+        padding: 24px;
+        gap: 10px;
+      }
+      .empty h2 {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 600;
+      }
+      .empty p {
+        margin: 0;
+        max-width: 340px;
+        opacity: 0.8;
+      }
+      .hidden {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <div class="toolbar">
+        <div class="status">
+          <span id="dot" class="dot"></span>
+          <span id="url" class="url">http://127.0.0.1:3847</span>
+        </div>
+        <div class="actions">
+          <button id="start-btn" class="primary hidden" type="button">Start Server</button>
+          <button id="reload-btn" type="button">Reload</button>
+          <button id="open-btn" type="button">Open External</button>
+        </div>
+      </div>
+      <div class="content">
+        <iframe id="kanban-frame" title="Agentic Kanban"></iframe>
+        <div id="offline-view" class="empty">
+          <h2>Agentic Kanban server is not running</h2>
+          <p id="status-msg">
+            Checking connection to Agentic Kanban…
+          </p>
+          <button id="empty-start-btn" class="primary" type="button">
+            Start agentic-kanban serve
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      const dot = document.getElementById('dot')
+      const urlEl = document.getElementById('url')
+      const frame = document.getElementById('kanban-frame')
+      const offlineView = document.getElementById('offline-view')
+      const statusMsg = document.getElementById('status-msg')
+      const startBtn = document.getElementById('start-btn')
+      const emptyStartBtn = document.getElementById('empty-start-btn')
+      const reloadBtn = document.getElementById('reload-btn')
+      const openBtn = document.getElementById('open-btn')
+
+      let currentUrl = 'http://127.0.0.1:3847'
+
+      function setUi(url, running, message) {
+        currentUrl = url
+        urlEl.textContent = url
+        dot.className = 'dot ' + (running ? 'online' : 'offline')
+        if (running) {
+          if (frame.src !== url && frame.src !== url + '/') {
+            frame.src = url
+          }
+          frame.classList.add('visible')
+          offlineView.classList.add('hidden')
+          startBtn.classList.add('hidden')
+        } else {
+          frame.classList.remove('visible')
+          offlineView.classList.remove('hidden')
+          startBtn.classList.remove('hidden')
+          statusMsg.textContent =
+            message || `Could not reach ${url}. Start the local server or set AGENTIC_KANBAN_URL.`
+        }
+      }
+
+      async function refresh() {
+        reloadBtn.disabled = true
+        try {
+          const cfg = await orca.plugin.request('getConfig')
+          setUi(cfg.url, Boolean(cfg.running))
+        } catch (err) {
+          setUi(currentUrl, false, err?.message || String(err))
+        } finally {
+          reloadBtn.disabled = false
+        }
+      }
+
+      async function startServer() {
+        startBtn.disabled = true
+        emptyStartBtn.disabled = true
+        statusMsg.textContent = 'Starting agentic-kanban serve…'
+        try {
+          const res = await orca.plugin.request('startServer')
+          setUi(res.url || currentUrl, Boolean(res.running), res.message)
+        } catch (err) {
+          setUi(currentUrl, false, err?.message || String(err))
+        } finally {
+          startBtn.disabled = false
+          emptyStartBtn.disabled = false
+        }
+      }
+
+      startBtn.addEventListener('click', () => void startServer())
+      emptyStartBtn.addEventListener('click', () => void startServer())
+      reloadBtn.addEventListener('click', () => {
+        if (frame.classList.contains('visible')) {
+          frame.src = currentUrl
+        }
+        void refresh()
+      })
+      openBtn.addEventListener('click', () => {
+        if (orca.shell?.openExternal) {
+          void orca.shell.openExternal(currentUrl)
+        }
+      })
+
+      void refresh()
+    </script>
+  </body>
+</html>

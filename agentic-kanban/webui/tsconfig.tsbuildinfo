@@ -1,0 +1,1 @@
+{"root":["./src/App.test.tsx","./src/App.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/components/AgentBadge.tsx","./src/components/Header.tsx","./src/components/KanbanColumn.tsx","./src/components/NewBoardModal.tsx","./src/components/NewTaskModal.tsx","./src/components/PriorityPill.tsx","./src/components/TaskDrawer.tsx","./src/test/setup.ts"],"version":"5.9.3"}
