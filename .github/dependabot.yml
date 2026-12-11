@@ -1,0 +1,80 @@
+version: 2
+updates:
+  - package-ecosystem: "npm"
+    directories:
+      - "**/*"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 1
+    groups:
+      all-npm-updates:
+        applies-to: version-updates
+        patterns:
+          - "*"
+      all-npm-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+
+  - package-ecosystem: "cargo"
+    directories:
+      - "**/*"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 1
+    groups:
+      all-cargo-updates:
+        applies-to: version-updates
+        patterns:
+          - "*"
+      all-cargo-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+
+  - package-ecosystem: "pip"
+    directories:
+      - "**/*"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 1
+    groups:
+      all-pip-updates:
+        applies-to: version-updates
+        patterns:
+          - "*"
+      all-pip-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+
+  - package-ecosystem: "gomod"
+    directories:
+      - "**/*"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 1
+    groups:
+      all-gomod-updates:
+        applies-to: version-updates
+        patterns:
+          - "*"
+      all-gomod-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 1
+    groups:
+      all-actions-updates:
+        applies-to: version-updates
+        patterns:
+          - "*"
+      all-actions-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
