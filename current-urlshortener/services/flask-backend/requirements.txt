@@ -18,15 +18,15 @@ pydantic==2.10.0
 email-validator==2.2.0
 
 # JWT
-PyJWT==2.10.1
+PyJWT==2.15.0
 
 # Cryptography
 bcrypt==4.2.1
 argon2-cffi==23.1.0
-cryptography==44.0.0
+cryptography==50.0.0
 
 # Security utilities
-bleach==6.2.0
+bleach==6.4.0
 redis==5.2.0
 
 # ASGI Server
@@ -42,9 +42,9 @@ prometheus-client==0.21.1
 httpx==0.28.1
 
 # Development
-pytest==8.3.4
+pytest==9.0.3
 pytest-cov==6.0.0
 pytest-asyncio==0.25.0
-black==24.10.0
+black==26.10.1
 flake8==7.1.1
 mypy==1.14.0
