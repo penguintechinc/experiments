@@ -1,0 +1,16 @@
+network:
+  version: 2
+  ethernets:
+    private0:
+      match:
+        name: "en*"
+      dhcp4: __AA_DHCP4__
+      dhcp6: false
+      addresses:
+        - "__AA_PRIVATE_CIDR__"
+      routes:
+        - to: default
+          via: "__AA_GATEWAY__"
+      nameservers:
+        addresses:
+          - "__AA_DNS__"

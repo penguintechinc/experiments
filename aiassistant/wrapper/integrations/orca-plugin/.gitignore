@@ -1,0 +1,3 @@
+# Orca temp files
+.orca/
+node_modules/

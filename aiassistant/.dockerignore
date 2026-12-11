@@ -1,0 +1,16 @@
+.git
+.worktrees
+target
+**/node_modules
+webui/dist
+.env*
+*.key
+*.pem
+credentials.json
+secrets
+.TODO
+.PLAN
+deploy/vmm
+*.qcow2
+*.img
+*.iso

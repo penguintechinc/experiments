@@ -1,0 +1,29 @@
+# Rust build artifacts (never ignore Cargo.lock)
+target/
+**/*.rs.bk
+
+# Worktrees & multi-agent coordination state
+.worktrees/
+.TODO
+.PLAN
+
+# Secrets & environment files
+.env
+.env.*
+*.key
+*.pem
+credentials.json
+secrets/
+
+# WebUI build outputs & dependencies
+webui/node_modules/
+webui/dist/
+
+# VMM working artifacts & disk images
+deploy/vmm/.work/
+*.qcow2
+*.img
+*.iso
+
+# OS / editor artifacts
+.DS_Store

@@ -1,0 +1,10 @@
+{
+  "name": "agentic-assistant",
+  "version": "0.1.0",
+  "description": "Cross-harness Executive Assistant (EA), TPM/Kanban, and hybrid Dev code-graph sidecar plugin (replaces agentic-kanban)",
+  "author": {
+    "name": "Penguin Tech Inc",
+    "url": "https://penguintech.io"
+  },
+  "license": "GPL-2.0-only"
+}

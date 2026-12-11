@@ -1,0 +1,90 @@
+# STATEFUL EXCEPTION (approved): local pgvector backing store for agentic-assistant
+
+services:
+  pgvector:
+    image: pgvector/pgvector:pg17-bookworm@sha256:dd467f03ca5c5581222490e5217e48a262864ccb659be559f8491bbafdc97da0
+    user: "999:999"
+    environment:
+      PGDATA: /var/lib/postgresql/data/pgdata
+      POSTGRES_DB: ${AA_PG_DB:-agentic_assistant}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set (run ./scripts/setup-db.sh)}
+      AA_MIGRATE_PASSWORD: ${AA_MIGRATE_PASSWORD:?AA_MIGRATE_PASSWORD must be set (run ./scripts/setup-db.sh)}
+      AA_APP_PASSWORD: ${AA_APP_PASSWORD:?AA_APP_PASSWORD must be set (run ./scripts/setup-db.sh)}
+    ports:
+      - "127.0.0.1:${AA_PG_PORT:-5433}:5432"
+    volumes:
+      - aa-pgvector-data:/var/lib/postgresql/data
+      - ./initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d agentic_assistant"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  aa-server:
+    profiles: ["appliance"]
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.server
+    image: agentic-assistant-server:local
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set (run ./scripts/setup-db.sh)}
+      AA_GRPC_ADDR: 0.0.0.0:50055
+      AA_HTTP_ADDR: 0.0.0.0:3847
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+      OTEL_EXPORTER_OTLP_PROTOCOL: ${OTEL_EXPORTER_OTLP_PROTOCOL:-grpc}
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-aa-server}
+      RUST_LOG: ${RUST_LOG:-info}
+    ports:
+      - "127.0.0.1:50055:50055"
+      - "127.0.0.1:3847:3847"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/aa-server", "healthcheck"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    depends_on:
+      pgvector:
+        condition: service_healthy
+
+  aa-distiller:
+    profiles: ["appliance"]
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.server
+    image: agentic-assistant-server:local
+    user: "10001:10001"
+    entrypoint: ["/usr/local/bin/supercronic"]
+    command: ["/etc/agentic-assistant/crontab"]
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set (run ./scripts/setup-db.sh)}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+      OTEL_EXPORTER_OTLP_PROTOCOL: ${OTEL_EXPORTER_OTLP_PROTOCOL:-grpc}
+      OTEL_SERVICE_NAME: ${OTEL_DISTILLER_SERVICE_NAME:-aa-distiller}
+      RUST_LOG: ${RUST_LOG:-info}
+    depends_on:
+      pgvector:
+        condition: service_healthy
+      aa-server:
+        condition: service_healthy
+
+volumes:
+  aa-pgvector-data: {}

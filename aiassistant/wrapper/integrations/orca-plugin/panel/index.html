@@ -1,0 +1,2984 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Agentic Assistant (EA + TPM)</title>
+    <style>
+      :root {
+        --aa-bg: var(--orca-background, #111827);
+        --aa-fg: var(--orca-foreground, #e5e7eb);
+        --aa-border: var(--orca-border, rgba(148, 163, 184, 0.22));
+        --aa-surface: color-mix(in srgb, var(--aa-fg) 3.5%, var(--aa-bg));
+        --aa-elevated: color-mix(in srgb, var(--aa-fg) 6.5%, var(--aa-bg));
+        --aa-card: color-mix(in srgb, var(--aa-fg) 5%, var(--aa-bg));
+        --aa-card-hover: color-mix(in srgb, var(--aa-fg) 9%, var(--aa-bg));
+        --aa-input: color-mix(in srgb, var(--aa-fg) 3%, var(--aa-bg));
+        --aa-muted: color-mix(in srgb, var(--aa-fg) 62%, var(--aa-bg));
+        --aa-subtle: color-mix(in srgb, var(--aa-fg) 42%, var(--aa-bg));
+        --aa-accent: #3b82f6;
+        --aa-accent-hover: #2563eb;
+        --aa-success: #22c55e;
+        --aa-warning: #f59e0b;
+        --aa-danger: #ef4444;
+        --aa-cyan: #06b6d4;
+        --aa-purple: #a855f7;
+      }
+
+      html.light {
+        --aa-surface: color-mix(in srgb, var(--aa-fg) 3%, var(--aa-bg));
+        --aa-elevated: color-mix(in srgb, var(--aa-fg) 6%, var(--aa-bg));
+        --aa-card: #ffffff;
+        --aa-card-hover: color-mix(in srgb, var(--aa-fg) 4%, var(--aa-bg));
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        font: 12.5px/1.4 system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        color: var(--aa-fg);
+        background: var(--aa-bg);
+      }
+
+      button,
+      input,
+      select,
+      textarea {
+        font: inherit;
+        color: inherit;
+      }
+
+      .shell {
+        display: flex;
+        flex-direction: column;
+        width: 100%;
+        height: 100%;
+        min-width: 0;
+      }
+
+      /* Top Toolbar */
+      .toolbar {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 7px 10px;
+        border-bottom: 1px solid var(--aa-border);
+        background: var(--aa-surface);
+        flex-shrink: 0;
+      }
+
+      .toolbar-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        flex-wrap: wrap;
+        min-width: 0;
+      }
+
+      .toolbar-group {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        flex-wrap: wrap;
+        min-width: 0;
+      }
+
+      .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #9ca3af;
+        flex-shrink: 0;
+      }
+
+      .dot.online {
+        background: var(--aa-success);
+        box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.2);
+      }
+
+      .dot.offline {
+        background: var(--aa-warning);
+      }
+
+      .select-compact,
+      .input,
+      .textarea {
+        border: 1px solid var(--aa-border);
+        border-radius: 5px;
+        background: var(--aa-input);
+        color: var(--aa-fg);
+        padding: 3px 7px;
+        font-size: 12px;
+        outline: none;
+      }
+
+      .select-compact:focus,
+      .input:focus,
+      .textarea:focus {
+        border-color: var(--aa-accent);
+      }
+
+      .select-compact {
+        max-width: 185px;
+        text-overflow: ellipsis;
+      }
+
+      .branch-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 6px;
+        border-radius: 4px;
+        border: 1px solid rgba(59, 130, 246, 0.35);
+        background: rgba(59, 130, 246, 0.12);
+        color: #93c5fd;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        max-width: 150px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      html.light .branch-badge {
+        color: #1d4ed8;
+      }
+
+      .url {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        color: var(--aa-muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 165px;
+      }
+
+      .pill {
+        border: 1px solid var(--aa-border);
+        border-radius: 4px;
+        padding: 2px 6px;
+        font-size: 11px;
+        font-weight: 600;
+        cursor: pointer;
+        background: var(--aa-elevated);
+        color: var(--aa-muted);
+        white-space: nowrap;
+      }
+
+      .pill.on {
+        border-color: rgba(34, 197, 94, 0.45);
+        color: #4ade80;
+        background: rgba(34, 197, 94, 0.12);
+      }
+
+      html.light .pill.on {
+        color: #15803d;
+      }
+
+      .pill.edge-on {
+        border-color: rgba(6, 182, 212, 0.45);
+        color: #22d3ee;
+        background: rgba(6, 182, 212, 0.1);
+        cursor: default;
+      }
+
+      html.light .pill.edge-on {
+        color: #0e7490;
+      }
+
+      button {
+        appearance: none;
+        border: 1px solid var(--aa-border);
+        background: var(--aa-elevated);
+        color: var(--aa-fg);
+        border-radius: 5px;
+        padding: 3px 8px;
+        font-size: 11.5px;
+        font-weight: 500;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+
+      button:hover:not(:disabled) {
+        background: var(--aa-card-hover);
+      }
+
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+
+      button.primary {
+        background: var(--aa-accent);
+        border-color: var(--aa-accent);
+        color: #ffffff;
+      }
+
+      button.primary:hover:not(:disabled) {
+        background: var(--aa-accent-hover);
+      }
+
+      button.danger {
+        border-color: rgba(239, 68, 68, 0.45);
+        color: #f87171;
+        background: rgba(239, 68, 68, 0.1);
+      }
+
+      button.danger:hover:not(:disabled) {
+        background: rgba(239, 68, 68, 0.2);
+      }
+
+      button.btn-sm {
+        padding: 2px 6px;
+        font-size: 11px;
+      }
+
+      /* Sub-tabs */
+      .tabs-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding: 5px 10px 0;
+        border-bottom: 1px solid var(--aa-border);
+        background: var(--aa-surface);
+        flex-shrink: 0;
+        overflow-x: auto;
+      }
+
+      .tabs-list {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+      }
+
+      .tab-btn {
+        border: 0;
+        border-bottom: 2px solid transparent;
+        border-radius: 5px 5px 0 0;
+        background: transparent;
+        color: var(--aa-muted);
+        padding: 5px 9px;
+        font-size: 12px;
+        font-weight: 600;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
+
+      .tab-btn:hover {
+        color: var(--aa-fg);
+        background: var(--aa-elevated);
+      }
+
+      .tab-btn.active {
+        color: var(--aa-fg);
+        border-bottom-color: var(--aa-accent);
+        background: var(--aa-bg);
+      }
+
+      .tab-badge {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 10px;
+        padding: 0 5px;
+        border-radius: 999px;
+        background: var(--aa-elevated);
+        border: 1px solid var(--aa-border);
+        color: var(--aa-muted);
+      }
+
+      .tab-btn.active .tab-badge {
+        border-color: rgba(59, 130, 246, 0.4);
+        color: #93c5fd;
+        background: rgba(59, 130, 246, 0.14);
+      }
+
+      html.light .tab-btn.active .tab-badge {
+        color: #1d4ed8;
+      }
+
+      /* Banner */
+      .banner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 5px 10px;
+        font-size: 11.5px;
+        border-bottom: 1px solid var(--aa-border);
+        flex-shrink: 0;
+      }
+
+      .banner.info {
+        background: rgba(59, 130, 246, 0.12);
+        color: #93c5fd;
+      }
+
+      .banner.success {
+        background: rgba(34, 197, 94, 0.12);
+        color: #86efac;
+      }
+
+      .banner.error {
+        background: rgba(239, 68, 68, 0.14);
+        color: #fca5a5;
+      }
+
+      html.light .banner.info {
+        color: #1d4ed8;
+      }
+      html.light .banner.success {
+        color: #15803d;
+      }
+      html.light .banner.error {
+        color: #b91c1c;
+      }
+
+      .content {
+        position: relative;
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+
+      .view {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+
+      .hidden {
+        display: none !important;
+      }
+
+      /* Kanban Filter Bar */
+      .filter-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding: 6px 10px;
+        border-bottom: 1px solid var(--aa-border);
+        flex-wrap: wrap;
+        flex-shrink: 0;
+      }
+
+      .filter-pills {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex-wrap: wrap;
+      }
+
+      .filter-pill {
+        border: 1px solid var(--aa-border);
+        background: transparent;
+        color: var(--aa-muted);
+        border-radius: 999px;
+        padding: 2px 8px;
+        font-size: 11px;
+        font-weight: 500;
+      }
+
+      .filter-pill.active {
+        border-color: var(--aa-accent);
+        background: rgba(59, 130, 246, 0.15);
+        color: var(--aa-fg);
+      }
+
+      /* Kanban Rows (stacked vertically for narrow sidebars) */
+      .board-scroll {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding: 8px 10px;
+        overflow-x: hidden;
+        overflow-y: auto;
+      }
+
+      .board-scroll.single-col {
+        overflow-x: hidden;
+      }
+
+      .k-col {
+        flex: 0 0 auto;
+        width: 100%;
+        min-width: 0;
+        max-width: none;
+        display: flex;
+        flex-direction: column;
+        border: 1px solid var(--aa-border);
+        border-radius: 7px;
+        background: var(--aa-surface);
+        overflow: hidden;
+      }
+
+      .k-col.collapsed .k-col-body {
+        display: none;
+      }
+
+      .k-col.collapsed .k-col-head {
+        border-bottom: none;
+      }
+
+      .k-col-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding: 7px 8px;
+        border-bottom: 1px solid var(--aa-border);
+        background: var(--aa-elevated);
+        flex-shrink: 0;
+      }
+
+      .k-col-title-wrap {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        flex: 1;
+        cursor: pointer;
+        user-select: none;
+      }
+
+      .k-row-chevron {
+        font-size: 10px;
+        color: var(--aa-muted);
+        width: 12px;
+        text-align: center;
+        flex-shrink: 0;
+      }
+
+      .k-col-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        flex-shrink: 0;
+      }
+
+      .k-col-title {
+        font-size: 12px;
+        font-weight: 600;
+        white-space: nowrap;
+      }
+
+      .k-col-count {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 10.5px;
+        padding: 0 5px;
+        border-radius: 999px;
+        background: var(--aa-surface);
+        border: 1px solid var(--aa-border);
+        color: var(--aa-muted);
+      }
+
+      .k-col-body {
+        overflow: visible;
+        padding: 7px;
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+      }
+
+      .col-empty {
+        text-align: left;
+        padding: 7px 9px;
+        color: var(--aa-subtle);
+        font-size: 11.5px;
+        border: 1px dashed var(--aa-border);
+        border-radius: 6px;
+      }
+
+      /* Kanban Card */
+      .k-card {
+        border: 1px solid var(--aa-border);
+        border-left: 3px solid var(--aa-accent);
+        border-radius: 6px;
+        background: var(--aa-card);
+        padding: 7px 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        cursor: pointer;
+        transition: background 0.12s ease, opacity 0.55s ease, transform 0.55s ease;
+      }
+
+      .k-card:hover {
+        background: var(--aa-card-hover);
+      }
+
+      .k-card.prio-critical,
+      .k-card.prio-urgent {
+        border-left-color: var(--aa-danger);
+      }
+
+      .k-card.prio-high {
+        border-left-color: #f97316;
+      }
+
+      .k-card.prio-medium {
+        border-left-color: var(--aa-accent);
+      }
+
+      .k-card.prio-low {
+        border-left-color: #6b7280;
+      }
+
+      .k-card.aging-off {
+        opacity: 0.16;
+        transform: scale(0.97);
+      }
+
+      .k-card-top {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 6px;
+      }
+
+      .k-card-title {
+        font-size: 12.5px;
+        font-weight: 600;
+        line-height: 1.3;
+        word-break: break-word;
+      }
+
+      .chip-row {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex-wrap: wrap;
+      }
+
+      .chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        padding: 1px 5px;
+        border-radius: 4px;
+        border: 1px solid var(--aa-border);
+        background: var(--aa-elevated);
+        font-size: 10.5px;
+        color: var(--aa-muted);
+        max-width: 100%;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .chip.mono {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+
+      .chip.assignee {
+        border-color: rgba(168, 85, 247, 0.35);
+        background: rgba(168, 85, 247, 0.12);
+        color: #d8b4fe;
+      }
+
+      html.light .chip.assignee {
+        color: #7e22ce;
+      }
+
+      .chip.plan-badge {
+        border-color: rgba(6, 182, 212, 0.4);
+        background: rgba(6, 182, 212, 0.12);
+        color: #67e8f9;
+      }
+
+      html.light .chip.plan-badge {
+        color: #0e7490;
+      }
+
+      .chip.blocked {
+        border-color: rgba(239, 68, 68, 0.45);
+        background: rgba(239, 68, 68, 0.14);
+        color: #fca5a5;
+      }
+
+      .chip.prio-critical,
+      .chip.prio-urgent {
+        border-color: rgba(239, 68, 68, 0.45);
+        color: #fca5a5;
+        background: rgba(239, 68, 68, 0.14);
+      }
+
+      .chip.prio-high {
+        border-color: rgba(249, 115, 22, 0.45);
+        color: #fdba74;
+        background: rgba(249, 115, 22, 0.14);
+      }
+
+      .done-countdown {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        padding: 1px 6px;
+        border-radius: 999px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 10.5px;
+        font-weight: 600;
+        border: 1px solid rgba(34, 197, 94, 0.45);
+        background: rgba(34, 197, 94, 0.14);
+        color: #86efac;
+        flex-shrink: 0;
+      }
+
+      .done-countdown.urgent {
+        border-color: rgba(245, 158, 11, 0.55);
+        background: rgba(245, 158, 11, 0.16);
+        color: #fde68a;
+      }
+
+      html.light .done-countdown {
+        color: #15803d;
+      }
+
+      html.light .done-countdown.urgent {
+        color: #b45309;
+      }
+
+      .k-card-actions {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 4px;
+        padding-top: 2px;
+        border-top: 1px solid var(--aa-border);
+      }
+
+      .k-card-move {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+      }
+
+      /* Scrollable sub-views (Plan & Handoffs) */
+      .scroll-view {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .section-card {
+        border: 1px solid var(--aa-border);
+        border-radius: 7px;
+        background: var(--aa-surface);
+        padding: 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .section-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .section-title {
+        margin: 0;
+        font-size: 13px;
+        font-weight: 600;
+      }
+
+      .md-preview {
+        font-size: 12.5px;
+        line-height: 1.5;
+        word-break: break-word;
+      }
+
+      .md-preview h1,
+      .md-preview h2,
+      .md-preview h3 {
+        margin: 8px 0 4px;
+        font-size: 13.5px;
+      }
+
+      .md-preview h1 {
+        font-size: 15px;
+      }
+
+      .md-preview p {
+        margin: 4px 0;
+      }
+
+      .md-preview ul {
+        margin: 4px 0;
+        padding-left: 18px;
+      }
+
+      .md-preview pre {
+        margin: 6px 0;
+        padding: 7px;
+        border-radius: 5px;
+        border: 1px solid var(--aa-border);
+        background: var(--aa-bg);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        overflow-x: auto;
+      }
+
+      .md-preview code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        padding: 1px 4px;
+        border-radius: 3px;
+        background: var(--aa-elevated);
+      }
+
+      .md-check {
+        list-style: none;
+        margin-left: -14px;
+      }
+
+      /* Empty / Offline State */
+      .empty {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+        height: 100%;
+        padding: 24px;
+        gap: 10px;
+      }
+
+      .empty h2 {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 600;
+      }
+
+      .empty p {
+        margin: 0;
+        max-width: 380px;
+        color: var(--aa-muted);
+      }
+
+      .error-box {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        color: #fca5a5;
+        background: rgba(239, 68, 68, 0.12);
+        border: 1px solid rgba(239, 68, 68, 0.35);
+        border-radius: 5px;
+        padding: 6px 10px;
+        max-width: 420px;
+        word-break: break-word;
+      }
+
+      /* Modals & Drawer */
+      .backdrop {
+        position: fixed;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.58);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 10px;
+        z-index: 50;
+      }
+
+      .modal {
+        width: 100%;
+        max-width: 540px;
+        max-height: 92vh;
+        display: flex;
+        flex-direction: column;
+        background: var(--aa-bg);
+        border: 1px solid var(--aa-border);
+        border-radius: 8px;
+        overflow: hidden;
+        box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+      }
+
+      .modal-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 11px;
+        border-bottom: 1px solid var(--aa-border);
+        background: var(--aa-surface);
+        flex-shrink: 0;
+      }
+
+      .modal-body {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 10px 11px;
+        display: flex;
+        flex-direction: column;
+        gap: 9px;
+      }
+
+      .modal-foot {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 11px;
+        border-top: 1px solid var(--aa-border);
+        background: var(--aa-surface);
+        flex-shrink: 0;
+      }
+
+      .field {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+
+      .field label {
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--aa-muted);
+      }
+
+      .field-row {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+        gap: 7px;
+      }
+
+      .textarea {
+        resize: vertical;
+        min-height: 58px;
+      }
+
+      .textarea.mono {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11.5px;
+      }
+
+      .notes-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .note-card {
+        border: 1px solid var(--aa-border);
+        border-radius: 5px;
+        background: var(--aa-surface);
+        padding: 6px 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+
+      .note-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 11px;
+        color: var(--aa-muted);
+      }
+
+      .note-body {
+        margin: 0;
+        white-space: pre-wrap;
+        word-break: break-word;
+        font-size: 12px;
+      }
+
+      .pane-card,
+      .handoff-card {
+        border: 1px solid var(--aa-border);
+        border-radius: 6px;
+        background: var(--aa-card);
+        padding: 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <header class="toolbar">
+        <div class="toolbar-row">
+          <div class="toolbar-group">
+            <span id="dot" class="dot"></span>
+            <select id="board-select" class="select-compact" aria-label="Select Board" title="Select Kanban board"></select>
+            <button id="new-board-btn" class="btn-sm" type="button" title="Create New Board">+ Board</button>
+            <span id="branch-badge" class="branch-badge hidden" title="Focused workspace branch"></span>
+          </div>
+          <span id="url" class="url">http://127.0.0.1:3847</span>
+        </div>
+
+        <div class="toolbar-row">
+          <div class="toolbar-group">
+            <button id="ea-pill" class="pill" type="button" title="Toggle EA mode">EA: ?</button>
+            <button id="tpm-pill" class="pill" type="button" title="Toggle TPM mode">TPM: ?</button>
+            <span id="edge-pill" class="pill" title="aa edge UDS status">Edge: ?</span>
+          </div>
+          <div class="toolbar-group">
+            <button id="start-btn" class="primary hidden" type="button">Start Server &amp; Edge</button>
+            <button id="sync-btn" type="button" title="Import .TODO and .PLAN files into DB">Sync .TODO/.PLAN</button>
+            <button id="new-task-btn" class="primary" type="button">+ Task</button>
+            <button id="reload-btn" type="button" title="Reload snapshot">&#8635; Reload</button>
+            <button id="open-btn" type="button" title="Open WebUI externally">WebUI &#8599;</button>
+          </div>
+        </div>
+      </header>
+
+      <nav id="tabs-bar" class="tabs-bar hidden" aria-label="Workspace Views">
+        <div class="tabs-list">
+          <button id="tab-kanban" class="tab-btn active" type="button" data-tab="kanban">
+            Kanban <span id="badge-kanban" class="tab-badge">0</span>
+          </button>
+          <button id="tab-plan" class="tab-btn" type="button" data-tab="plan">
+            Plan (.PLAN) <span id="badge-plan" class="tab-badge">0</span>
+          </button>
+          <button id="tab-handoffs" class="tab-btn" type="button" data-tab="handoffs">
+            Panes &amp; Handoffs <span id="badge-handoffs" class="tab-badge">0</span>
+          </button>
+        </div>
+      </nav>
+
+      <div id="banner" class="banner hidden" role="status">
+        <span id="banner-text"></span>
+        <button id="banner-close" class="btn-sm" type="button" aria-label="Dismiss">&times;</button>
+      </div>
+
+      <main class="content">
+        <!-- Offline View -->
+        <div id="offline-view" class="empty">
+          <h2>Agentic Assistant server is not running</h2>
+          <p id="status-msg">Checking connection to aa-server (127.0.0.1:3847)…</p>
+          <div id="error-box" class="error-box hidden"></div>
+          <button id="empty-start-btn" class="primary" type="button">
+            Start aa-server &amp; aa edge
+          </button>
+        </div>
+
+        <!-- Kanban View -->
+        <section id="view-kanban" class="view hidden" aria-label="Kanban Board">
+          <div class="filter-bar">
+            <div id="col-filter-pills" class="filter-pills">
+              <button class="filter-pill active" type="button" data-col-filter="all">All (0)</button>
+              <button class="filter-pill" type="button" data-col-filter="todo">Todo (0)</button>
+              <button class="filter-pill" type="button" data-col-filter="in_progress">Active (0)</button>
+              <button class="filter-pill" type="button" data-col-filter="review">Review (0)</button>
+              <button class="filter-pill" type="button" data-col-filter="done">Done (0)</button>
+            </div>
+            <select id="assignee-filter" class="select-compact" aria-label="Filter by assignee">
+              <option value="">All agents</option>
+              <option value="claude">@claude</option>
+              <option value="codex">@codex</option>
+              <option value="agy">@agy</option>
+              <option value="opencode">@opencode</option>
+              <option value="orca">@orca</option>
+              <option value="human">@human</option>
+            </select>
+          </div>
+          <div id="kanban-board" class="board-scroll"></div>
+        </section>
+
+        <!-- Plan (.PLAN) View -->
+        <section id="view-plan" class="view hidden" aria-label="Shared Workspace Plan">
+          <div id="plan-scroll" class="scroll-view"></div>
+        </section>
+
+        <!-- Panes & Handoffs View -->
+        <section id="view-handoffs" class="view hidden" aria-label="Live Panes and Handoffs">
+          <div id="handoffs-scroll" class="scroll-view"></div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Task Detail Drawer Modal -->
+    <div id="drawer-backdrop" class="backdrop hidden" role="dialog" aria-modal="true" aria-label="Task Details">
+      <div class="modal">
+        <div class="modal-head">
+          <div class="toolbar-group">
+            <span id="drawer-id-label" class="chip mono">#</span>
+            <span id="drawer-gh-badge" class="chip hidden"></span>
+            <span id="drawer-done-pill" class="done-countdown hidden"></span>
+          </div>
+          <button id="drawer-close-btn" class="btn-sm" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div class="modal-body">
+          <div id="drawer-error" class="banner error hidden"></div>
+          <form id="drawer-form" class="field" style="gap: 8px;">
+            <div class="field">
+              <label for="drawer-title">Title</label>
+              <input id="drawer-title" class="input" required />
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label for="drawer-status">Status</label>
+                <select id="drawer-status" class="input">
+                  <option value="backlog">Backlog</option>
+                  <option value="todo">Todo</option>
+                  <option value="in_progress">In Progress</option>
+                  <option value="blocked">Blocked</option>
+                  <option value="review">Review</option>
+                  <option value="done">Done</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="drawer-priority">Priority</label>
+                <select id="drawer-priority" class="input">
+                  <option value="critical">critical</option>
+                  <option value="high">high</option>
+                  <option value="medium">medium</option>
+                  <option value="low">low</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="drawer-assignee">Assignee</label>
+                <select id="drawer-assignee" class="input">
+                  <option value="unassigned">unassigned</option>
+                  <option value="claude">claude</option>
+                  <option value="codex">codex</option>
+                  <option value="agy">agy</option>
+                  <option value="opencode">opencode</option>
+                  <option value="orca">orca</option>
+                  <option value="human">human</option>
+                </select>
+              </div>
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label for="drawer-branch">Git Branch</label>
+                <input id="drawer-branch" class="input" placeholder="release/v0.1.X" />
+              </div>
+              <div class="field">
+                <label for="drawer-paths">Touched Paths (comma-separated)</label>
+                <input id="drawer-paths" class="input" placeholder="src/worker.ts, panel/index.html" />
+              </div>
+            </div>
+            <div class="field">
+              <label for="drawer-desc">Description</label>
+              <textarea id="drawer-desc" class="textarea" rows="3"></textarea>
+            </div>
+            <div class="field">
+              <label for="drawer-plan">Plan (.PLAN)</label>
+              <textarea id="drawer-plan" class="textarea mono" rows="4"></textarea>
+            </div>
+          </form>
+
+          <div class="section-card">
+            <div class="section-head">
+              <h3 class="section-title">Task Notes (<span id="drawer-notes-count">0</span>)</h3>
+              <button id="drawer-notes-refresh" class="btn-sm" type="button">Refresh</button>
+            </div>
+            <div id="drawer-notes-list" class="notes-list"></div>
+            <form id="note-form" class="field" style="gap: 6px; padding-top: 4px; border-top: 1px solid var(--aa-border);">
+              <div class="field-row">
+                <div class="field">
+                  <label for="note-author">Author</label>
+                  <select id="note-author" class="input">
+                    <option value="orca">orca</option>
+                    <option value="human">human</option>
+                    <option value="claude">claude</option>
+                    <option value="codex">codex</option>
+                    <option value="agy">agy</option>
+                    <option value="opencode">opencode</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="note-kind">Kind</label>
+                  <select id="note-kind" class="input">
+                    <option value="handoff">handoff</option>
+                    <option value="plan">plan</option>
+                    <option value="blocker">blocker</option>
+                    <option value="review">review</option>
+                    <option value="note">note</option>
+                  </select>
+                </div>
+              </div>
+              <textarea id="note-content" class="textarea" rows="2" placeholder="Add handoff note, decision, or blocker…"></textarea>
+              <div style="display: flex; justify-content: flex-end;">
+                <button id="note-submit-btn" class="primary btn-sm" type="submit">Add Note</button>
+              </div>
+            </form>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button id="drawer-delete-btn" class="danger" type="button">Delete Task</button>
+          <div class="toolbar-group">
+            <button id="drawer-cancel-btn" type="button">Close</button>
+            <button id="drawer-save-btn" class="primary" type="submit" form="drawer-form">Save Changes</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- New Task Modal -->
+    <div id="new-task-backdrop" class="backdrop hidden" role="dialog" aria-modal="true" aria-label="New Task">
+      <div class="modal">
+        <div class="modal-head">
+          <strong>New Task</strong>
+          <button id="new-task-close" class="btn-sm" type="button" aria-label="Close">&times;</button>
+        </div>
+        <form id="new-task-form" class="modal-body">
+          <div id="new-task-error" class="banner error hidden"></div>
+          <div class="field">
+            <label for="nt-title">Title</label>
+            <input id="nt-title" class="input" placeholder="e.g. Implement native Orca Kanban panel" required />
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label for="nt-status">Column</label>
+              <select id="nt-status" class="input">
+                <option value="todo">Todo</option>
+                <option value="backlog">Backlog</option>
+                <option value="in_progress">In Progress</option>
+                <option value="blocked">Blocked</option>
+                <option value="review">Review</option>
+                <option value="done">Done</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="nt-priority">Priority</label>
+              <select id="nt-priority" class="input">
+                <option value="critical">critical</option>
+                <option value="high">high</option>
+                <option value="medium" selected>medium</option>
+                <option value="low">low</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="nt-assignee">Assignee</label>
+              <select id="nt-assignee" class="input">
+                <option value="">unassigned</option>
+                <option value="claude">claude</option>
+                <option value="codex">codex</option>
+                <option value="agy">agy</option>
+                <option value="opencode">opencode</option>
+                <option value="orca">orca</option>
+                <option value="human">human</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label for="nt-branch">Git Branch</label>
+            <input id="nt-branch" class="input" placeholder="release/v0.1.X" />
+          </div>
+          <div class="field">
+            <label for="nt-desc">Description</label>
+            <textarea id="nt-desc" class="textarea" rows="2" placeholder="Requirements and acceptance criteria…"></textarea>
+          </div>
+          <div class="field">
+            <label for="nt-plan">Plan (.PLAN)</label>
+            <textarea id="nt-plan" class="textarea mono" rows="3" placeholder="Optional markdown execution plan…"></textarea>
+          </div>
+          <div class="modal-foot" style="margin: 4px -11px -10px;">
+            <span></span>
+            <div class="toolbar-group">
+              <button id="new-task-cancel" type="button">Cancel</button>
+              <button id="new-task-submit" class="primary" type="submit">Create Task</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- New Board Modal -->
+    <div id="new-board-backdrop" class="backdrop hidden" role="dialog" aria-modal="true" aria-label="New Board">
+      <div class="modal">
+        <div class="modal-head">
+          <strong>New Board</strong>
+          <button id="new-board-close" class="btn-sm" type="button" aria-label="Close">&times;</button>
+        </div>
+        <form id="new-board-form" class="modal-body">
+          <div id="new-board-error" class="banner error hidden"></div>
+          <div class="field">
+            <label for="nb-name">Board Name</label>
+            <input id="nb-name" class="input" placeholder="e.g. agentic-assistant" required />
+          </div>
+          <div class="field">
+            <label for="nb-path">Workspace Path (optional)</label>
+            <input id="nb-path" class="input" placeholder="/home/penguin/code/agentic-assistant" />
+          </div>
+          <div class="field">
+            <label for="nb-repo">GitHub Repo (optional, owner/repo)</label>
+            <input id="nb-repo" class="input" placeholder="penguintechinc/agentic-assistant" />
+          </div>
+          <div class="modal-foot" style="margin: 4px -11px -10px;">
+            <span></span>
+            <div class="toolbar-group">
+              <button id="new-board-cancel" type="button">Cancel</button>
+              <button id="new-board-submit" class="primary" type="submit">Create Board</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <script>
+      const DEFAULT_URL = 'http://127.0.0.1:3847'
+
+      const dot = document.getElementById('dot')
+      const urlEl = document.getElementById('url')
+      const boardSelect = document.getElementById('board-select')
+      const newBoardBtn = document.getElementById('new-board-btn')
+      const branchBadge = document.getElementById('branch-badge')
+      const eaPill = document.getElementById('ea-pill')
+      const tpmPill = document.getElementById('tpm-pill')
+      const edgePill = document.getElementById('edge-pill')
+      const startBtn = document.getElementById('start-btn')
+      const syncBtn = document.getElementById('sync-btn')
+      const newTaskBtn = document.getElementById('new-task-btn')
+      const reloadBtn = document.getElementById('reload-btn')
+      const openBtn = document.getElementById('open-btn')
+      const emptyStartBtn = document.getElementById('empty-start-btn')
+      const tabsBar = document.getElementById('tabs-bar')
+      const bannerEl = document.getElementById('banner')
+      const bannerText = document.getElementById('banner-text')
+      const bannerClose = document.getElementById('banner-close')
+      const offlineView = document.getElementById('offline-view')
+      const statusMsg = document.getElementById('status-msg')
+      const errorBox = document.getElementById('error-box')
+      const viewKanban = document.getElementById('view-kanban')
+      const viewPlan = document.getElementById('view-plan')
+      const viewHandoffs = document.getElementById('view-handoffs')
+      const colFilterPills = document.getElementById('col-filter-pills')
+      const assigneeFilter = document.getElementById('assignee-filter')
+      const kanbanBoard = document.getElementById('kanban-board')
+      const planScroll = document.getElementById('plan-scroll')
+      const handoffsScroll = document.getElementById('handoffs-scroll')
+
+      const badgeKanban = document.getElementById('badge-kanban')
+      const badgePlan = document.getElementById('badge-plan')
+      const badgeHandoffs = document.getElementById('badge-handoffs')
+
+      const drawerBackdrop = document.getElementById('drawer-backdrop')
+      const drawerCloseBtn = document.getElementById('drawer-close-btn')
+      const drawerCancelBtn = document.getElementById('drawer-cancel-btn')
+      const drawerSaveBtn = document.getElementById('drawer-save-btn')
+      const drawerDeleteBtn = document.getElementById('drawer-delete-btn')
+      const drawerForm = document.getElementById('drawer-form')
+      const drawerError = document.getElementById('drawer-error')
+      const drawerIdLabel = document.getElementById('drawer-id-label')
+      const drawerGhBadge = document.getElementById('drawer-gh-badge')
+      const drawerDonePill = document.getElementById('drawer-done-pill')
+      const drawerTitle = document.getElementById('drawer-title')
+      const drawerStatus = document.getElementById('drawer-status')
+      const drawerPriority = document.getElementById('drawer-priority')
+      const drawerAssignee = document.getElementById('drawer-assignee')
+      const drawerBranch = document.getElementById('drawer-branch')
+      const drawerPaths = document.getElementById('drawer-paths')
+      const drawerDesc = document.getElementById('drawer-desc')
+      const drawerPlan = document.getElementById('drawer-plan')
+      const drawerNotesCount = document.getElementById('drawer-notes-count')
+      const drawerNotesList = document.getElementById('drawer-notes-list')
+      const drawerNotesRefresh = document.getElementById('drawer-notes-refresh')
+      const noteForm = document.getElementById('note-form')
+      const noteAuthor = document.getElementById('note-author')
+      const noteKind = document.getElementById('note-kind')
+      const noteContent = document.getElementById('note-content')
+      const noteSubmitBtn = document.getElementById('note-submit-btn')
+
+      const newTaskBackdrop = document.getElementById('new-task-backdrop')
+      const newTaskClose = document.getElementById('new-task-close')
+      const newTaskCancel = document.getElementById('new-task-cancel')
+      const newTaskForm = document.getElementById('new-task-form')
+      const newTaskError = document.getElementById('new-task-error')
+      const ntTitle = document.getElementById('nt-title')
+      const ntStatus = document.getElementById('nt-status')
+      const ntPriority = document.getElementById('nt-priority')
+      const ntAssignee = document.getElementById('nt-assignee')
+      const ntBranch = document.getElementById('nt-branch')
+      const ntDesc = document.getElementById('nt-desc')
+      const ntPlan = document.getElementById('nt-plan')
+
+      const newBoardBackdrop = document.getElementById('new-board-backdrop')
+      const newBoardClose = document.getElementById('new-board-close')
+      const newBoardCancel = document.getElementById('new-board-cancel')
+      const newBoardForm = document.getElementById('new-board-form')
+      const newBoardError = document.getElementById('new-board-error')
+      const nbName = document.getElementById('nb-name')
+      const nbPath = document.getElementById('nb-path')
+      const nbRepo = document.getElementById('nb-repo')
+
+      const state = {
+        snapshot: {
+          url: DEFAULT_URL,
+          running: false,
+          edgeRunning: false,
+          ea_enabled: false,
+          tpm_enabled: false,
+          error: null,
+          branch: null,
+          displayName: null,
+          done_retention_secs: 300,
+          boards: [],
+          activeBoardId: null,
+          tasks: [],
+          handoffs: [],
+          activities: [],
+          fetchedAtMs: Date.now(),
+        },
+        selectedBoardId: null,
+        lastDisplayName: null,
+        lastBoardsSig: '',
+        lastAssigneesSig: '',
+        activeTab: 'kanban',
+        colFilter: 'all',
+        collapsedCols: {},
+        assigneeFilter: '',
+        planEditMode: false,
+        planDirty: false,
+        planDraftTitle: '[PLAN] Shared Workspace Plan',
+        planDraftContent: '',
+        handoffFormOpen: false,
+        selectedTaskId: null,
+        deleteConfirmId: null,
+        drawerNotes: [],
+        drawerNotesLoading: false,
+        drawerNotesError: null,
+      }
+
+      const COLUMNS = [
+        { id: 'todo', label: 'Todo', dot: '#94a3b8', statuses: ['todo', 'backlog'] },
+        { id: 'in_progress', label: 'In Progress', dot: '#3b82f6', statuses: ['in_progress', 'blocked'] },
+        { id: 'review', label: 'Review', dot: '#a855f7', statuses: ['review', 'in_review'] },
+        { id: 'done', label: 'Done', dot: '#22c55e', statuses: ['done', 'completed', 'cancelled'] },
+      ]
+
+      function escHtml(value) {
+        return String(value ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;')
+      }
+
+      function normalizeStatus(raw) {
+        const s = String(raw || '').trim().toLowerCase()
+        if (s === 'backlog') return 'backlog'
+        if (s === 'todo' || s === 'to_do') return 'todo'
+        if (s === 'blocked') return 'blocked'
+        if (s === 'in_progress' || s === 'in-progress' || s === 'active') return 'in_progress'
+        if (s === 'review' || s === 'in_review' || s === 'in-review') return 'review'
+        if (s === 'done' || s === 'completed' || s === 'cancelled' || s === 'canceled') return 'done'
+        return 'todo'
+      }
+
+      function columnForStatus(status) {
+        const norm = normalizeStatus(status)
+        if (norm === 'backlog' || norm === 'todo') return 'todo'
+        if (norm === 'blocked' || norm === 'in_progress') return 'in_progress'
+        if (norm === 'review') return 'review'
+        return 'done'
+      }
+
+      function formatRetentionLabel(secs) {
+        const s = typeof secs === 'number' && isFinite(secs) && secs >= 0 ? Math.floor(secs) : 300
+        if (s >= 60 && s % 60 === 0) return Math.floor(s / 60) + 'm'
+        if (s >= 60) return Math.floor(s / 60) + 'm ' + (s % 60) + 's'
+        return s + 's'
+      }
+
+      function computeDoneRemainingSecs(task, snap, nowMs) {
+        const retention =
+          typeof snap.done_retention_secs === 'number' &&
+          isFinite(snap.done_retention_secs) &&
+          snap.done_retention_secs >= 0
+            ? snap.done_retention_secs
+            : 300
+        if (typeof task.expires_in_secs === 'number' && isFinite(task.expires_in_secs)) {
+          const fetchedAt =
+            typeof snap.fetchedAtMs === 'number' && isFinite(snap.fetchedAtMs) ? snap.fetchedAtMs : nowMs
+          const elapsed = Math.max(0, (nowMs - fetchedAt) / 1000)
+          return Math.ceil(task.expires_in_secs - elapsed)
+        }
+        const tsStr = task.done_at || task.updated_at || ''
+        const parsedMs = tsStr ? Date.parse(tsStr) : NaN
+        if (isFinite(parsedMs)) {
+          const age = Math.max(0, (nowMs - parsedMs) / 1000)
+          return Math.ceil(retention - age)
+        }
+        return retention
+      }
+
+      function formatCountdown(remSecs) {
+        const clamped = Math.max(0, Math.floor(remSecs))
+        const mins = Math.floor(clamped / 60)
+        const secs = clamped % 60
+        return '✓ ' + mins + 'm ' + secs + 's'
+      }
+
+      function formatRelativeTime(isoOrMs) {
+        let ms = NaN
+        if (typeof isoOrMs === 'number' && isFinite(isoOrMs)) {
+          ms = isoOrMs
+        } else if (typeof isoOrMs === 'string' && isoOrMs) {
+          ms = Date.parse(isoOrMs)
+        }
+        if (!isFinite(ms)) return ''
+        const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000))
+        if (diffSec < 60) return diffSec + 's ago'
+        if (diffSec < 3600) return Math.floor(diffSec / 60) + 'm ago'
+        if (diffSec < 86400) return Math.floor(diffSec / 3600) + 'h ago'
+        return Math.floor(diffSec / 86400) + 'd ago'
+      }
+
+      function showBanner(text, tone) {
+        bannerText.textContent = text
+        bannerEl.className = 'banner ' + (tone || 'info')
+        bannerEl.classList.remove('hidden')
+      }
+
+      function hideBanner() {
+        bannerEl.classList.add('hidden')
+      }
+
+      function getBoardTasks(nowMs) {
+        const snap = state.snapshot
+        const boardId = state.selectedBoardId || snap.activeBoardId
+        const raw = Array.isArray(snap.tasks) ? snap.tasks : []
+        return raw.filter(task => {
+          if (boardId && task.board_id && task.board_id !== boardId) {
+            return false
+          }
+          if (columnForStatus(task.status) === 'done') {
+            const rem = computeDoneRemainingSecs(task, snap, nowMs || Date.now())
+            if (rem < 0) return false
+          }
+          return true
+        })
+      }
+
+      function findBoardPlanTask(tasks) {
+        const matches = tasks.filter(t => {
+          const title = String(t.title || '').trim().toUpperCase()
+          return title.startsWith('[PLAN]') || title === '.PLAN' || title === 'PLAN'
+        })
+        if (matches.length === 0) return null
+        const active = matches.find(t => columnForStatus(t.status) !== 'done')
+        return active || matches[0]
+      }
+
+      function renderMarkdownSafe(md) {
+        const raw = String(md || '').trim()
+        if (!raw) return '<p style="opacity:0.65;">Empty plan.</p>'
+        const lines = raw.replace(/\r\n/g, '\n').split('\n')
+        const out = []
+        let inList = false
+        let inCode = false
+        let codeLines = []
+
+        function closeList() {
+          if (inList) {
+            out.push('</ul>')
+            inList = false
+          }
+        }
+
+        function inlineFmt(str) {
+          let escaped = escHtml(str)
+          escaped = escaped.replace(/`([^`]+)`/g, '<code>$1</code>')
+          escaped = escaped.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+          return escaped
+        }
+
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i]
+          if (line.trim().startsWith('```')) {
+            closeList()
+            if (!inCode) {
+              inCode = true
+              codeLines = []
+            } else {
+              out.push('<pre>' + escHtml(codeLines.join('\n')) + '</pre>')
+              inCode = false
+            }
+            continue
+          }
+          if (inCode) {
+            codeLines.push(line)
+            continue
+          }
+          if (!line.trim()) {
+            closeList()
+            continue
+          }
+          const h3 = line.match(/^###\s+(.*)$/)
+          const h2 = line.match(/^##\s+(.*)$/)
+          const h1 = line.match(/^#\s+(.*)$/)
+          if (h1 || h2 || h3) {
+            closeList()
+            const tag = h1 ? 'h1' : h2 ? 'h2' : 'h3'
+            const txt = (h1 || h2 || h3)[1]
+            out.push('<' + tag + '>' + inlineFmt(txt) + '</' + tag + '>')
+            continue
+          }
+          const chk = line.match(/^\s*[-*]\s+\[([ xX])\]\s+(.*)$/)
+          if (chk) {
+            if (!inList) {
+              out.push('<ul>')
+              inList = true
+            }
+            const checked = chk[1].toLowerCase() === 'x'
+            out.push(
+              '<li class="md-check">' +
+                (checked ? '☑ ' : '☐ ') +
+                inlineFmt(chk[2]) +
+                '</li>',
+            )
+            continue
+          }
+          const li = line.match(/^\s*[-*]\s+(.*)$/)
+          if (li) {
+            if (!inList) {
+              out.push('<ul>')
+              inList = true
+            }
+            out.push('<li>' + inlineFmt(li[1]) + '</li>')
+            continue
+          }
+          closeList()
+          out.push('<p>' + inlineFmt(line) + '</p>')
+        }
+        closeList()
+        if (inCode) {
+          out.push('<pre>' + escHtml(codeLines.join('\n')) + '</pre>')
+        }
+        return out.join('')
+      }
+
+      function renderToolbar() {
+        const snap = state.snapshot
+        const running = Boolean(snap.running)
+        const edgeRunning = Boolean(snap.edgeRunning)
+        const ea = Boolean(snap.ea_enabled)
+        const tpm = Boolean(snap.tpm_enabled)
+        const url = snap.url || DEFAULT_URL
+
+        urlEl.textContent = url
+        dot.className = 'dot ' + (running ? 'online' : 'offline')
+
+        eaPill.textContent = 'EA: ' + (running ? (ea ? 'ON' : 'OFF') : '–')
+        eaPill.className = 'pill' + (running && ea ? ' on' : '')
+        eaPill.disabled = !running
+
+        tpmPill.textContent = 'TPM: ' + (running ? (tpm ? 'ON' : 'OFF') : '–')
+        tpmPill.className = 'pill' + (running && tpm ? ' on' : '')
+        tpmPill.disabled = !running
+
+        edgePill.textContent = 'Edge: ' + (edgeRunning ? 'UP' : 'DOWN')
+        edgePill.className = 'pill' + (edgeRunning ? ' edge-on' : '')
+
+        if (snap.branch) {
+          branchBadge.textContent = '⎇ ' + snap.branch
+          branchBadge.title = 'Branch: ' + snap.branch
+          branchBadge.classList.remove('hidden')
+        } else {
+          branchBadge.classList.add('hidden')
+        }
+
+        const boards = Array.isArray(snap.boards) ? snap.boards : []
+        const activeId = state.selectedBoardId || snap.activeBoardId || (boards[0] ? boards[0].id : '')
+        if (activeId && boards.some(b => b.id === activeId)) {
+          state.selectedBoardId = activeId
+        } else {
+          state.selectedBoardId = boards[0] ? boards[0].id : null
+        }
+
+        const boardsSig =
+          boards.map(b => b.id + ':' + b.name + ':' + (b.repo || '')).join('|') +
+          '::' +
+          (running ? '1' : '0')
+        if (boardsSig !== state.lastBoardsSig) {
+          state.lastBoardsSig = boardsSig
+          boardSelect.innerHTML = ''
+          if (boards.length === 0) {
+            const opt = document.createElement('option')
+            opt.value = ''
+            opt.textContent = running ? 'No boards' : 'Offline'
+            boardSelect.appendChild(opt)
+            boardSelect.disabled = true
+          } else {
+            boardSelect.disabled = false
+            for (let i = 0; i < boards.length; i++) {
+              const b = boards[i]
+              const opt = document.createElement('option')
+              opt.value = b.id
+              opt.textContent = b.repo ? b.name + ' (' + b.repo + ')' : b.name
+              if (b.id === state.selectedBoardId) opt.selected = true
+              boardSelect.appendChild(opt)
+            }
+          }
+        } else if (state.selectedBoardId && boardSelect.value !== state.selectedBoardId) {
+          boardSelect.value = state.selectedBoardId
+        }
+
+        const allTasks = Array.isArray(snap.tasks) ? snap.tasks : []
+        const defaultAssignees = ['claude', 'codex', 'agy', 'opencode', 'orca', 'human']
+        const assigneeSet = {}
+        for (let i = 0; i < defaultAssignees.length; i++) {
+          assigneeSet[defaultAssignees[i]] = true
+        }
+        for (let i = 0; i < allTasks.length; i++) {
+          const a = String(allTasks[i].assigned_to || '').trim()
+          if (a && a !== 'unassigned') assigneeSet[a] = true
+        }
+        const assignees = Object.keys(assigneeSet)
+        const assigneesSig = assignees.join('|')
+        if (assigneesSig !== state.lastAssigneesSig) {
+          state.lastAssigneesSig = assigneesSig
+          const currentFilter = state.assigneeFilter
+          assigneeFilter.innerHTML = ''
+          const allOpt = document.createElement('option')
+          allOpt.value = ''
+          allOpt.textContent = 'All agents'
+          assigneeFilter.appendChild(allOpt)
+          for (let i = 0; i < assignees.length; i++) {
+            const a = assignees[i]
+            const opt = document.createElement('option')
+            opt.value = a
+            opt.textContent = '@' + a
+            if (a === currentFilter) opt.selected = true
+            assigneeFilter.appendChild(opt)
+          }
+        }
+
+        syncBtn.disabled = !running || !state.selectedBoardId
+        newTaskBtn.disabled = !running
+        newBoardBtn.disabled = !running
+
+        if (running) {
+          startBtn.classList.add('hidden')
+          offlineView.classList.add('hidden')
+          tabsBar.classList.remove('hidden')
+          errorBox.classList.add('hidden')
+        } else {
+          startBtn.classList.remove('hidden')
+          offlineView.classList.remove('hidden')
+          tabsBar.classList.add('hidden')
+          viewKanban.classList.add('hidden')
+          viewPlan.classList.add('hidden')
+          viewHandoffs.classList.add('hidden')
+          statusMsg.textContent =
+            'Could not reach aa-server at ' +
+            url +
+            '. Start aa-server or configure AGENTIC_ASSISTANT_URL.'
+          const errText = snap.error || snap.message || ''
+          if (errText) {
+            errorBox.textContent = errText
+            errorBox.classList.remove('hidden')
+          } else {
+            errorBox.classList.add('hidden')
+          }
+        }
+      }
+
+      function renderTabs() {
+        if (!state.snapshot.running) return
+        const nowMs = Date.now()
+        const boardTasks = getBoardTasks(nowMs)
+        const planTask = findBoardPlanTask(boardTasks)
+        const pendingHandoffs = (state.snapshot.handoffs || []).filter(h => {
+          const st = String(h.status || 'pending').toLowerCase()
+          return st === 'pending' || st === 'claimed'
+        })
+        const panesCount = (state.snapshot.activities || []).length
+
+        badgeKanban.textContent = String(boardTasks.length)
+        badgePlan.textContent = planTask ? '1' : '0'
+        badgeHandoffs.textContent = String(panesCount + pendingHandoffs.length)
+
+        const tabButtons = tabsBar.querySelectorAll('.tab-btn')
+        for (let i = 0; i < tabButtons.length; i++) {
+          const btn = tabButtons[i]
+          btn.classList.toggle('active', btn.getAttribute('data-tab') === state.activeTab)
+        }
+
+        viewKanban.classList.toggle('hidden', state.activeTab !== 'kanban')
+        viewPlan.classList.toggle('hidden', state.activeTab !== 'plan')
+        viewHandoffs.classList.toggle('hidden', state.activeTab !== 'handoffs')
+      }
+
+      function renderKanban() {
+        if (!state.snapshot.running || state.activeTab !== 'kanban') return
+        const snap = state.snapshot
+        const nowMs = Date.now()
+        const allBoardTasks = getBoardTasks(nowMs)
+        const assigneeVal = state.assigneeFilter.trim().toLowerCase()
+
+        const filteredTasks = assigneeVal
+          ? allBoardTasks.filter(t => String(t.assigned_to || '').trim().toLowerCase() === assigneeVal)
+          : allBoardTasks
+
+        const byCol = { todo: [], in_progress: [], review: [], done: [] }
+        for (let i = 0; i < filteredTasks.length; i++) {
+          const task = filteredTasks[i]
+          const colId = columnForStatus(task.status)
+          if (colId === 'done') {
+            const rem = computeDoneRemainingSecs(task, snap, nowMs)
+            if (rem < 0) continue
+          }
+          byCol[colId].push(task)
+        }
+
+        const pillCounts = {
+          all:
+            byCol.todo.length +
+            byCol.in_progress.length +
+            byCol.review.length +
+            byCol.done.length,
+          todo: byCol.todo.length,
+          in_progress: byCol.in_progress.length,
+          review: byCol.review.length,
+          done: byCol.done.length,
+        }
+
+        const filterButtons = colFilterPills.querySelectorAll('.filter-pill')
+        for (let i = 0; i < filterButtons.length; i++) {
+          const btn = filterButtons[i]
+          const key = btn.getAttribute('data-col-filter')
+          const labelBase =
+            key === 'all'
+              ? 'All'
+              : key === 'todo'
+                ? 'Todo'
+                : key === 'in_progress'
+                  ? 'Active'
+                  : key === 'review'
+                    ? 'Review'
+                    : 'Done'
+          btn.textContent = labelBase + ' (' + (pillCounts[key] || 0) + ')'
+          btn.classList.toggle('active', key === state.colFilter)
+        }
+
+        const visibleCols =
+          state.colFilter === 'all'
+            ? COLUMNS
+            : COLUMNS.filter(c => c.id === state.colFilter)
+
+        kanbanBoard.className =
+          'board-scroll' + (state.colFilter !== 'all' ? ' single-col' : '')
+
+        const retentionLabel = formatRetentionLabel(snap.done_retention_secs)
+        let html = ''
+
+        for (let c = 0; c < visibleCols.length; c++) {
+          const col = visibleCols[c]
+          const colTasks = byCol[col.id] || []
+          const colTitle = col.id === 'done' ? 'Done · ' + retentionLabel : col.label
+          const colIdx = COLUMNS.findIndex(item => item.id === col.id)
+          const prevCol = colIdx > 0 ? COLUMNS[colIdx - 1].id : null
+          const nextCol = colIdx < COLUMNS.length - 1 ? COLUMNS[colIdx + 1].id : null
+
+          const isCollapsed = Boolean(state.collapsedCols[col.id])
+
+          html +=
+            '<section class="k-col' +
+            (isCollapsed ? ' collapsed' : '') +
+            '" data-column="' +
+            escHtml(col.id) +
+            '">' +
+            '<div class="k-col-head">' +
+            '<div class="k-col-title-wrap" data-action="toggle-col" data-col="' +
+            escHtml(col.id) +
+            '" title="' +
+            (isCollapsed ? 'Expand row' : 'Collapse row') +
+            '">' +
+            '<span class="k-row-chevron">' +
+            (isCollapsed ? '&#9656;' : '&#9662;') +
+            '</span>' +
+            '<span class="k-col-dot" style="background:' +
+            col.dot +
+            '"></span>' +
+            '<span class="k-col-title">' +
+            escHtml(colTitle) +
+            '</span>' +
+            '<span class="k-col-count">' +
+            colTasks.length +
+            '</span>' +
+            '</div>' +
+            '<button type="button" class="btn-sm" data-action="add-col-task" data-status="' +
+            escHtml(col.id) +
+            '" title="Add task to ' +
+            escHtml(col.label) +
+            '">+</button>' +
+            '</div>' +
+            '<div class="k-col-body">'
+
+          if (colTasks.length === 0) {
+            html += '<div class="col-empty">No tasks in ' + escHtml(col.label) + '</div>'
+          } else {
+            for (let t = 0; t < colTasks.length; t++) {
+              const task = colTasks[t]
+              const prio = String(task.priority || 'medium').toLowerCase()
+              const normStatus = normalizeStatus(task.status)
+              const touched = Array.isArray(task.touched_paths)
+                ? task.touched_paths
+                : Array.isArray(task.linked_files)
+                  ? task.linked_files
+                  : []
+              const hasPlan = Boolean(task.plan && String(task.plan).trim())
+              const remSecs =
+                col.id === 'done' ? computeDoneRemainingSecs(task, snap, nowMs) : null
+              const isAgingOff = remSecs !== null && remSecs <= 0
+
+              html +=
+                '<article class="k-card prio-' +
+                escHtml(prio) +
+                (isAgingOff ? ' aging-off' : '') +
+                '" data-task-id="' +
+                escHtml(task.id) +
+                '">' +
+                '<div class="k-card-top">' +
+                '<div class="k-card-title">' +
+                escHtml(task.title) +
+                '</div>'
+
+              if (col.id === 'done' && remSecs !== null) {
+                html +=
+                  '<span class="done-countdown' +
+                  (remSecs <= 15 ? ' urgent' : '') +
+                  '" data-done-task-id="' +
+                  escHtml(task.id) +
+                  '">' +
+                  escHtml(formatCountdown(remSecs)) +
+                  '</span>'
+              } else if (prio === 'critical' || prio === 'urgent' || prio === 'high') {
+                html +=
+                  '<span class="chip prio-' +
+                  escHtml(prio) +
+                  '">' +
+                  escHtml(prio) +
+                  '</span>'
+              }
+
+              html += '</div><div class="chip-row">'
+              if (task.assigned_to && task.assigned_to !== 'unassigned') {
+                html +=
+                  '<span class="chip assignee">@' + escHtml(task.assigned_to) + '</span>'
+              }
+              if (task.branch) {
+                html +=
+                  '<span class="chip mono" title="' +
+                  escHtml(task.branch) +
+                  '">⎇ ' +
+                  escHtml(task.branch) +
+                  '</span>'
+              }
+              if (hasPlan) {
+                html += '<span class="chip plan-badge">Plan</span>'
+              }
+              if (touched.length > 0) {
+                html +=
+                  '<span class="chip" title="' +
+                  escHtml(touched.join(', ')) +
+                  '">&#128196; ' +
+                  touched.length +
+                  '</span>'
+              }
+              if (normStatus === 'blocked') {
+                html += '<span class="chip blocked">blocked</span>'
+              } else if (normStatus === 'backlog') {
+                html += '<span class="chip">backlog</span>'
+              }
+              html += '</div>'
+
+              html +=
+                '<div class="k-card-actions">' +
+                '<div class="k-card-move">' +
+                '<button type="button" class="btn-sm" data-action="move-left" data-id="' +
+                escHtml(task.id) +
+                '" data-target="' +
+                escHtml(prevCol || '') +
+                '"' +
+                (prevCol ? '' : ' disabled') +
+                ' title="Move to previous stage">&uarr;</button>' +
+                '<button type="button" class="btn-sm" data-action="move-right" data-id="' +
+                escHtml(task.id) +
+                '" data-target="' +
+                escHtml(nextCol || '') +
+                '"' +
+                (nextCol ? '' : ' disabled') +
+                ' title="Move to next stage">&darr;</button>' +
+                '</div>'
+
+              if (col.id !== 'done') {
+                html +=
+                  '<button type="button" class="btn-sm" data-action="mark-done" data-id="' +
+                  escHtml(task.id) +
+                  '" title="Mark Done">&#10003; Done</button>'
+              }
+
+              html += '</div></article>'
+            }
+          }
+
+          html += '</div></section>'
+        }
+
+        kanbanBoard.innerHTML = html
+      }
+
+      function renderPlanView() {
+        if (!state.snapshot.running || state.activeTab !== 'plan') return
+        if (state.planEditMode && state.planDirty) {
+          return
+        }
+        const boardTasks = getBoardTasks(Date.now())
+        const planTask = findBoardPlanTask(boardTasks)
+        const otherPlans = boardTasks.filter(
+          t => (!planTask || t.id !== planTask.id) && t.plan && String(t.plan).trim().length > 0,
+        )
+
+        if (planTask && !state.planDirty) {
+          state.planDraftTitle = planTask.title || '[PLAN] Shared Workspace Plan'
+          state.planDraftContent = planTask.plan || planTask.description || ''
+        } else if (!planTask && !state.planDirty) {
+          state.planDraftTitle = '[PLAN] Shared Workspace Plan'
+          state.planDraftContent = ''
+        }
+
+        let html = '<div class="section-card">'
+        html +=
+          '<div class="section-head">' +
+          '<div class="toolbar-group">' +
+          '<h3 class="section-title">' +
+          escHtml(planTask ? planTask.title : 'Shared Board Plan (.PLAN)') +
+          '</h3>' +
+          (planTask
+            ? '<span class="chip">' + escHtml(planTask.status || 'todo') + '</span>'
+            : '<span class="chip">Not created</span>') +
+          (planTask && planTask.branch
+            ? '<span class="chip mono">⎇ ' + escHtml(planTask.branch) + '</span>'
+            : '') +
+          '</div>' +
+          '<div class="toolbar-group">' +
+          '<button type="button" class="btn-sm" data-action="plan-sync">Sync .TODO/.PLAN</button>'
+
+        if (planTask) {
+          html +=
+            '<button type="button" class="btn-sm" data-action="plan-open-drawer" data-id="' +
+            escHtml(planTask.id) +
+            '">Open Drawer</button>' +
+            '<button type="button" class="btn-sm' +
+            (state.planEditMode ? '' : ' primary') +
+            '" data-action="' +
+            (state.planEditMode ? 'plan-preview' : 'plan-edit') +
+            '">' +
+            (state.planEditMode ? 'Preview' : 'Edit Plan') +
+            '</button>'
+        } else if (!state.planEditMode) {
+          html +=
+            '<button type="button" class="btn-sm primary" data-action="plan-edit">Create [PLAN] Task</button>'
+        }
+
+        html += '</div></div>'
+
+        if (state.planEditMode) {
+          html +=
+            '<div class="field">' +
+            '<label for="plan-title-input">Plan Title</label>' +
+            '<input id="plan-title-input" class="input" value="' +
+            escHtml(state.planDraftTitle) +
+            '" />' +
+            '</div>' +
+            '<div class="field">' +
+            '<label for="plan-md-input">Markdown Plan (persisted in aa-server DB across worktrees)</label>' +
+            '<textarea id="plan-md-input" class="textarea mono" rows="12" placeholder="# Shared Plan&#10;- [ ] Step 1&#10;- [ ] Step 2">' +
+            escHtml(state.planDraftContent) +
+            '</textarea>' +
+            '</div>' +
+            '<div style="display:flex;justify-content:flex-end;gap:6px;">' +
+            '<button type="button" class="btn-sm" data-action="plan-cancel">Cancel</button>' +
+            '<button type="button" class="btn-sm primary" data-action="plan-save">' +
+            (planTask ? 'Save Plan' : 'Create Plan') +
+            '</button>' +
+            '</div>'
+        } else if (planTask) {
+          html +=
+            '<div class="md-preview">' +
+            renderMarkdownSafe(planTask.plan || planTask.description || '') +
+            '</div>'
+        } else {
+          html +=
+            '<p style="margin:0;color:var(--aa-muted);">' +
+            'No <code>[PLAN]</code> task found on this board yet. Click <strong>Create [PLAN] Task</strong> to write a DB-backed shared plan across all Orca worktrees, or <strong>Sync .TODO/.PLAN</strong> to import local files.' +
+            '</p>'
+        }
+        html += '</div>'
+
+        if (otherPlans.length > 0) {
+          html +=
+            '<div class="section-card"><div class="section-head"><h3 class="section-title">Task-Scoped Plans (' +
+            otherPlans.length +
+            ')</h3></div>'
+          for (let i = 0; i < otherPlans.length; i++) {
+            const t = otherPlans[i]
+            html +=
+              '<div class="pane-card">' +
+              '<div class="section-head">' +
+              '<strong>' +
+              escHtml(t.title) +
+              '</strong>' +
+              '<button type="button" class="btn-sm" data-action="open-task-id" data-id="' +
+              escHtml(t.id) +
+              '">Open</button>' +
+              '</div>' +
+              '<div class="md-preview">' +
+              renderMarkdownSafe(t.plan) +
+              '</div>' +
+              '</div>'
+          }
+          html += '</div>'
+        }
+
+        planScroll.innerHTML = html
+      }
+
+      function renderHandoffsView() {
+        if (!state.snapshot.running || state.activeTab !== 'handoffs') return
+        if (state.handoffFormOpen && document.getElementById('hf-form')) {
+          // Keep open form inputs intact while updating pane/handoff sections cleanly if user isn't typing inside hf-form.
+          const activeEl = document.activeElement
+          if (activeEl && activeEl.closest && activeEl.closest('#hf-form')) {
+            return
+          }
+        }
+
+        const activities = Array.isArray(state.snapshot.activities)
+          ? state.snapshot.activities
+          : []
+        const handoffs = Array.isArray(state.snapshot.handoffs)
+          ? state.snapshot.handoffs
+          : []
+
+        let html = '<div class="section-card">'
+        html +=
+          '<div class="section-head">' +
+          '<h3 class="section-title">Live Peer Panes (' +
+          activities.length +
+          ')</h3>' +
+          '</div>'
+
+        if (activities.length === 0) {
+          html +=
+            '<div class="col-empty">No active peer panes reported recently.</div>'
+        } else {
+          for (let i = 0; i < activities.length; i++) {
+            const act = activities[i]
+            const touched = Array.isArray(act.touched_paths) ? act.touched_paths : []
+            const age = formatRelativeTime(act.occurred_at_unix_ms || act.occurred_at)
+            html +=
+              '<div class="pane-card">' +
+              '<div class="section-head">' +
+              '<div class="chip-row">' +
+              '<span class="chip assignee">' +
+              escHtml(act.harness || 'pane') +
+              '</span>' +
+              '<span class="chip mono" title="' +
+              escHtml(act.pane_id) +
+              '">' +
+              escHtml(act.pane_id) +
+              '</span>' +
+              (act.git_branch
+                ? '<span class="chip mono">⎇ ' + escHtml(act.git_branch) + '</span>'
+                : '') +
+              '</div>' +
+              (age ? '<span style="font-size:11px;color:var(--aa-muted);">' + escHtml(age) + '</span>' : '') +
+              '</div>' +
+              '<div style="font-size:12px;">' +
+              (act.tool_name ? '<strong>' + escHtml(act.tool_name) + ':</strong> ' : '') +
+              escHtml(act.summary || act.activity_kind || 'active') +
+              '</div>'
+
+            if (act.active_file_path || touched.length > 0) {
+              html += '<div class="chip-row">'
+              if (act.active_file_path) {
+                html +=
+                  '<span class="chip mono" title="' +
+                  escHtml(act.active_file_path) +
+                  '">&#128196; ' +
+                  escHtml(act.active_file_path) +
+                  '</span>'
+              }
+              for (let f = 0; f < Math.min(3, touched.length); f++) {
+                if (touched[f] === act.active_file_path) continue
+                html +=
+                  '<span class="chip mono" title="' +
+                  escHtml(touched[f]) +
+                  '">' +
+                  escHtml(touched[f]) +
+                  '</span>'
+              }
+              if (touched.length > 3) {
+                html += '<span class="chip">+' + (touched.length - 3) + '</span>'
+              }
+              html += '</div>'
+            }
+            html += '</div>'
+          }
+        }
+        html += '</div>'
+
+        html += '<div class="section-card">'
+        html +=
+          '<div class="section-head">' +
+          '<h3 class="section-title">Handoffs (' +
+          handoffs.length +
+          ')</h3>' +
+          '<button type="button" class="btn-sm primary" data-action="toggle-handoff-form">' +
+          (state.handoffFormOpen ? 'Close Form' : '+ Handoff') +
+          '</button>' +
+          '</div>'
+
+        if (state.handoffFormOpen) {
+          html +=
+            '<form id="hf-form" class="pane-card" style="gap:7px;">' +
+            '<div class="field"><label for="hf-title">Handoff Title</label>' +
+            '<input id="hf-title" class="input" placeholder="e.g. Review Orca Kanban upgrade" required /></div>' +
+            '<div class="field-row">' +
+            '<div class="field"><label for="hf-to-harness">To Agent</label>' +
+            '<select id="hf-to-harness" class="input">' +
+            '<option value="">any</option><option value="claude">claude</option><option value="codex">codex</option>' +
+            '<option value="agy">agy</option><option value="opencode">opencode</option><option value="orca">orca</option>' +
+            '</select></div>' +
+            '<div class="field"><label for="hf-to-pane">To Pane (optional)</label>' +
+            '<input id="hf-to-pane" class="input" placeholder="pane-id" /></div>' +
+            '</div>' +
+            '<div class="field"><label for="hf-summary">Summary</label>' +
+            '<textarea id="hf-summary" class="textarea" rows="2" placeholder="Current state and next steps…" required></textarea></div>' +
+            '<div style="display:flex;justify-content:flex-end;gap:6px;">' +
+            '<button type="button" class="btn-sm" data-action="cancel-handoff-form">Cancel</button>' +
+            '<button type="submit" class="btn-sm primary">Drop Handoff</button>' +
+            '</div></form>'
+        }
+
+        if (handoffs.length === 0) {
+          html += '<div class="col-empty">No handoffs pending.</div>'
+        } else {
+          for (let i = 0; i < handoffs.length; i++) {
+            const h = handoffs[i]
+            const st = String(h.status || 'pending').toLowerCase()
+            const isAcked = st === 'acknowledged' || st === 'acked' || st === 'archived' || st === 'expired'
+            const isClaimed = st === 'claimed'
+            const files = Array.isArray(h.open_files) ? h.open_files : []
+            const steps = Array.isArray(h.next_steps) ? h.next_steps : []
+
+            html +=
+              '<div class="handoff-card">' +
+              '<div class="section-head">' +
+              '<div class="chip-row">' +
+              '<span class="chip assignee">' +
+              escHtml(h.from_harness || h.from_pane_id || 'pane') +
+              '</span>' +
+              '<span>&rarr;</span>' +
+              '<span class="chip">' +
+              escHtml(h.to_harness || h.to_pane_id || 'any') +
+              '</span>' +
+              '</div>' +
+              '<span class="chip">' +
+              escHtml(st) +
+              '</span>' +
+              '</div>' +
+              '<strong style="font-size:12.5px;">' +
+              escHtml(h.title) +
+              '</strong>' +
+              '<div style="font-size:12px;color:var(--aa-muted);">' +
+              escHtml(h.summary) +
+              '</div>'
+
+            if (files.length > 0) {
+              html += '<div class="chip-row">'
+              for (let f = 0; f < files.length; f++) {
+                html += '<span class="chip mono">' + escHtml(files[f]) + '</span>'
+              }
+              html += '</div>'
+            }
+            if (steps.length > 0) {
+              html += '<ul style="margin:2px 0;padding-left:16px;font-size:11.5px;">'
+              for (let s = 0; s < steps.length; s++) {
+                html += '<li>' + escHtml(steps[s]) + '</li>'
+              }
+              html += '</ul>'
+            }
+
+            html +=
+              '<div class="section-head" style="padding-top:3px;border-top:1px solid var(--aa-border);">' +
+              '<span style="font-size:11px;color:var(--aa-muted);">' +
+              escHtml(formatRelativeTime(h.created_at)) +
+              (h.claimed_by ? ' · claimed by ' + escHtml(h.claimed_by) : '') +
+              '</span>' +
+              '<div class="toolbar-group">' +
+              '<button type="button" class="btn-sm" data-action="claim-handoff" data-id="' +
+              escHtml(h.id) +
+              '"' +
+              (isClaimed || isAcked ? ' disabled' : '') +
+              '>' +
+              (isClaimed ? 'Claimed' : 'Claim') +
+              '</button>' +
+              '<button type="button" class="btn-sm primary" data-action="ack-handoff" data-id="' +
+              escHtml(h.id) +
+              '"' +
+              (isAcked ? ' disabled' : '') +
+              '>' +
+              (isAcked ? 'Acked' : 'Ack') +
+              '</button>' +
+              '</div></div></div>'
+          }
+        }
+        html += '</div>'
+
+        handoffsScroll.innerHTML = html
+      }
+
+      function renderAll() {
+        renderToolbar()
+        renderTabs()
+        renderKanban()
+        renderPlanView()
+        renderHandoffsView()
+      }
+
+      function applySnapshot(nextSnap) {
+        if (!nextSnap || typeof nextSnap !== 'object') return
+        const prev = state.snapshot
+        const merged = {
+          url: nextSnap.url || prev.url || DEFAULT_URL,
+          running: Boolean(nextSnap.running),
+          edgeRunning: Boolean(nextSnap.edgeRunning),
+          ea_enabled: Boolean(nextSnap.ea_enabled),
+          tpm_enabled: Boolean(nextSnap.tpm_enabled),
+          error: nextSnap.error || nextSnap.message || null,
+          branch: nextSnap.branch !== undefined ? nextSnap.branch : prev.branch,
+          displayName: nextSnap.displayName !== undefined ? nextSnap.displayName : prev.displayName,
+          done_retention_secs:
+            typeof nextSnap.done_retention_secs === 'number'
+              ? nextSnap.done_retention_secs
+              : prev.done_retention_secs || 300,
+          boards: Array.isArray(nextSnap.boards) ? nextSnap.boards : prev.boards,
+          activeBoardId:
+            nextSnap.activeBoardId !== undefined ? nextSnap.activeBoardId : prev.activeBoardId,
+          tasks: Array.isArray(nextSnap.tasks) ? nextSnap.tasks : prev.tasks,
+          handoffs: Array.isArray(nextSnap.handoffs) ? nextSnap.handoffs : prev.handoffs,
+          activities: Array.isArray(nextSnap.activities) ? nextSnap.activities : prev.activities,
+          fetchedAtMs:
+            typeof nextSnap.fetchedAtMs === 'number' ? nextSnap.fetchedAtMs : Date.now(),
+        }
+        const nextBoards = merged.boards
+        const workspaceSwitched =
+          merged.displayName &&
+          state.lastDisplayName &&
+          merged.displayName !== state.lastDisplayName
+        if (merged.displayName) {
+          state.lastDisplayName = merged.displayName
+        }
+        const selectedStillExists =
+          state.selectedBoardId && nextBoards.some(b => b.id === state.selectedBoardId)
+        if (nextSnap.activeBoardId && (workspaceSwitched || !selectedStillExists)) {
+          state.selectedBoardId = nextSnap.activeBoardId
+          state.planDirty = false
+        }
+        state.snapshot = merged
+        renderAll()
+      }
+
+      function renderDrawerNotes() {
+        const notes = Array.isArray(state.drawerNotes) ? state.drawerNotes : []
+        drawerNotesCount.textContent = String(notes.length)
+        if (state.drawerNotesError) {
+          drawerNotesList.innerHTML =
+            '<div class="banner error">' +
+            escHtml(state.drawerNotesError) +
+            '</div>'
+          return
+        }
+        if (state.drawerNotesLoading && notes.length === 0) {
+          drawerNotesList.innerHTML = '<div class="col-empty">Loading notes…</div>'
+          return
+        }
+        if (notes.length === 0) {
+          drawerNotesList.innerHTML = '<div class="col-empty">No task notes yet.</div>'
+          return
+        }
+        let html = ''
+        for (let i = 0; i < notes.length; i++) {
+          const n = notes[i]
+          html +=
+            '<div class="note-card">' +
+            '<div class="note-head">' +
+            '<span><strong>@' +
+            escHtml(n.author) +
+            '</strong> · ' +
+            escHtml(n.kind) +
+            '</span>' +
+            '<span>' +
+            escHtml(formatRelativeTime(n.created_at) || n.created_at || '') +
+            '</span>' +
+            '</div>' +
+            '<p class="note-body">' +
+            escHtml(n.content) +
+            '</p>' +
+            '</div>'
+        }
+        drawerNotesList.innerHTML = html
+      }
+
+      async function loadDrawerNotes(taskId) {
+        state.drawerNotesLoading = true
+        state.drawerNotesError = null
+        renderDrawerNotes()
+        try {
+          const res = await orca.plugin.request('getTaskNotes', { id: taskId })
+          if (state.selectedTaskId !== taskId) return
+          state.drawerNotes = Array.isArray(res && res.notes) ? res.notes : []
+        } catch (err) {
+          if (state.selectedTaskId !== taskId) return
+          state.drawerNotesError = err && err.message ? err.message : String(err)
+        } finally {
+          if (state.selectedTaskId === taskId) {
+            state.drawerNotesLoading = false
+            renderDrawerNotes()
+          }
+        }
+      }
+
+      function openTaskDrawer(taskId) {
+        const task = (state.snapshot.tasks || []).find(t => t.id === taskId)
+        if (!task) return
+        state.selectedTaskId = task.id
+        state.deleteConfirmId = null
+        state.drawerNotes = []
+        drawerDeleteBtn.textContent = 'Delete Task'
+        drawerError.classList.add('hidden')
+        drawerIdLabel.textContent = '#' + task.id.slice(0, 8)
+        if (task.gh_issue_number) {
+          drawerGhBadge.textContent = 'GH #' + task.gh_issue_number
+          drawerGhBadge.classList.remove('hidden')
+        } else {
+          drawerGhBadge.classList.add('hidden')
+        }
+
+        if (columnForStatus(task.status) === 'done') {
+          const rem = computeDoneRemainingSecs(task, state.snapshot, Date.now())
+          drawerDonePill.textContent = formatCountdown(rem)
+          drawerDonePill.className = 'done-countdown' + (rem <= 15 ? ' urgent' : '')
+          drawerDonePill.classList.remove('hidden')
+        } else {
+          drawerDonePill.classList.add('hidden')
+        }
+
+        drawerTitle.value = task.title || ''
+        drawerStatus.value = normalizeStatus(task.status)
+        drawerPriority.value = String(task.priority || 'medium').toLowerCase()
+
+        const assignee = task.assigned_to || 'unassigned'
+        let hasOpt = false
+        for (let i = 0; i < drawerAssignee.options.length; i++) {
+          if (drawerAssignee.options[i].value === assignee) {
+            hasOpt = true
+            break
+          }
+        }
+        if (!hasOpt && assignee) {
+          const customOpt = document.createElement('option')
+          customOpt.value = assignee
+          customOpt.textContent = assignee
+          drawerAssignee.appendChild(customOpt)
+        }
+        drawerAssignee.value = assignee
+
+        drawerBranch.value = task.branch || ''
+        const paths = Array.isArray(task.touched_paths)
+          ? task.touched_paths
+          : Array.isArray(task.linked_files)
+            ? task.linked_files
+            : []
+        drawerPaths.value = paths.join(', ')
+        drawerDesc.value = task.description || ''
+        drawerPlan.value = task.plan || ''
+        noteContent.value = ''
+
+        drawerBackdrop.classList.remove('hidden')
+        void loadDrawerNotes(task.id)
+      }
+
+      function closeTaskDrawer() {
+        state.selectedTaskId = null
+        state.deleteConfirmId = null
+        drawerBackdrop.classList.add('hidden')
+      }
+
+      function openNewTaskModal(initialStatus) {
+        newTaskError.classList.add('hidden')
+        ntTitle.value = ''
+        ntStatus.value = initialStatus || 'todo'
+        ntPriority.value = 'medium'
+        ntAssignee.value = ''
+        ntBranch.value = state.snapshot.branch || ''
+        ntDesc.value = ''
+        ntPlan.value = ''
+        newTaskBackdrop.classList.remove('hidden')
+        ntTitle.focus()
+      }
+
+      function closeNewTaskModal() {
+        newTaskBackdrop.classList.add('hidden')
+      }
+
+      function openNewBoardModal() {
+        newBoardError.classList.add('hidden')
+        nbName.value = state.snapshot.displayName || ''
+        nbPath.value = ''
+        nbRepo.value = ''
+        newBoardBackdrop.classList.remove('hidden')
+        nbName.focus()
+      }
+
+      function closeNewBoardModal() {
+        newBoardBackdrop.classList.add('hidden')
+      }
+
+      async function refreshSnapshot(explicitBoardId) {
+        reloadBtn.disabled = true
+        try {
+          const input = explicitBoardId ? { boardId: explicitBoardId } : undefined
+          const snap = await orca.plugin.request('getSnapshot', input)
+          applySnapshot(snap)
+        } catch (err) {
+          applySnapshot({
+            url: state.snapshot.url || DEFAULT_URL,
+            running: false,
+            error: err && err.message ? err.message : String(err),
+          })
+        } finally {
+          reloadBtn.disabled = false
+        }
+      }
+
+      async function startServer() {
+        startBtn.disabled = true
+        emptyStartBtn.disabled = true
+        statusMsg.textContent = 'Starting aa-server and aa edge…'
+        errorBox.classList.add('hidden')
+        try {
+          const res = await orca.plugin.request('startServer')
+          applySnapshot(res)
+          await refreshSnapshot(state.selectedBoardId)
+        } catch (err) {
+          applySnapshot({
+            url: state.snapshot.url || DEFAULT_URL,
+            running: false,
+            error: err && err.message ? err.message : String(err),
+          })
+        } finally {
+          startBtn.disabled = false
+          emptyStartBtn.disabled = false
+        }
+      }
+
+      async function toggleMode(mode) {
+        eaPill.disabled = true
+        tpmPill.disabled = true
+        try {
+          await orca.plugin.request('toggleMode', { mode })
+          await refreshSnapshot(state.selectedBoardId)
+        } catch (err) {
+          showBanner(err && err.message ? err.message : String(err), 'error')
+        } finally {
+          renderToolbar()
+        }
+      }
+
+      async function moveTask(taskId, targetStatus) {
+        try {
+          const res = await orca.plugin.request('updateTask', { id: taskId, status: targetStatus })
+          if (res && res.snapshot) applySnapshot(res.snapshot)
+        } catch (err) {
+          showBanner(err && err.message ? err.message : String(err), 'error')
+        }
+      }
+
+      async function syncTodoPlan() {
+        const boardId = state.selectedBoardId || state.snapshot.activeBoardId
+        if (!boardId) {
+          showBanner('Select or create a board first.', 'error')
+          return
+        }
+        syncBtn.disabled = true
+        try {
+          const res = await orca.plugin.request('importTodoPlan', { board_id: boardId })
+          if (res && res.snapshot) applySnapshot(res.snapshot)
+          const msg =
+            (res && res.message) ||
+            'Imported .TODO/.PLAN into board.'
+          showBanner(msg, 'success')
+        } catch (err) {
+          showBanner(err && err.message ? err.message : String(err), 'error')
+        } finally {
+          syncBtn.disabled = !state.snapshot.running
+        }
+      }
+
+      // Toolbar & Tab Listeners
+      startBtn.addEventListener('click', () => void startServer())
+      emptyStartBtn.addEventListener('click', () => void startServer())
+      eaPill.addEventListener('click', () => void toggleMode('ea'))
+      tpmPill.addEventListener('click', () => void toggleMode('tpm'))
+      syncBtn.addEventListener('click', () => void syncTodoPlan())
+      newTaskBtn.addEventListener('click', () => openNewTaskModal('todo'))
+      newBoardBtn.addEventListener('click', () => openNewBoardModal())
+      reloadBtn.addEventListener('click', () => void refreshSnapshot(state.selectedBoardId))
+      bannerClose.addEventListener('click', hideBanner)
+
+      openBtn.addEventListener('click', () => {
+        if (orca.shell && orca.shell.openExternal) {
+          void orca.shell.openExternal(state.snapshot.url || DEFAULT_URL)
+        }
+      })
+
+      boardSelect.addEventListener('change', () => {
+        const nextId = boardSelect.value || null
+        state.selectedBoardId = nextId
+        state.planDirty = false
+        renderAll()
+        if (nextId) {
+          void refreshSnapshot(nextId)
+        }
+      })
+
+      tabsBar.addEventListener('click', e => {
+        const btn = e.target.closest('[data-tab]')
+        if (!btn) return
+        state.activeTab = btn.getAttribute('data-tab') || 'kanban'
+        renderAll()
+      })
+
+      colFilterPills.addEventListener('click', e => {
+        const btn = e.target.closest('[data-col-filter]')
+        if (!btn) return
+        state.colFilter = btn.getAttribute('data-col-filter') || 'all'
+        renderKanban()
+      })
+
+      assigneeFilter.addEventListener('change', () => {
+        state.assigneeFilter = assigneeFilter.value || ''
+        renderKanban()
+      })
+
+      // Kanban Board Delegation
+      kanbanBoard.addEventListener('click', e => {
+        const actionEl = e.target.closest('[data-action]')
+        if (actionEl) {
+          e.stopPropagation()
+          const action = actionEl.getAttribute('data-action')
+          if (action === 'toggle-col') {
+            const colKey = actionEl.getAttribute('data-col')
+            if (colKey) {
+              state.collapsedCols[colKey] = !state.collapsedCols[colKey]
+              renderKanban()
+            }
+            return
+          }
+          if (action === 'add-col-task') {
+            openNewTaskModal(actionEl.getAttribute('data-status') || 'todo')
+            return
+          }
+          const id = actionEl.getAttribute('data-id')
+          if (!id) return
+          if (action === 'move-left' || action === 'move-right') {
+            const target = actionEl.getAttribute('data-target')
+            if (target) void moveTask(id, target)
+            return
+          }
+          if (action === 'mark-done') {
+            void moveTask(id, 'done')
+            return
+          }
+          return
+        }
+
+        const cardEl = e.target.closest('[data-task-id]')
+        if (cardEl) {
+          const taskId = cardEl.getAttribute('data-task-id')
+          if (taskId) openTaskDrawer(taskId)
+        }
+      })
+
+      // Plan View Listeners
+      planScroll.addEventListener('input', e => {
+        if (e.target.id === 'plan-title-input') {
+          state.planDraftTitle = e.target.value
+          state.planDirty = true
+        } else if (e.target.id === 'plan-md-input') {
+          state.planDraftContent = e.target.value
+          state.planDirty = true
+        }
+      })
+
+      planScroll.addEventListener('click', async e => {
+        const actionEl = e.target.closest('[data-action]')
+        if (!actionEl) return
+        const action = actionEl.getAttribute('data-action')
+        if (action === 'plan-edit') {
+          state.planEditMode = true
+          renderPlanView()
+          return
+        }
+        if (action === 'plan-preview' || action === 'plan-cancel') {
+          state.planEditMode = false
+          state.planDirty = false
+          renderPlanView()
+          return
+        }
+        if (action === 'plan-sync') {
+          await syncTodoPlan()
+          return
+        }
+        if (action === 'plan-open-drawer' || action === 'open-task-id') {
+          const tid = actionEl.getAttribute('data-id')
+          if (tid) openTaskDrawer(tid)
+          return
+        }
+        if (action === 'plan-save') {
+          const boardTasks = getBoardTasks(Date.now())
+          const planTask = findBoardPlanTask(boardTasks)
+          let title = (state.planDraftTitle || '').trim() || '[PLAN] Shared Workspace Plan'
+          if (!/^\[PLAN\]/i.test(title)) {
+            title = '[PLAN] ' + title
+          }
+          const plan = state.planDraftContent || ''
+          actionEl.disabled = true
+          try {
+            let res
+            if (planTask) {
+              res = await orca.plugin.request('updateTask', {
+                id: planTask.id,
+                title,
+                plan,
+              })
+            } else {
+              res = await orca.plugin.request('createTask', {
+                board_id: state.selectedBoardId || state.snapshot.activeBoardId || undefined,
+                title,
+                description: 'Shared .PLAN document persisted in aa-server across worktrees.',
+                plan,
+                status: 'in_progress',
+                priority: 'high',
+                branch: state.snapshot.branch || undefined,
+              })
+            }
+            state.planDirty = false
+            state.planEditMode = false
+            if (res && res.snapshot) applySnapshot(res.snapshot)
+            showBanner('Saved shared .PLAN task.', 'success')
+          } catch (err) {
+            showBanner(err && err.message ? err.message : String(err), 'error')
+          } finally {
+            actionEl.disabled = false
+          }
+        }
+      })
+
+      // Panes & Handoffs View Listeners
+      handoffsScroll.addEventListener('click', async e => {
+        const actionEl = e.target.closest('[data-action]')
+        if (!actionEl) return
+        const action = actionEl.getAttribute('data-action')
+        if (action === 'toggle-handoff-form') {
+          state.handoffFormOpen = !state.handoffFormOpen
+          renderHandoffsView()
+          return
+        }
+        if (action === 'cancel-handoff-form') {
+          state.handoffFormOpen = false
+          renderHandoffsView()
+          return
+        }
+        const id = actionEl.getAttribute('data-id')
+        if (!id) return
+        if (action === 'claim-handoff' || action === 'ack-handoff') {
+          actionEl.disabled = true
+          try {
+            const res = await orca.plugin.request('ackHandoff', {
+              id,
+              action: action === 'claim-handoff' ? 'claim' : 'ack',
+              claimed_by: action === 'claim-handoff' ? 'orca' : undefined,
+            })
+            if (res && res.snapshot) applySnapshot(res.snapshot)
+          } catch (err) {
+            showBanner(err && err.message ? err.message : String(err), 'error')
+          }
+        }
+      })
+
+      handoffsScroll.addEventListener('submit', async e => {
+        if (e.target.id !== 'hf-form') return
+        e.preventDefault()
+        const titleInput = document.getElementById('hf-title')
+        const summaryInput = document.getElementById('hf-summary')
+        const toHarnessInput = document.getElementById('hf-to-harness')
+        const toPaneInput = document.getElementById('hf-to-pane')
+        const title = titleInput ? titleInput.value.trim() : ''
+        const summary = summaryInput ? summaryInput.value.trim() : ''
+        if (!title || !summary) return
+        try {
+          await orca.plugin.request('createHandoff', {
+            title,
+            summary,
+            from_harness: 'orca',
+            to_harness: toHarnessInput && toHarnessInput.value ? toHarnessInput.value : undefined,
+            to_pane_id: toPaneInput && toPaneInput.value.trim() ? toPaneInput.value.trim() : undefined,
+          })
+          state.handoffFormOpen = false
+          await refreshSnapshot(state.selectedBoardId)
+          showBanner('Dropped handoff package.', 'success')
+        } catch (err) {
+          showBanner(err && err.message ? err.message : String(err), 'error')
+        }
+      })
+
+      // Drawer Modal Listeners
+      drawerCloseBtn.addEventListener('click', closeTaskDrawer)
+      drawerCancelBtn.addEventListener('click', closeTaskDrawer)
+      drawerBackdrop.addEventListener('click', e => {
+        if (e.target === drawerBackdrop) closeTaskDrawer()
+      })
+      drawerNotesRefresh.addEventListener('click', () => {
+        if (state.selectedTaskId) void loadDrawerNotes(state.selectedTaskId)
+      })
+
+      drawerForm.addEventListener('submit', async e => {
+        e.preventDefault()
+        const id = state.selectedTaskId
+        if (!id) return
+        const title = drawerTitle.value.trim()
+        if (!title) {
+          drawerError.textContent = 'Title is required.'
+          drawerError.classList.remove('hidden')
+          return
+        }
+        drawerSaveBtn.disabled = true
+        drawerError.classList.add('hidden')
+        try {
+          const paths = drawerPaths.value
+            .split(',')
+            .map(s => s.trim())
+            .filter(Boolean)
+          const res = await orca.plugin.request('updateTask', {
+            id,
+            title,
+            status: drawerStatus.value,
+            priority: drawerPriority.value,
+            assigned_to: drawerAssignee.value === 'unassigned' ? '' : drawerAssignee.value,
+            branch: drawerBranch.value.trim() || null,
+            touched_paths: paths,
+            description: drawerDesc.value,
+            plan: drawerPlan.value,
+          })
+          if (res && res.snapshot) applySnapshot(res.snapshot)
+          closeTaskDrawer()
+        } catch (err) {
+          drawerError.textContent = err && err.message ? err.message : String(err)
+          drawerError.classList.remove('hidden')
+        } finally {
+          drawerSaveBtn.disabled = false
+        }
+      })
+
+      drawerDeleteBtn.addEventListener('click', async () => {
+        const id = state.selectedTaskId
+        if (!id) return
+        if (state.deleteConfirmId !== id) {
+          state.deleteConfirmId = id
+          drawerDeleteBtn.textContent = 'Confirm Delete?'
+          return
+        }
+        drawerDeleteBtn.disabled = true
+        try {
+          const res = await orca.plugin.request('deleteTask', { id })
+          if (res && res.snapshot) applySnapshot(res.snapshot)
+          closeTaskDrawer()
+        } catch (err) {
+          drawerError.textContent = err && err.message ? err.message : String(err)
+          drawerError.classList.remove('hidden')
+        } finally {
+          drawerDeleteBtn.disabled = false
+        }
+      })
+
+      noteForm.addEventListener('submit', async e => {
+        e.preventDefault()
+        const id = state.selectedTaskId
+        const content = noteContent.value.trim()
+        if (!id || !content) return
+        noteSubmitBtn.disabled = true
+        try {
+          await orca.plugin.request('addTaskNote', {
+            id,
+            author: noteAuthor.value || 'orca',
+            kind: noteKind.value || 'handoff',
+            content,
+          })
+          noteContent.value = ''
+          await loadDrawerNotes(id)
+        } catch (err) {
+          drawerError.textContent = err && err.message ? err.message : String(err)
+          drawerError.classList.remove('hidden')
+        } finally {
+          noteSubmitBtn.disabled = false
+        }
+      })
+
+      // New Task Modal Listeners
+      newTaskClose.addEventListener('click', closeNewTaskModal)
+      newTaskCancel.addEventListener('click', closeNewTaskModal)
+      newTaskBackdrop.addEventListener('click', e => {
+        if (e.target === newTaskBackdrop) closeNewTaskModal()
+      })
+      newTaskForm.addEventListener('submit', async e => {
+        e.preventDefault()
+        const title = ntTitle.value.trim()
+        if (!title) return
+        const submitBtn = document.getElementById('new-task-submit')
+        submitBtn.disabled = true
+        newTaskError.classList.add('hidden')
+        try {
+          const res = await orca.plugin.request('createTask', {
+            board_id: state.selectedBoardId || state.snapshot.activeBoardId || undefined,
+            title,
+            status: ntStatus.value,
+            priority: ntPriority.value,
+            assigned_to: ntAssignee.value || undefined,
+            branch: ntBranch.value.trim() || undefined,
+            description: ntDesc.value,
+            plan: ntPlan.value,
+          })
+          if (res && res.snapshot) applySnapshot(res.snapshot)
+          closeNewTaskModal()
+        } catch (err) {
+          newTaskError.textContent = err && err.message ? err.message : String(err)
+          newTaskError.classList.remove('hidden')
+        } finally {
+          submitBtn.disabled = false
+        }
+      })
+
+      // New Board Modal Listeners
+      newBoardClose.addEventListener('click', closeNewBoardModal)
+      newBoardCancel.addEventListener('click', closeNewBoardModal)
+      newBoardBackdrop.addEventListener('click', e => {
+        if (e.target === newBoardBackdrop) closeNewBoardModal()
+      })
+      newBoardForm.addEventListener('submit', async e => {
+        e.preventDefault()
+        const name = nbName.value.trim()
+        if (!name) return
+        const submitBtn = document.getElementById('new-board-submit')
+        submitBtn.disabled = true
+        newBoardError.classList.add('hidden')
+        try {
+          const res = await orca.plugin.request('createBoard', {
+            name,
+            workspace_path: nbPath.value.trim() || undefined,
+            repo: nbRepo.value.trim() || undefined,
+          })
+          if (res && res.board && res.board.id) {
+            state.selectedBoardId = res.board.id
+          }
+          if (res && res.snapshot) applySnapshot(res.snapshot)
+          closeNewBoardModal()
+        } catch (err) {
+          newBoardError.textContent = err && err.message ? err.message : String(err)
+          newBoardError.classList.remove('hidden')
+        } finally {
+          submitBtn.disabled = false
+        }
+      })
+
+      document.addEventListener('keydown', e => {
+        if (e.key === 'Escape') {
+          if (!drawerBackdrop.classList.contains('hidden')) closeTaskDrawer()
+          else if (!newTaskBackdrop.classList.contains('hidden')) closeNewTaskModal()
+          else if (!newBoardBackdrop.classList.contains('hidden')) closeNewBoardModal()
+        }
+      })
+
+      // Live 1000ms Done countdown ticker & clean age-off
+      setInterval(() => {
+        if (!state.snapshot.running) return
+        const snap = state.snapshot
+        const nowMs = Date.now()
+        const countdownEls = document.querySelectorAll('[data-done-task-id]')
+        let needsRerender = false
+        for (let i = 0; i < countdownEls.length; i++) {
+          const el = countdownEls[i]
+          const tid = el.getAttribute('data-done-task-id')
+          const task = (snap.tasks || []).find(t => t.id === tid)
+          if (!task) {
+            needsRerender = true
+            continue
+          }
+          const rem = computeDoneRemainingSecs(task, snap, nowMs)
+          el.textContent = formatCountdown(rem)
+          el.classList.toggle('urgent', rem <= 15)
+          const card = el.closest('.k-card')
+          if (card) {
+            card.classList.toggle('aging-off', rem <= 0)
+          }
+          if (rem < 0) {
+            needsRerender = true
+          }
+        }
+        if (state.selectedTaskId && !drawerDonePill.classList.contains('hidden')) {
+          const selTask = (snap.tasks || []).find(t => t.id === state.selectedTaskId)
+          if (selTask && columnForStatus(selTask.status) === 'done') {
+            const rem = computeDoneRemainingSecs(selTask, snap, nowMs)
+            drawerDonePill.textContent = formatCountdown(rem)
+            drawerDonePill.classList.toggle('urgent', rem <= 15)
+          }
+        }
+        if (needsRerender) {
+          renderTabs()
+          renderKanban()
+        }
+      }, 1000)
+
+      if (orca.plugin && orca.plugin.on) {
+        orca.plugin.on('snapshot.updated', payload => {
+          if (payload && typeof payload === 'object') {
+            applySnapshot(payload)
+          }
+        })
+        orca.plugin.on('status.changed', payload => {
+          if (payload && typeof payload === 'object') {
+            applySnapshot(payload)
+          }
+        })
+      }
+
+      void refreshSnapshot()
+    </script>
+  </body>
+</html>

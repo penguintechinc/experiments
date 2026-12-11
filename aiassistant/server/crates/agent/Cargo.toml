@@ -1,0 +1,38 @@
+[package]
+name = "aa-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aa-db.workspace = true
+aa-protocol.workspace = true
+async-trait.workspace = true
+hex.workspace = true
+keyring.workspace = true
+lru.workspace = true
+metrics.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+aa-migration.workspace = true
+rstest.workspace = true
+sea-orm.workspace = true
+sea-orm-migration.workspace = true
+wiremock.workspace = true

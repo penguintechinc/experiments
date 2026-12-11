@@ -1,0 +1,3 @@
+# Hourly memory distillation and 15-minute GitHub sync
+0 * * * * /usr/local/bin/aa-server distill --once
+*/15 * * * * /usr/local/bin/aa-server sync-all

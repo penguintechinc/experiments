@@ -1,0 +1,56 @@
+{
+  "agentic-assistant": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "command -v aa >/dev/null 2>&1 && exec aa hook antigravity SessionStart || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "command -v aa >/dev/null 2>&1 && exec aa hook antigravity PreInvocation || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v aa >/dev/null 2>&1 && exec aa hook antigravity PreToolUse || { cat >/dev/null 2>&1 || true; printf '{\"decision\":\"allow\"}\\n'; }",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v aa >/dev/null 2>&1 && exec aa hook antigravity PostToolUse || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "command -v aa >/dev/null 2>&1 && exec aa hook antigravity PostInvocation || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "command -v aa >/dev/null 2>&1 && exec aa hook antigravity Stop || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+        "timeout": 10
+      }
+    ]
+  }
+}

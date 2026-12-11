@@ -1,0 +1,19 @@
+{
+  "name": "agentic-assistant-opencode-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode 1.18.25 plugin for Agentic Assistant (EA + TPM) over HTTP-over-UDS",
+  "main": "agentic-assistant.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@opencode-ai/plugin": "1.18.25",
+    "zod": "4.1.8"
+  },
+  "devDependencies": {
+    "@types/node": "24.12.2",
+    "typescript": "5.8.2"
+  }
+}

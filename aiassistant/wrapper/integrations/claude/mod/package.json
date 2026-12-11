@@ -1,0 +1,11 @@
+{
+  "name": "agentic-assistant-claude-mod",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Claude Code right-side panel mod for Agentic Assistant (EA + TPM)",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "validate": "claude plugin validate ."
+  }
+}
