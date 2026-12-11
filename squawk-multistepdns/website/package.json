@@ -29,7 +29,7 @@
     "authentication"
   ],
   "author": "PenguinCloud",
-  "license": "AGPL-3.0",
+  "license": "MPL-2.0",
   "engines": {
     "node": ">=18.18.0"
   }
