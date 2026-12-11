@@ -17,4 +17,4 @@ These experiments are **not maintained long-term** — they exist as self-contai
 
 ## License
 
-This repository is licensed under the **GNU General Public License v2.0** — see [LICENSE](LICENSE) for details.
+This repository is licensed under the **Mozilla Public License 2.0 (MPL-2.0)** — see [LICENSE](LICENSE) for details.

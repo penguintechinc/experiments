@@ -75,7 +75,7 @@
     "multi-language"
   ],
   "author": "Penguin Tech Inc",
-  "license": "GPL-2.0-only",
+  "license": "MPL-2.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/penguintechinc/project-template"
