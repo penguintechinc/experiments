@@ -3,7 +3,7 @@ name = "orca-discord-bridge"
 version = "0.1.0"
 edition = "2024"
 description = "Discord Rich Presence and bot bridge for local Orca bots"
-license = "AGPL-3.0-only"
+license = "GPL-2.0-only"
 
 [dependencies]
 async-trait = "0.1"

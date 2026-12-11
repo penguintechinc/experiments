@@ -38,7 +38,7 @@
     "typescript"
   ],
   "author": "Penguin Tech Inc <dev@penguintech.io>",
-  "license": "AGPL-3.0",
+  "license": "GPL-2.0-only",
   "homepage": "https://www.penguintech.io",
   "repository": {
     "type": "git",
