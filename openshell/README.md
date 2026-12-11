@@ -34,4 +34,4 @@ make orca
 2. **Scoped VM-local keyring**: Instead of exposing the host's D-Bus keyring socket, each VM starts a private `dbus-run-session` + `gnome-keyring-daemon` backed by a pre-seeded unlocked `login.keyring` under `~/<agent_dot>/xdg-data/keyrings/` — zero access to host secrets, while persisting OAuth logins across concurrent ephemeral VMs.
 3. **Two-tier web access**:
    - **Approved hosts** (GitHub, model providers, package registries, custom org domains in `agent-policy.yaml`): direct R/W through OpenShell's `network_policies`.
-   - **All other websites**: blocked from direct VM egress; agents use `safe_search` (local SearXNG → DuckDuckGo) and `safe_fetch` / `safe_exec` through the host-side MCP safety barrier.
+   - **All other websites**: blocked from direct VM egress; agents use `safe_search` (local SearXNG → DuckDuckGo) and `safe_fetch` / `safe_exec` through the host-side MCP safety barrier which leverages pattern and external feeds (like ipvoid) to block known bad patterns. MCP server also leverage cloudflare malware dns endpoint by default for dns too.
