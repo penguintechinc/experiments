@@ -13,7 +13,7 @@ These experiments are **not maintained long-term** — they exist as self-contai
 | **`current-urlshortener/`** | URL shortener and link management platform prototype. | [current-urlshortener/README.md](current-urlshortener/README.md) |
 | **`openshell/`** | Standalone OpenShell VM sandbox and Safe Fetch MCP setup. | [openshell/README.md](openshell/README.md) |
 | **`orca-discord-bridge/`** | Rust CLI and Discord bridge for Orca IDE — Discord Rich Presence over local IPC plus DM and slash-command (`/orca`, `/bots`, `/status`) routing to local Orca bot webhooks. | [orca-discord-bridge/README.md](orca-discord-bridge/README.md) |
-| **`squawk-multistepdns/`** | DNS-over-HTTPS (DoH) server and client with secure authentication for clientless applications. | [squawk-multistepdns/README.md](squawk-multistepdns/README.md) |
+| **`squawk-multistepdns/`** | DNS-over-HTTPS (DoH) server and client with secure authentication and policy enforcement. Completed for [CSA's SDP Multistep DNS](https://cloudsecurityalliance.org/artifacts/integrating-dns-and-sdp-enhanced-zero-trust-policy-enforcement-20). | [squawk-multistepdns/README.md](squawk-multistepdns/README.md) |
 
 ## License
 
