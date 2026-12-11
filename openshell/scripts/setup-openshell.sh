@@ -283,12 +283,16 @@ install_default_config() {
     else
       mkdir -p "$dest"
       cat > "$wrap_dst" <<EOF
-#!/bin/sh
+#!/usr/bin/env bash
 # Wrapper for IDE / custom-command launchers (e.g. Orca) to run ${agent} inside an OpenShell microVM:
 # - Active project dir (\$PWD) mounted read-write at /workspace/project
-# - Host ~/.agents mounted read-only and ~/${agent_dot} mounted read-write at /sandbox/ (VM \$HOME=/sandbox)
+# - ~/${agent_dot} mounted read-write at /sandbox/${agent_dot} (VM \$HOME=/sandbox)
+# - Bind mount #3: if \$PWD is a git worktree, mounts parent .git dir at /workspace/.git-common
+#   with GIT_DIR/GIT_WORK_TREE (using baked /sandbox/.agents from the VM image); otherwise mounts
+#   host ~/.agents read-only at /sandbox/.agents
 # - Telemetry/stats disabled via env vars
 # - Private, VM-local dbus-run-session + gnome-keyring backed by ~/${agent_dot}/xdg-data/keyrings
+set -euo pipefail
 _img="\${OPENSHELL_SANDBOX_IMAGE:-}"
 if [ -z "\$_img" ] && [ -f "\${XDG_DATA_HOME:-\$HOME/.local/share}/openshell/agent-rootfs.tar.gz" ]; then
   _img="\${XDG_DATA_HOME:-\$HOME/.local/share}/openshell/agent-rootfs.tar.gz"
@@ -304,40 +308,75 @@ if [ -d "\$HOME/${agent_dot}" ]; then
 fi
 _pwd="\$(pwd -P)"
 _mounts="{\\"type\\":\\"bind\\",\\"source\\":\\"\${_pwd}\\",\\"target\\":\\"/workspace/project\\",\\"read_only\\":false}"
-if [ -d "\$HOME/.agents" ]; then
-  _mounts="\${_mounts},{\\"type\\":\\"bind\\",\\"source\\":\\"\$HOME/.agents\\",\\"target\\":\\"/sandbox/.agents\\",\\"read_only\\":true}"
-fi
 if [ -d "\$HOME/${agent_dot}" ]; then
   _mounts="\${_mounts},{\\"type\\":\\"bind\\",\\"source\\":\\"\$HOME/${agent_dot}\\",\\"target\\":\\"/sandbox/${agent_dot}\\",\\"read_only\\":false}"
 fi
-_drv="{\\"vm\\":{\\"mounts\\":[\${_mounts}]}}"
-if [ -n "\$_img" ]; then
-  exec "\${OPENSHELL_BIN:-${dest}/openshell}" sandbox create \\
-    --from "\$_img" \\
-    --policy "\${OPENSHELL_POLICY:-${config_dir}/agent-policy.yaml}" \\
-    --driver-config-json "\$_drv" \\
-    --env DO_NOT_TRACK=1 \\
-    --env DISABLE_TELEMETRY=1 \\
-    --env DISABLE_ERROR_REPORTING=1 \\
-    --env CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \\
-    --env XDG_CONFIG_HOME=/sandbox/${agent_dot}/xdg-config \\
-    --env XDG_DATA_HOME=/sandbox/${agent_dot}/xdg-data \\
-    --env XDG_CACHE_HOME=/sandbox/${agent_dot}/xdg-cache \\
-    --env XDG_STATE_HOME=/sandbox/${agent_dot}/xdg-state \\
-    ${keep_flag} -- dbus-run-session -- sh -c '${exec_cmd}' -- "\$@"
+_git_dir_vm=""
+if [ -f "\${_pwd}/.git" ]; then
+  _wt_gitdir="\$(sed -n 's/^gitdir:[[:space:]]*//p' "\${_pwd}/.git" | head -n 1)"
+  case "\$_wt_gitdir" in
+    */worktrees/*)
+      _git_common="\${_wt_gitdir%/worktrees/*}"
+      _git_rel="\${_wt_gitdir#"\${_git_common}"/}"
+      if [ -d "\$_git_common" ]; then
+        _mounts="\${_mounts},{\\"type\\":\\"bind\\",\\"source\\":\\"\${_git_common}\\",\\"target\\":\\"/workspace/.git-common\\",\\"read_only\\":false}"
+        _git_dir_vm="/workspace/.git-common/\${_git_rel}"
+      fi
+      ;;
+  esac
 fi
-exec "\${OPENSHELL_BIN:-${dest}/openshell}" sandbox create \\
-  --policy "\${OPENSHELL_POLICY:-${config_dir}/agent-policy.yaml}" \\
-  --driver-config-json "\$_drv" \\
-  --env DO_NOT_TRACK=1 \\
-  --env DISABLE_TELEMETRY=1 \\
-  --env DISABLE_ERROR_REPORTING=1 \\
-  --env CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \\
-  --env XDG_CONFIG_HOME=/sandbox/${agent_dot}/xdg-config \\
-  --env XDG_DATA_HOME=/sandbox/${agent_dot}/xdg-data \\
-  --env XDG_CACHE_HOME=/sandbox/${agent_dot}/xdg-cache \\
-  --env XDG_STATE_HOME=/sandbox/${agent_dot}/xdg-state \\
-  ${keep_flag} -- dbus-run-session -- sh -c '${exec_cmd}' -- "\$@"
+if [ -z "\$_git_dir_vm" ] && [ -d "\$HOME/.agents" ]; then
+  _mounts="\${_mounts},{\\"type\\":\\"bind\\",\\"source\\":\\"\$HOME/.agents\\",\\"target\\":\\"/sandbox/.agents\\",\\"read_only\\":true}"
+fi
+_drv="{\\"vm\\":{\\"mounts\\":[\${_mounts}]}}"
+_git_name="\$(git config user.name 2>/dev/null || true)"
+_git_email="\$(git config user.email 2>/dev/null || true)"
+# Resolve GitHub token on the host (never logged, never passed on argv; injected via --env-from GH_TOKEN):
+#   1. Already exported GH_TOKEN / GITHUB_TOKEN
+#   2. Dedicated sandbox token from host keychain (service=penguintech-openshell, account=GITHUB_TOKEN) or 0600 keys.env
+#   3. Fallback to host gh CLI keyring (gh auth token)
+_gh_token="\${GH_TOKEN:-\${GITHUB_TOKEN:-}}"
+if [ -z "\$_gh_token" ] && command -v secret-tool >/dev/null 2>&1; then
+  _gh_token="\$(secret-tool lookup service "\${OPENSHELL_KEYCHAIN_SERVICE:-penguintech-openshell}" account GITHUB_TOKEN 2>/dev/null || true)"
+elif [ -z "\$_gh_token" ] && command -v security >/dev/null 2>&1; then
+  _gh_token="\$(security find-generic-password -s "\${OPENSHELL_KEYCHAIN_SERVICE:-penguintech-openshell}" -a GITHUB_TOKEN -w 2>/dev/null || true)"
+fi
+if [ -z "\$_gh_token" ] && [ -f "\${OPENSHELL_KEYS_FILE:-\$HOME/.config/openshell/keys.env}" ]; then
+  _gh_line="\$(grep -E '^GITHUB_TOKEN=' "\${OPENSHELL_KEYS_FILE:-\$HOME/.config/openshell/keys.env}" 2>/dev/null | tail -n 1 || true)"
+  _gh_token="\${_gh_line#*=}"
+fi
+if [ -z "\$_gh_token" ] && command -v gh >/dev/null 2>&1; then
+  _gh_token="\$(gh auth token 2>/dev/null || true)"
+fi
+cmd=("\${OPENSHELL_BIN:-${dest}/openshell}" sandbox create)
+[ -n "\$_img" ] && cmd+=(--from "\$_img")
+cmd+=(
+  --policy "\${OPENSHELL_POLICY:-${config_dir}/agent-policy.yaml}"
+  --driver-config-json "\$_drv"
+  --env DO_NOT_TRACK=1
+  --env DISABLE_TELEMETRY=1
+  --env DISABLE_ERROR_REPORTING=1
+  --env CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+  --env "XDG_CONFIG_HOME=/sandbox/${agent_dot}/xdg-config"
+  --env "XDG_DATA_HOME=/sandbox/${agent_dot}/xdg-data"
+  --env "XDG_CACHE_HOME=/sandbox/${agent_dot}/xdg-cache"
+  --env "XDG_STATE_HOME=/sandbox/${agent_dot}/xdg-state"
+)
+if [ -n "\$_git_dir_vm" ]; then
+  cmd+=(--env "GIT_DIR=\${_git_dir_vm}" --env "GIT_WORK_TREE=/workspace/project")
+fi
+if [ -n "\$_git_name" ]; then
+  cmd+=(--env "GIT_AUTHOR_NAME=\${_git_name}" --env "GIT_COMMITTER_NAME=\${_git_name}")
+fi
+if [ -n "\$_git_email" ]; then
+  cmd+=(--env "GIT_AUTHOR_EMAIL=\${_git_email}" --env "GIT_COMMITTER_EMAIL=\${_git_email}")
+fi
+if [ -n "\$_gh_token" ]; then
+  export GH_TOKEN="\$_gh_token"
+  cmd+=(--env-from GH_TOKEN)
+fi
+cmd+=(${keep_flag} -- dbus-run-session -- sh -c '${exec_cmd}' -- "\$@")
+exec "\${cmd[@]}"
 EOF
       chmod 0755 "$wrap_dst"
       ok "Installed IDE agent wrapper: ${wrap_dst}"
@@ -498,7 +537,8 @@ setup_searxng() {
     ok "Installed SearXNG config (DuckDuckGo + JSON): ${settings_dst}"
   fi
 
-  if "$rt" ps --format '{{.Names}}' 2>/dev/null | grep -qx 'penguintech-searxng'; then
+  if "$rt" ps --format '{{.Names}}' 2>/dev/null | grep -qx 'penguintech-searxng' \
+      || curl -sf http://127.0.0.1:8888/ >/dev/null 2>&1; then
     ok "SearXNG container (penguintech-searxng) already running on 127.0.0.1:8888"
   else
     "$rt" rm -f penguintech-searxng >/dev/null 2>&1 || true

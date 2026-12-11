@@ -41,10 +41,14 @@ RUN npm install -g --no-audit --no-fund \
 COPY bin/ /usr/local/bin/
 RUN chmod 0755 /usr/local/bin/* 2>/dev/null || true
 
+# System git defaults for mounted host worktrees + gh credential helper
+RUN git config --system safe.directory '*' \
+    && git config --system credential.helper '!gh auth git-credential'
+
 # Non-root sandbox user matching OpenShell's default process policy
 RUN id -u sandbox >/dev/null 2>&1 || useradd -m -s /bin/bash sandbox \
-    && mkdir -p /workspace \
-    && chown -R sandbox:sandbox /workspace
+    && mkdir -p /workspace /sandbox \
+    && chown -R sandbox:sandbox /workspace /sandbox
 
 USER sandbox
 WORKDIR /workspace

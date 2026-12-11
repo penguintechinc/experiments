@@ -19,6 +19,7 @@ filesystem_policy:
     - /dev/ptmx
     - /dev/pts
     - /workspace/project
+    - /workspace/.git-common
     - /sandbox
     - /home/ubuntu
     - /home/sandbox
