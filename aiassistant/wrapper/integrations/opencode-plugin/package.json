@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@opencode-ai/plugin": "1.18.25",
-    "zod": "4.1.8"
+    "zod": "4.6.6"
   },
   "devDependencies": {
     "@types/node": "24.12.2",
