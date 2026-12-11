@@ -1,0 +1,16 @@
+{
+  "name": "agentic-assistant-orca-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Orca IDE trusted-worker plugin for Agentic Assistant (EA + TPM)",
+  "main": "src/worker.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "validate": "orca plugin validate ."
+  },
+  "devDependencies": {
+    "@types/node": "24.12.2",
+    "typescript": "5.8.2"
+  }
+}

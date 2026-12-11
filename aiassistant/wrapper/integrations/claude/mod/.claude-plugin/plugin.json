@@ -1,0 +1,11 @@
+{
+  "name": "agentic-assistant-panel",
+  "version": "0.1.0",
+  "description": "Right-side Kanban, live EA/TPM status, active panes, and handoff panel for cross-provider AI collaboration",
+  "author": {
+    "name": "PenguinTech",
+    "url": "https://penguintech.io"
+  },
+  "license": "GPL-2.0-only",
+  "types": "./types/index.d.ts"
+}

@@ -1,0 +1,80 @@
+{
+  "manifestVersion": 2,
+  "id": "agentic-assistant",
+  "name": "Agentic Assistant (EA + TPM)",
+  "version": "0.1.0",
+  "description": "Agentic Assistant (EA + TPM) sidebar panel, aa-server/aa-edge auto-launcher, status bar indicator, and Orca agent lifecycle hooks.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "agentic-assistant",
+        "title": "Agentic Assistant",
+        "icon": "bot",
+        "entry": "panel/index.html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "agentic-assistant.start-server",
+        "title": "Agentic Assistant: Start Server & Edge"
+      },
+      {
+        "id": "agentic-assistant.status",
+        "title": "Agentic Assistant: Server & EA/TPM Status"
+      },
+      {
+        "id": "agentic-assistant.toggle-ea",
+        "title": "Agentic Assistant: Toggle EA Mode"
+      },
+      {
+        "id": "agentic-assistant.toggle-tpm",
+        "title": "Agentic Assistant: Toggle TPM Mode"
+      },
+      {
+        "id": "agentic-assistant.handoff",
+        "title": "Agentic Assistant: Create Context Handoff"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "agentic-assistant-status",
+        "text": "AA: …",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "Agentic Assistant (EA + TPM) — click for status",
+        "command": "agentic-assistant.status"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "agent.prompt.before",
+        "onError": "pass"
+      },
+      {
+        "event": "agent.tool.before",
+        "onError": "pass"
+      },
+      {
+        "event": "agent.tool.after",
+        "onError": "pass"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "terminal:send"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}

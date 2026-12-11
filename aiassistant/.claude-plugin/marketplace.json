@@ -1,0 +1,19 @@
+{
+  "name": "agentic-assistant",
+  "owner": {
+    "name": "Penguin Tech Inc"
+  },
+  "description": "Cross-harness AI Executive Assistant, TPM/Kanban, and hybrid Dev code-graph plugin (replaces agentic-kanban)",
+  "plugins": [
+    {
+      "name": "agentic-assistant",
+      "source": "./wrapper/integrations/claude/plugin",
+      "description": "Agentic Assistant plugin: Code-Mode MCP (aa_discover/aa_exec), lifecycle hooks, EA/TPM/DEV memory, Kanban, and handoffs"
+    },
+    {
+      "name": "agentic-assistant-panel",
+      "source": "./wrapper/integrations/claude/mod",
+      "description": "Agentic Assistant right-side Kanban, live EA/TPM status, active panes, and handoff sidebar panel"
+    }
+  ]
+}

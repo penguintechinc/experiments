@@ -1,0 +1,58 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noEmit": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "isolatedModules": true,
+    "skipLibCheck": true,
+    "lib": [
+      "ES2022",
+      "DOM"
+    ],
+    "paths": {
+      "orca/worker": [
+        "./.orca/types/orca-worker/index.d.ts",
+        "./types/orca-worker-fallback.d.ts"
+      ],
+      "orca/host": [
+        "./.orca/types/orca-host/index.d.ts",
+        "./types/orca-worker-fallback.d.ts"
+      ],
+      "node:buffer": [
+        "./node_modules/@types/node/buffer.d.ts",
+        "./types/node-builtins.d.ts"
+      ],
+      "node:child_process": [
+        "./node_modules/@types/node/child_process.d.ts",
+        "./types/node-builtins.d.ts"
+      ],
+      "node:http": [
+        "./node_modules/@types/node/http.d.ts",
+        "./types/node-builtins.d.ts"
+      ],
+      "node:os": [
+        "./node_modules/@types/node/os.d.ts",
+        "./types/node-builtins.d.ts"
+      ],
+      "node:path": [
+        "./node_modules/@types/node/path.d.ts",
+        "./types/node-builtins.d.ts"
+      ],
+      "node:process": [
+        "./node_modules/@types/node/process.d.ts",
+        "./types/node-builtins.d.ts"
+      ],
+      "node:timers": [
+        "./node_modules/@types/node/timers.d.ts",
+        "./types/node-builtins.d.ts"
+      ]
+    }
+  },
+  "include": [
+    ".orca/types",
+    "src/worker.ts"
+  ]
+}

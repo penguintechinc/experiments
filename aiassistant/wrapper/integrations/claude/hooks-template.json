@@ -1,0 +1,106 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v aa >/dev/null 2>&1 && exec aa hook claude SessionStart || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v aa >/dev/null 2>&1 && exec aa hook claude UserPromptSubmit || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v aa >/dev/null 2>&1 && exec aa hook claude PreToolUse || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v aa >/dev/null 2>&1 && exec aa hook claude PostToolUse || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v aa >/dev/null 2>&1 && exec aa hook claude PreCompact || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v aa >/dev/null 2>&1 && exec aa hook claude PostCompact || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v aa >/dev/null 2>&1 && exec aa hook claude Stop || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v aa >/dev/null 2>&1 && exec aa hook claude SubagentStart || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v aa >/dev/null 2>&1 && exec aa hook claude SubagentStop || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,52 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "paths": {
+      "@opencode-ai/plugin": [
+        "./node_modules/@opencode-ai/plugin/dist/index.d.ts",
+        "./types/opencode-fallback.d.ts"
+      ],
+      "node:buffer": [
+        "./node_modules/@types/node/buffer.d.ts",
+        "./types/node-builtins.d.ts"
+      ],
+      "node:child_process": [
+        "./node_modules/@types/node/child_process.d.ts",
+        "./types/node-builtins.d.ts"
+      ],
+      "node:crypto": [
+        "./node_modules/@types/node/crypto.d.ts",
+        "./types/node-builtins.d.ts"
+      ],
+      "node:http": [
+        "./node_modules/@types/node/http.d.ts",
+        "./types/node-builtins.d.ts"
+      ],
+      "node:os": [
+        "./node_modules/@types/node/os.d.ts",
+        "./types/node-builtins.d.ts"
+      ],
+      "node:path": [
+        "./node_modules/@types/node/path.d.ts",
+        "./types/node-builtins.d.ts"
+      ],
+      "node:process": [
+        "./node_modules/@types/node/process.d.ts",
+        "./types/node-builtins.d.ts"
+      ],
+      "node:timers": [
+        "./node_modules/@types/node/timers.d.ts",
+        "./types/node-builtins.d.ts"
+      ]
+    }
+  },
+  "include": [
+    "agentic-assistant.ts"
+  ]
+}

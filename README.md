@@ -8,7 +8,8 @@ These experiments are **not maintained long-term** — they exist as self-contai
 
 | Experiment | Description | README |
 |---|---|---|
-| **`agentic-kanban/`** | Local-first, multi-provider AI agent collaboration board (Rust + SQLite + React) with MCP server, GitHub Projects v2 sync, Orca IDE plugin, and Claude IDE right-side panel mod. | [agentic-kanban/README.md](agentic-kanban/README.md) |
+| **`agentic-kanban/`** | Local-first, multi-provider AI agent collaboration board (Rust + SQLite + React) with MCP server, GitHub Projects v2 sync, Orca IDE plugin, and Claude IDE right-side panel mod. *(Superseded by `aiassistant/`.)* | [agentic-kanban/README.md](agentic-kanban/README.md) |
+| **`aiassistant/`** | Cross-harness AI Executive Assistant (EA), TPM/Kanban, and hybrid Dev code-graph sidecar (Rust + SQLite/pgvector `halfvec` + React) with Code-Mode MCP, UTCP, subagent crash recovery, and native plugins for Claude, Codex, Antigravity, OpenCode, and Orca. | [aiassistant/README.md](aiassistant/README.md) |
 | **`current/`** | URL shortener and link management platform prototype. | [current/README.md](current/README.md) |
 | **`orca-discord-bridge/`** | Rust CLI and Discord bridge for Orca IDE — Discord Rich Presence over local IPC plus DM and slash-command (`/orca`, `/bots`, `/status`) routing to local Orca bot webhooks. | [orca-discord-bridge/README.md](orca-discord-bridge/README.md) |
 | **`squawk/`** | DNS-over-HTTPS (DoH) server and client with secure authentication for clientless applications. | [squawk/README.md](squawk/README.md) |

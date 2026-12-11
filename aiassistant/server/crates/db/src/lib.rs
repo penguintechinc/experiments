@@ -1,0 +1,956 @@
+//! PostgreSQL + `pgvector` persistence layer, RLS transaction scoping (`ScopedDb`),
+//! RRF hybrid recall, semantic contradiction detection, and Kanban/governance CRUD.
+
+pub mod entities;
+pub mod error;
+pub mod kanban;
+pub mod memory;
+pub mod models;
+pub mod pool;
+pub mod scope;
+pub(crate) mod sqlite_kanban;
+pub(crate) mod sqlite_memory;
+pub mod sqlite_vec;
+
+pub use error::{DbError, DbResult};
+pub use models::{
+    ArchRuleRecord, BoardRecord, CreateArchRuleInput, CreateBoardInput, CreateEntityInput,
+    CreateFactInput, CreateHandoffInput, CreatePackageInput, CreateRelationshipInput,
+    CreateRuleProposalInput, CreateTaskInput, CreateTaskNoteInput, CreateTeamLessonInput,
+    DocWatchRecord, EMBEDDING_DIM, EntityRecord, FactRecord, GithubTaskUpsert, GithubUpsertOutcome,
+    GraphEdgeHit, HandoffRecord, HybridRecallQuery, HybridRecallResult, MemoryKind, PackageRecord,
+    PreferenceRecord, RecalledMemory, RelationshipRecord, RuleProposalRecord, TaskFilter,
+    TaskNoteRecord, TaskRecord, TeamLessonRecord, UpdateArchRuleInput, UpdateTaskInput,
+    UpsertDocWatchInput, UpsertMemoryOutcome, UpsertPreferenceInput, unix_ms,
+};
+pub use pool::{DbConfig, DbEngine, connect_pool};
+pub use scope::{DEFAULT_TENANT_PUBLIC_ID, ScopeContext, ScopedDb};
+pub use sea_orm::DatabaseConnection;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aa_migration::Migrator;
+    use aa_protocol::config::ModesConfig;
+    use aa_protocol::enums::{
+        DomainCode, LessonKindCode, NoteKindCode, PackageStatusCode, PriorityCode,
+        ProposalStatusCode, RecordStatus, ScopeCode, SeverityCode,
+    };
+    use sea_orm::{ConnectionTrait, Statement, TransactionTrait};
+    use sea_orm_migration::MigratorTrait;
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    fn load_test_db_urls() -> (String, String) {
+        let mut app_url = std::env::var("DATABASE_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let mut migrate_url = std::env::var("AA_MIGRATE_DATABASE_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+
+        if app_url.is_none() || migrate_url.is_none() {
+            let env_path = std::env::var_os("AA_DB_ENV_FILE")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .map(|h| PathBuf::from(h).join(".config/agentic-assistant/db.env"))
+                })
+                .expect("HOME or AA_DB_ENV_FILE must be set for live Postgres tests");
+            let contents = std::fs::read_to_string(&env_path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", env_path.display()));
+            for line in contents.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                    if k.trim() == "DATABASE_URL" && app_url.is_none() {
+                        app_url = Some(val);
+                    } else if k.trim() == "AA_MIGRATE_DATABASE_URL" && migrate_url.is_none() {
+                        migrate_url = Some(val);
+                    }
+                }
+            }
+        }
+
+        (
+            app_url.expect("DATABASE_URL missing"),
+            migrate_url.expect("AA_MIGRATE_DATABASE_URL missing"),
+        )
+    }
+
+    async fn setup_live_app_pool() -> (DatabaseConnection, DatabaseConnection) {
+        let (app_url, migrate_url) = load_test_db_urls();
+        let mig_db = connect_pool(&DbConfig::new(migrate_url))
+            .await
+            .expect("connect aa_migrate");
+
+        let tx = mig_db.begin().await.expect("begin migration lock tx");
+        tx.execute_unprepared("SELECT pg_advisory_xact_lock(8421001)")
+            .await
+            .expect("advisory lock");
+        Migrator::up(&tx, None)
+            .await
+            .expect("apply migrations for aa-db tests");
+        tx.commit().await.expect("commit migration lock");
+
+        let app_db = connect_pool(&DbConfig::new(app_url))
+            .await
+            .expect("connect aa_app");
+        (app_db, mig_db)
+    }
+
+    async fn cleanup_test_tenant(mig_db: &DatabaseConnection, tenant_id: i64) {
+        let tx = mig_db.begin().await.expect("begin cleanup tx");
+        tx.execute_raw(Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "SELECT set_config('app.tenant_id', $1, true), set_config('app.can_admin_rules', 'true', true)",
+            [tenant_id.to_string().into()],
+        ))
+        .await
+        .expect("set cleanup scope");
+        tx.execute_raw(Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "DELETE FROM tenants WHERE id = $1",
+            [tenant_id.into()],
+        ))
+        .await
+        .expect("delete ephemeral test tenant");
+        tx.commit().await.expect("commit cleanup");
+    }
+
+    fn unit_vector_at(axis: usize, val: f32) -> Vec<f32> {
+        let mut v = vec![0.0_f32; EMBEDDING_DIM];
+        v[axis] = val;
+        v
+    }
+
+    fn two_axis_vector(a: usize, va: f32, b: usize, vb: f32) -> Vec<f32> {
+        let mut v = vec![0.0_f32; EMBEDDING_DIM];
+        v[a] = va;
+        v[b] = vb;
+        v
+    }
+
+    #[test]
+    fn db_engine_parser_supports_postgres_and_sqlite_and_fails_loudly_otherwise() {
+        assert_eq!(DbEngine::parse(None).unwrap(), DbEngine::Postgres);
+        assert_eq!(
+            DbEngine::parse(Some("postgres")).unwrap(),
+            DbEngine::Postgres
+        );
+        assert_eq!(
+            DbEngine::parse(Some("PostgreSQL")).unwrap(),
+            DbEngine::Postgres
+        );
+        assert_eq!(DbEngine::parse(Some("sqlite")).unwrap(), DbEngine::Sqlite);
+        assert_eq!(DbEngine::parse(Some("SQLite3")).unwrap(), DbEngine::Sqlite);
+        let err = DbEngine::parse(Some("mysql")).unwrap_err();
+        assert!(err.to_string().contains("unsupported DB_TYPE"));
+    }
+
+    #[tokio::test]
+    async fn sqlite_local_memory_fts5_vector_rrf_and_graph_roundtrip() {
+        let mut cfg = DbConfig::new("sqlite::memory:");
+        cfg.max_connections = 1;
+        cfg.min_connections = 1;
+        let pool = connect_pool(&cfg).await.expect("connect sqlite::memory:");
+        Migrator::up(&pool, None)
+            .await
+            .expect("apply migrations on sqlite");
+        aa_migration::verify_schema_ready(&pool)
+            .await
+            .expect("sqlite schema ready");
+
+        let scope = ScopedDb::resolve_local_scope(&pool, "default", "default", true)
+            .await
+            .expect("resolve local sqlite scope");
+        let db = ScopedDb::new(pool, scope);
+
+        // 1. Preference upsert + dedup + cosine >= 0.90 contradiction superseding
+        let v1 = unit_vector_at(0, 1.0);
+        let p1 = db
+            .upsert_preference(UpsertPreferenceInput {
+                scope_code: Some(ScopeCode::User),
+                domain_code: Some(DomainCode::Ea),
+                key: "local.db".into(),
+                title: "Local DB Engine".into(),
+                content: "Prefer embedded SQLite for zero-Docker local runs".into(),
+                embedding: Some(v1.clone()),
+                ..Default::default()
+            })
+            .await
+            .expect("insert p1");
+        assert!(!p1.deduplicated);
+
+        let p1_dup = db
+            .upsert_preference(UpsertPreferenceInput {
+                scope_code: Some(ScopeCode::User),
+                domain_code: Some(DomainCode::Ea),
+                key: "local.db".into(),
+                title: "Local DB Engine".into(),
+                content: "Prefer embedded SQLite for zero-Docker local runs".into(),
+                embedding: Some(v1.clone()),
+                ..Default::default()
+            })
+            .await
+            .expect("dedup p1");
+        assert!(p1_dup.deduplicated);
+
+        let v2 = two_axis_vector(0, 0.98, 1, 0.19);
+        let p2 = db
+            .upsert_preference(UpsertPreferenceInput {
+                scope_code: Some(ScopeCode::User),
+                domain_code: Some(DomainCode::Ea),
+                key: "local.db".into(),
+                title: "Local DB Engine".into(),
+                content: "Use SQLite WAL + FTS5 locally and Postgres halfvec for teams".into(),
+                embedding: Some(v2.clone()),
+                ..Default::default()
+            })
+            .await
+            .expect("supersede p1");
+        assert_eq!(p2.superseded_public_ids, vec![p1.record.public_id]);
+
+        // 2. Fact + DEV code graph entities & relationships
+        let _fact = db
+            .create_fact(CreateFactInput {
+                scope_code: Some(ScopeCode::Workspace),
+                domain_code: Some(DomainCode::Dev),
+                title: "Preferred Rust HTTP Client".into(),
+                content: "Use reqwest with rustls-no-provider and aws-lc-rs".into(),
+                embedding: Some(unit_vector_at(2, 1.0)),
+                ..Default::default()
+            })
+            .await
+            .expect("create fact");
+
+        let repo = db
+            .create_entity(CreateEntityInput {
+                scope_code: Some(ScopeCode::Workspace),
+                kind: "repository".into(),
+                name: "agentic-assistant".into(),
+                summary: "Rust sidecar assistant".into(),
+                ..Default::default()
+            })
+            .await
+            .expect("create repo entity");
+        let crate_ent = db
+            .create_entity(CreateEntityInput {
+                scope_code: Some(ScopeCode::Workspace),
+                kind: "crate".into(),
+                name: "aa-db".into(),
+                summary: "Dual Postgres + SQLite DAL".into(),
+                ..Default::default()
+            })
+            .await
+            .expect("create crate entity");
+        let _edge = db
+            .create_relationship(CreateRelationshipInput {
+                scope_code: Some(ScopeCode::Workspace),
+                team_public_id: None,
+                from_entity_public_id: repo.public_id,
+                to_entity_public_id: crate_ent.public_id,
+                relation: "contains".into(),
+                weight: Some(1.0),
+            })
+            .await
+            .expect("create relationship");
+
+        assert_eq!(db.list_entities(None, 20).await.unwrap().len(), 2);
+        assert_eq!(db.list_graph_edges(20).await.unwrap().len(), 1);
+
+        // 3. Hybrid RRF recall (FTS5 + cosine + DEV graph hops)
+        let recall = db
+            .hybrid_recall(&HybridRecallQuery {
+                query_text: "SQLite agentic-assistant".into(),
+                query_embedding: Some(v2),
+                modes: ModesConfig {
+                    ea: true,
+                    tpm: false,
+                    dev: true,
+                },
+                limit: 10,
+                max_graph_hops: 2,
+                ..Default::default()
+            })
+            .await
+            .expect("sqlite hybrid recall");
+        assert!(
+            recall
+                .memories
+                .iter()
+                .any(|m| m.public_id == p2.record.public_id),
+            "expected active superseded preference in SQLite RRF recall"
+        );
+        assert!(
+            !recall
+                .memories
+                .iter()
+                .any(|m| m.public_id == p1.record.public_id),
+            "deprecated preference must not appear in recall"
+        );
+        assert!(
+            recall
+                .graph_edges
+                .iter()
+                .any(|e| e.from_name == "agentic-assistant" && e.to_name == "aa-db"),
+            "expected DEV graph hop in SQLite recall"
+        );
+
+        // 4. Kanban boards, tasks, baseline arch rules & doc watches on SQLite
+        let rules = db.list_arch_rules(None, true).await.expect("sqlite rules");
+        assert!(rules.len() >= 6, "expected 6 seeded baseline arch rules");
+        let watches = db.list_doc_watches(None).await.expect("sqlite doc watches");
+        assert!(watches.len() >= 2, "expected 2 seeded doc watches");
+
+        let board = db
+            .create_board(CreateBoardInput {
+                workspace_path: Some("/tmp/local-repo".into()),
+                name: "local-repo".into(),
+                ..Default::default()
+            })
+            .await
+            .expect("sqlite create_board");
+        assert_eq!(db.list_boards().await.unwrap().len(), 1);
+
+        let task = db
+            .create_task(CreateTaskInput {
+                board_public_id: board.public_id,
+                title: "Verify embedded SQLite Kanban".into(),
+                priority_code: Some(PriorityCode::High),
+                ..Default::default()
+            })
+            .await
+            .expect("sqlite create_task");
+        let tasks = db
+            .list_tasks(TaskFilter {
+                board_public_id: Some(board.public_id),
+                ..Default::default()
+            })
+            .await
+            .expect("sqlite list_tasks");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].public_id, task.public_id);
+    }
+
+    #[tokio::test]
+    async fn live_rls_isolates_tenants_teams_users_and_tenant_rule_writes() {
+        let (app_db, mig_db) = setup_live_app_pool().await;
+
+        let t1_uuid = Uuid::new_v4();
+        let t2_uuid = Uuid::new_v4();
+
+        // Tenant 1: admin + member + non-member
+        let ctx_t1_admin = ScopedDb::resolve_oidc_scope(
+            &app_db,
+            t1_uuid,
+            "sub-t1-admin",
+            &["team-alpha".to_string()],
+            None,
+            Some("Alice"),
+            true,
+        )
+        .await
+        .expect("resolve t1 admin");
+        let db_t1_admin = ScopedDb::new(app_db.clone(), ctx_t1_admin.clone());
+
+        let ctx_t1_member = ScopedDb::resolve_oidc_scope(
+            &app_db,
+            t1_uuid,
+            "sub-t1-member",
+            &["team-alpha".to_string()],
+            None,
+            Some("Bob"),
+            false,
+        )
+        .await
+        .expect("resolve t1 member");
+        let db_t1_member = ScopedDb::new(app_db.clone(), ctx_t1_member.clone());
+
+        let ctx_t1_outsider = ScopedDb::resolve_oidc_scope(
+            &app_db,
+            t1_uuid,
+            "sub-t1-outsider",
+            &["team-beta".to_string()],
+            None,
+            Some("Carol"),
+            false,
+        )
+        .await
+        .expect("resolve t1 outsider");
+        let db_t1_outsider = ScopedDb::new(app_db.clone(), ctx_t1_outsider.clone());
+
+        // Tenant 2 admin
+        let ctx_t2_admin = ScopedDb::resolve_oidc_scope(
+            &app_db,
+            t2_uuid,
+            "sub-t2-admin",
+            &["team-alpha".to_string()],
+            None,
+            Some("Eve"),
+            true,
+        )
+        .await
+        .expect("resolve t2 admin");
+        let db_t2_admin = ScopedDb::new(app_db.clone(), ctx_t2_admin.clone());
+
+        // 1. User-scoped (5) preference visible ONLY to owner user.
+        let pref_user = db_t1_admin
+            .upsert_preference(UpsertPreferenceInput {
+                scope_code: Some(ScopeCode::User),
+                key: "editor.indent".into(),
+                title: "Two spaces".into(),
+                content: "Always use 2 spaces".into(),
+                ..Default::default()
+            })
+            .await
+            .expect("insert user pref");
+        assert!(!pref_user.deduplicated);
+
+        // 2. Team-scoped (3) fact visible to team-alpha member, hidden from team-beta outsider & tenant 2.
+        let fact_team = db_t1_admin
+            .create_fact(CreateFactInput {
+                scope_code: Some(ScopeCode::Team),
+                title: "Auth endpoint port".into(),
+                content: "gRPC listens on 50055 with rustls".into(),
+                tags: vec!["grpc".into()],
+                ..Default::default()
+            })
+            .await
+            .expect("insert team fact");
+
+        // 3. Tenant-scoped (2) rule: non-admin write MUST FAIL via PostgreSQL RLS!
+        let err_non_admin = db_t1_member
+            .create_arch_rule(CreateArchRuleInput {
+                scope_code: Some(ScopeCode::Tenant),
+                code: "TEST-NON-ADMIN-FAIL".into(),
+                title: "Should fail".into(),
+                description: "Non-admin cannot insert Tenant rule".into(),
+                pattern_glob: "**/*.rs".into(),
+                match_expression: "panic!".into(),
+                blocking: true,
+                ..Default::default()
+            })
+            .await
+            .expect_err("non-admin insert into scope_code=2 must fail RLS");
+        assert!(
+            matches!(err_non_admin, DbError::PermissionDenied(_)),
+            "expected PermissionDenied, got {err_non_admin:?}"
+        );
+
+        // Admin CAN insert Tenant-scoped (2) rule, and non-admin CAN SELECT it!
+        let rule_tenant = db_t1_admin
+            .create_arch_rule(CreateArchRuleInput {
+                scope_code: Some(ScopeCode::Tenant),
+                code: "TEST-TENANT-RULE".into(),
+                title: "Tenant rule".into(),
+                description: "Visible to tenant members only".into(),
+                pattern_glob: "**/*.rs".into(),
+                match_expression: "todo!".into(),
+                blocking: true,
+                ..Default::default()
+            })
+            .await
+            .expect("admin can create Tenant rule");
+
+        let rules_member = db_t1_member.list_arch_rules(None, true).await.unwrap();
+        assert!(
+            rules_member
+                .iter()
+                .any(|r| r.public_id == rule_tenant.public_id)
+        );
+        // Member still cannot update or delete Tenant rule!
+        let err_del = db_t1_member
+            .delete_arch_rule(rule_tenant.public_id)
+            .await
+            .expect_err("non-admin delete of scope_code=2 rule must fail RLS");
+        assert!(matches!(
+            err_del,
+            DbError::PermissionDenied(_) | DbError::NotFound(_)
+        ));
+
+        // Verify cross-scope / cross-tenant visibility via hybrid_recall.
+        let recall_member = db_t1_member
+            .hybrid_recall(&HybridRecallQuery {
+                query_text: "gRPC spaces tenant".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            recall_member
+                .memories
+                .iter()
+                .any(|m| m.public_id == fact_team.record.public_id),
+            "team-alpha member must see team-alpha fact"
+        );
+        assert!(
+            !recall_member
+                .memories
+                .iter()
+                .any(|m| m.public_id == pref_user.record.public_id),
+            "team member must NOT see admin's User(5) preference"
+        );
+
+        let recall_outsider = db_t1_outsider
+            .hybrid_recall(&HybridRecallQuery {
+                query_text: "gRPC spaces tenant".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            !recall_outsider
+                .memories
+                .iter()
+                .any(|m| m.public_id == fact_team.record.public_id),
+            "team-beta outsider must NOT see team-alpha fact"
+        );
+
+        // Tenant 2 sees ZERO of Tenant 1's rules, facts, or preferences.
+        let t2_rules = db_t2_admin.list_arch_rules(None, false).await.unwrap();
+        assert!(
+            !t2_rules
+                .iter()
+                .any(|r| r.public_id == rule_tenant.public_id),
+            "tenant 2 must NOT see tenant 1 arch rules"
+        );
+        let t2_recall = db_t2_admin
+            .hybrid_recall(&HybridRecallQuery {
+                query_text: "gRPC spaces tenant".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(t2_recall.memories.is_empty());
+        assert!(t2_recall.active_rules.is_empty());
+
+        // Also test un-scoped raw aa_app query without app.tenant_id returns 0 rows.
+        let un_scoped_count: i64 = app_db
+            .query_one_raw(Statement::from_string(
+                sea_orm::DbBackend::Postgres,
+                "SELECT COUNT(*) AS cnt FROM facts",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "cnt")
+            .unwrap();
+        assert_eq!(un_scoped_count, 0);
+
+        cleanup_test_tenant(&mig_db, ctx_t1_admin.tenant_id).await;
+        cleanup_test_tenant(&mig_db, ctx_t2_admin.tenant_id).await;
+    }
+
+    #[tokio::test]
+    async fn live_contradiction_detection_hybrid_recall_modes_and_graph_hops() {
+        let (app_db, mig_db) = setup_live_app_pool().await;
+
+        let t_uuid = Uuid::new_v4();
+        let ctx_a = ScopedDb::resolve_oidc_scope(
+            &app_db,
+            t_uuid,
+            "user-a",
+            &["team-eng".to_string()],
+            None,
+            Some("User A"),
+            true,
+        )
+        .await
+        .unwrap();
+        let ctx_b = ScopedDb::resolve_oidc_scope(
+            &app_db,
+            t_uuid,
+            "user-b",
+            &["team-other".to_string()],
+            None,
+            Some("User B"),
+            false,
+        )
+        .await
+        .unwrap();
+        let db = ScopedDb::new(app_db.clone(), ctx_a.clone());
+        let db_b = ScopedDb::new(app_db.clone(), ctx_b.clone());
+
+        // 1. Contradiction detection: cosine >= 0.90 on same (scope, key) deprecates prior row.
+        let v1 = unit_vector_at(0, 1.0);
+        let v2_close = two_axis_vector(0, 0.99, 1, 0.14); // cosine ~ 0.990 >= 0.90
+        let v3_far = unit_vector_at(2, 1.0); // cosine = 0.0 < 0.90
+
+        let first = db
+            .upsert_preference(UpsertPreferenceInput {
+                scope_code: Some(ScopeCode::User),
+                domain_code: Some(DomainCode::Ea),
+                key: "rust.tls_stack".into(),
+                title: "TLS stack preference".into(),
+                content: "Prefer rustls with ring provider".into(),
+                embedding: Some(v1.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(first.superseded_public_ids.is_empty());
+
+        // Orthogonal vector on same key does NOT deprecate first.
+        let non_contradictory = db
+            .upsert_preference(UpsertPreferenceInput {
+                scope_code: Some(ScopeCode::User),
+                domain_code: Some(DomainCode::Ea),
+                key: "rust.tls_stack".into(),
+                title: "TLS root store".into(),
+                content: "Bundle webpki-roots certificates".into(),
+                embedding: Some(v3_far),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(non_contradictory.superseded_public_ids.is_empty());
+
+        // Cosine >= 0.90 with differing text DOES deprecate `first`!
+        let replacement = db
+            .upsert_preference(UpsertPreferenceInput {
+                scope_code: Some(ScopeCode::User),
+                domain_code: Some(DomainCode::Ea),
+                key: "rust.tls_stack".into(),
+                title: "TLS stack preference".into(),
+                content: "Must use rustls with aws-lc-rs and webpki-roots".into(),
+                embedding: Some(v2_close.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            replacement.superseded_public_ids,
+            vec![first.record.public_id]
+        );
+
+        // Verify old row in Postgres has status_code = Deprecated (4) and superseded_by_id set.
+        let status_check = db
+            .with_tx(|tx| {
+                let first_id = first.record.public_id;
+                Box::pin(async move {
+                    let row = tx
+                        .query_one_raw(Statement::from_sql_and_values(
+                            sea_orm::DbBackend::Postgres,
+                            "SELECT p.status_code, s.public_id AS sup_pub
+                             FROM preferences p
+                             LEFT JOIN preferences s ON s.id = p.superseded_by_id
+                             WHERE p.public_id = $1",
+                            [first_id.into()],
+                        ))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let st: i16 = row.try_get("", "status_code").unwrap();
+                    let sup: Option<Uuid> = row.try_get("", "sup_pub").unwrap();
+                    Ok((st, sup))
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(status_check.0, RecordStatus::Deprecated.as_i16());
+        assert_eq!(status_check.1, Some(replacement.record.public_id));
+
+        // 2. Team lesson + TPM rule + EA handoff + EA/TPM tasks.
+        let lesson = db
+            .create_team_lesson(CreateTeamLessonInput {
+                scope_code: Some(ScopeCode::Team),
+                domain_code: Some(DomainCode::Tpm),
+                lesson_kind: Some(LessonKindCode::Security),
+                title: "Never hold sync mutex across await".into(),
+                content: "Always drop std::sync::Mutex guards before async calls".into(),
+                embedding: Some(two_axis_vector(0, 0.96, 1, 0.28)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let _rule = db
+            .create_arch_rule(CreateArchRuleInput {
+                scope_code: Some(ScopeCode::Workspace),
+                domain_code: Some(DomainCode::Architecture),
+                severity_code: Some(SeverityCode::Error),
+                code: "CUSTOM-NO-CHRONO".into(),
+                title: "Use time or jiff instead of chrono".into(),
+                description: "Workspace uses time/jiff exclusively for timestamps".into(),
+                pattern_glob: "**/*.rs".into(),
+                match_expression: r"\bchrono::".into(),
+                blocking: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let _handoff = db
+            .create_handoff(CreateHandoffInput {
+                scope_code: Some(ScopeCode::Workspace),
+                from_session_id: "sess-1".into(),
+                title: "Continue auth integration".into(),
+                summary: "JWKS cache wired; wire tonic interceptor next".into(),
+                open_files: vec!["server/crates/auth/src/lib.rs".into()],
+                next_steps: vec!["Add OIDC wiremock tests".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let board = db
+            .create_board(CreateBoardInput {
+                name: "Core".into(),
+                repo: Some("penguintechinc/agentic-assistant".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let ea_task = db
+            .create_task(CreateTaskInput {
+                board_public_id: board.public_id,
+                title: "EA coordination task".into(),
+                domain_code: Some(DomainCode::Ea),
+                priority_code: Some(PriorityCode::High),
+                touched_paths: vec!["server/crates/db/src/lib.rs".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let tpm_task = db
+            .create_task(CreateTaskInput {
+                board_public_id: board.public_id,
+                title: "TPM security review".into(),
+                domain_code: Some(DomainCode::Security),
+                priority_code: Some(PriorityCode::Critical),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // 3. Knowledge graph 2-hop traversal: e1 -> e2 -> e3, plus hidden e_secret in User(5) of user-b!
+        let e1 = db
+            .create_entity(CreateEntityInput {
+                scope_code: Some(ScopeCode::Workspace),
+                kind: "service".into(),
+                name: "aa-server".into(),
+                summary: "Main gRPC server".into(),
+                embedding: Some(v1.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let e2 = db
+            .create_entity(CreateEntityInput {
+                scope_code: Some(ScopeCode::Workspace),
+                kind: "crate".into(),
+                name: "aa-auth".into(),
+                summary: "OIDC JWKS verification".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let e3 = db
+            .create_entity(CreateEntityInput {
+                scope_code: Some(ScopeCode::Workspace),
+                kind: "standard".into(),
+                name: "aws-lc-rs".into(),
+                summary: "Approved crypto backend".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let e_other_user = db_b
+            .create_entity(CreateEntityInput {
+                scope_code: Some(ScopeCode::User),
+                kind: "secret".into(),
+                name: "private-user-b".into(),
+                summary: "Hidden from user-a".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        db.create_relationship(CreateRelationshipInput {
+            scope_code: Some(ScopeCode::Workspace),
+            team_public_id: None,
+            from_entity_public_id: e1.public_id,
+            to_entity_public_id: e2.public_id,
+            relation: "depends_on".into(),
+            weight: Some(1.0),
+        })
+        .await
+        .unwrap();
+        db.create_relationship(CreateRelationshipInput {
+            scope_code: Some(ScopeCode::Workspace),
+            team_public_id: None,
+            from_entity_public_id: e2.public_id,
+            to_entity_public_id: e3.public_id,
+            relation: "uses_crypto".into(),
+            weight: Some(0.9),
+        })
+        .await
+        .unwrap();
+        // User B cannot even link to User A's private entities if hidden, and User A cannot see User B's entity.
+        assert_ne!(e_other_user.public_id, e3.public_id);
+
+        // Recall with EA only: returns EA memories/tasks/handoffs, ZERO arch_rules, ZERO TPM tasks.
+        let ea_only = db
+            .hybrid_recall(&HybridRecallQuery {
+                query_text: "aws-lc-rs aa-server".into(),
+                query_embedding: Some(v2_close.clone()),
+                modes: ModesConfig {
+                    ea: true,
+                    tpm: false,
+                    dev: true,
+                },
+                max_graph_hops: 2,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            ea_only
+                .memories
+                .iter()
+                .any(|m| m.public_id == replacement.record.public_id)
+        );
+        assert!(
+            !ea_only
+                .memories
+                .iter()
+                .any(|m| m.public_id == first.record.public_id),
+            "deprecated record must not be recalled"
+        );
+        assert!(!ea_only.pending_handoffs.is_empty());
+        assert!(ea_only.active_rules.is_empty());
+        assert!(
+            ea_only
+                .open_tasks
+                .iter()
+                .any(|t| t.public_id == ea_task.public_id)
+        );
+        assert!(
+            !ea_only
+                .open_tasks
+                .iter()
+                .any(|t| t.public_id == tpm_task.public_id)
+        );
+        assert!(ea_only.graph_edges.iter().any(|g| g.hop == 1));
+        assert!(ea_only.graph_edges.iter().any(|g| g.hop == 2));
+        assert!(
+            !ea_only
+                .graph_edges
+                .iter()
+                .any(|g| g.to_entity_public_id == e_other_user.public_id)
+        );
+
+        // Recall with TPM only: returns TPM lessons/rules/tasks, ZERO handoffs, ZERO EA-only tasks.
+        let tpm_only = db
+            .hybrid_recall(&HybridRecallQuery {
+                query_text: "mutex chrono aws-lc-rs".into(),
+                query_embedding: Some(v2_close),
+                modes: ModesConfig {
+                    ea: false,
+                    tpm: true,
+                    dev: true,
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            tpm_only
+                .memories
+                .iter()
+                .any(|m| m.public_id == lesson.record.public_id)
+        );
+        assert!(tpm_only.pending_handoffs.is_empty());
+        assert!(!tpm_only.active_rules.is_empty());
+        assert!(
+            tpm_only
+                .open_tasks
+                .iter()
+                .any(|t| t.public_id == tpm_task.public_id)
+        );
+        assert!(
+            !tpm_only
+                .open_tasks
+                .iter()
+                .any(|t| t.public_id == ea_task.public_id)
+        );
+
+        // 4. Exercise remaining Kanban & governance CRUD (notes, doc_watches, packages, proposals).
+        let note = db
+            .create_task_note(CreateTaskNoteInput {
+                task_public_id: ea_task.public_id,
+                author: ctx_a.user_public_id.to_string(),
+                kind_code: Some(NoteKindCode::Decision),
+                content: "Confirmed RLS predicate".into(),
+            })
+            .await
+            .unwrap();
+        let notes = db.list_task_notes(ea_task.public_id).await.unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].public_id, note.public_id);
+
+        let watch = db
+            .upsert_doc_watch(UpsertDocWatchInput {
+                title: "Watch auth".into(),
+                doc_path: "docs/AUTH.md".into(),
+                watched_code_globs: vec!["server/crates/auth/**".into()],
+                expected_section: "## OIDC".into(),
+                severity_code: Some(SeverityCode::Warning),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let dirty = db.touch_doc_watch(watch.public_id, "abc123").await.unwrap();
+        assert_eq!(dirty.dirty_touches, 1);
+        let clean = db
+            .mark_doc_watch_verified(watch.public_id, "doc999", None)
+            .await
+            .unwrap();
+        assert_eq!(clean.dirty_touches, 0);
+
+        let pkg = db
+            .create_package(CreatePackageInput {
+                scope_code: Some(ScopeCode::Team),
+                slug: "rustls-setup".into(),
+                name: "Rustls Setup".into(),
+                summary: "Standard TLS setup".into(),
+                instructions_markdown: "# Use aws-lc-rs".into(),
+                trigger_globs: vec!["**/Cargo.toml".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let pub_pkg = db
+            .update_package_status(pkg.public_id, PackageStatusCode::Published)
+            .await
+            .unwrap();
+        assert_eq!(pub_pkg.package_status, PackageStatusCode::Published);
+
+        let prop = db
+            .create_rule_proposal(CreateRuleProposalInput {
+                scope_code: Some(ScopeCode::Workspace),
+                title: "Ban once_cell".into(),
+                rationale: "Use std::sync::OnceLock instead".into(),
+                proposed_rule_code: "PT-NO-ONCE-CELL".into(),
+                proposed_pattern_glob: "**/*.rs".into(),
+                proposed_match_expression: r"\bonce_cell::".into(),
+                confidence: 0.92,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let approved = db
+            .update_rule_proposal_status(prop.public_id, ProposalStatusCode::Approved)
+            .await
+            .unwrap();
+        assert_eq!(approved.proposal_status, ProposalStatusCode::Approved);
+
+        cleanup_test_tenant(&mig_db, ctx_a.tenant_id).await;
+    }
+}

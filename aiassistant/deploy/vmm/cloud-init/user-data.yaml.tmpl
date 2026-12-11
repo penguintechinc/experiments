@@ -1,0 +1,201 @@
+#cloud-config
+hostname: "__AA_HOSTNAME__"
+manage_etc_hosts: true
+
+users:
+  - default
+  - name: aa
+    system: true
+    no_create_home: true
+    shell: /usr/sbin/nologin
+    lock_passwd: true
+
+package_update: true
+packages:
+  - ca-certificates
+  - curl
+  - gnupg
+  - jq
+  - lsb-release
+  - postgresql-common
+
+write_files:
+  - path: /etc/agentic-assistant/aa-server.env
+    permissions: "0600"
+    owner: "root:root"
+    content: |
+      DATABASE_URL=postgres://aa_app:__AA_APP_PASSWORD__@127.0.0.1:5432/agentic_assistant
+      AA_GRPC_ADDR=__AA_PRIVATE_BIND__:50055
+      AA_VSOCK_PORT=__AA_VSOCK_PORT__
+      AA_HTTP_ADDR=__AA_PRIVATE_BIND__:3847
+      OTEL_EXPORTER_OTLP_ENDPOINT=__AA_OTEL_ENDPOINT__
+      OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+      OTEL_SERVICE_NAME=aa-server
+      RUST_LOG=info
+
+  - path: /etc/agentic-assistant/crontab
+    permissions: "0644"
+    owner: "root:root"
+    content: |
+      0 * * * * /usr/local/bin/aa-server distill --once
+      */15 * * * * /usr/local/bin/aa-server sync-all
+
+  - path: /etc/agentic-assistant/init-roles.sql
+    permissions: "0600"
+    owner: "root:root"
+    content: |
+      \set ON_ERROR_STOP 1
+      CREATE EXTENSION IF NOT EXISTS vector;
+      CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+      SELECT format(
+        'CREATE ROLE aa_migrate WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L',
+        :'aa_migrate_pw'
+      )
+      WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aa_migrate')
+      \gexec
+      ALTER ROLE aa_migrate WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD :'aa_migrate_pw';
+
+      SELECT format(
+        'CREATE ROLE aa_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD %L',
+        :'aa_app_pw'
+      )
+      WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aa_app')
+      \gexec
+      ALTER ROLE aa_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD :'aa_app_pw';
+
+      GRANT CONNECT, TEMP, CREATE ON DATABASE agentic_assistant TO aa_migrate;
+      GRANT CONNECT, TEMP ON DATABASE agentic_assistant TO aa_app;
+      ALTER SCHEMA public OWNER TO aa_migrate;
+      REVOKE ALL ON SCHEMA public FROM PUBLIC;
+      GRANT USAGE, CREATE ON SCHEMA public TO aa_migrate;
+      GRANT USAGE ON SCHEMA public TO aa_app;
+
+      ALTER DEFAULT PRIVILEGES FOR ROLE aa_migrate IN SCHEMA public
+        GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aa_app;
+      ALTER DEFAULT PRIVILEGES FOR ROLE aa_migrate IN SCHEMA public
+        GRANT USAGE, SELECT ON SEQUENCES TO aa_app;
+      ALTER DEFAULT PRIVILEGES FOR ROLE aa_migrate IN SCHEMA public
+        GRANT EXECUTE ON FUNCTIONS TO aa_app;
+
+      ALTER DEFAULT PRIVILEGES FOR ROLE aa_migrate
+        GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aa_app;
+      ALTER DEFAULT PRIVILEGES FOR ROLE aa_migrate
+        GRANT USAGE, SELECT ON SEQUENCES TO aa_app;
+      ALTER DEFAULT PRIVILEGES FOR ROLE aa_migrate
+        GRANT EXECUTE ON FUNCTIONS TO aa_app;
+
+  - path: /etc/agentic-assistant/bootstrap-appliance.sh
+    permissions: "0700"
+    owner: "root:root"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      arch="$(dpkg --print-architecture)"
+      case "${arch}" in
+        amd64)
+          sc_bin="supercronic-linux-amd64"
+          sc_sha="e618162b8c48b42027460defcfebf68349011c99c65e263a9965623a035be48f"
+          ;;
+        arm64)
+          sc_bin="supercronic-linux-arm64"
+          sc_sha="24b5a952bd025cb4d49f900b9c68e3d7c525e155296b08457cb9bc514be2a1d"
+          ;;
+        *)
+          echo "Unsupported architecture: ${arch}" >&2
+          exit 1
+          ;;
+      esac
+
+      curl -fsSL "https://github.com/aptible/supercronic/releases/download/v0.2.52/${sc_bin}" -o /usr/local/bin/supercronic
+      echo "${sc_sha}  /usr/local/bin/supercronic" | sha256sum -c -
+      chmod 0755 /usr/local/bin/supercronic
+
+      # Install PostgreSQL 17 and pgvector from PGDG
+      /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+      apt-get update
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        postgresql-17 \
+        postgresql-17-pgvector
+
+      systemctl enable --now postgresql
+      if ! su - postgres -c "psql -v ON_ERROR_STOP=1 -tc \"SELECT 1 FROM pg_database WHERE datname='agentic_assistant'\"" | grep -qx ' *1 *'; then
+        su - postgres -c "createdb agentic_assistant"
+      fi
+      su - postgres -c "psql -v ON_ERROR_STOP=1 -d agentic_assistant -v aa_migrate_pw='__AA_MIGRATE_PASSWORD__' -v aa_app_pw='__AA_APP_PASSWORD__' -f /etc/agentic-assistant/init-roles.sql"
+      rm -f /etc/agentic-assistant/init-roles.sql
+
+      chown aa:aa /etc/agentic-assistant/aa-server.env
+      chmod 0600 /etc/agentic-assistant/aa-server.env
+
+      if modinfo vsock >/dev/null 2>&1; then
+        modprobe vsock
+      fi
+      if modinfo vmw_vsock_virtio_transport >/dev/null 2>&1; then
+        modprobe vmw_vsock_virtio_transport
+      fi
+
+      systemctl daemon-reload
+      if [ -x /usr/local/bin/aa-server ]; then
+        systemctl enable --now aa-server.service
+        systemctl enable --now aa-distiller.service
+      fi
+
+  - path: /etc/systemd/system/aa-server.service
+    permissions: "0644"
+    owner: "root:root"
+    content: |
+      [Unit]
+      Description=Agentic Assistant Server Appliance (gRPC + WebUI bridge)
+      After=network-online.target postgresql.service
+      Requires=postgresql.service
+      ConditionFileIsExecutable=/usr/local/bin/aa-server
+
+      [Service]
+      Type=simple
+      User=aa
+      Group=aa
+      EnvironmentFile=/etc/agentic-assistant/aa-server.env
+      ExecStart=/usr/local/bin/aa-server
+      Restart=on-failure
+      RestartSec=3
+      NoNewPrivileges=true
+      ProtectSystem=strict
+      ProtectHome=true
+      PrivateTmp=true
+      CapabilityBoundingSet=
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/aa-distiller.service
+    permissions: "0644"
+    owner: "root:root"
+    content: |
+      [Unit]
+      Description=Agentic Assistant Scheduled Distiller & GitHub Sync (supercronic)
+      After=network-online.target postgresql.service aa-server.service
+      Requires=postgresql.service
+      ConditionFileIsExecutable=/usr/local/bin/aa-server
+
+      [Service]
+      Type=simple
+      User=aa
+      Group=aa
+      EnvironmentFile=/etc/agentic-assistant/aa-server.env
+      ExecStart=/usr/local/bin/supercronic /etc/agentic-assistant/crontab
+      Restart=on-failure
+      RestartSec=5
+      NoNewPrivileges=true
+      ProtectSystem=strict
+      ProtectHome=true
+      PrivateTmp=true
+      CapabilityBoundingSet=
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - ["/etc/agentic-assistant/bootstrap-appliance.sh"]
+  - ["rm", "-f", "/etc/agentic-assistant/bootstrap-appliance.sh"]

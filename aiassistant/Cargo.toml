@@ -1,0 +1,133 @@
+[workspace]
+resolver = "3"
+# Server-plane crates wired into workspace alongside shared protocol crate.
+members = [
+    "crates/protocol",
+    "server/crates/migration",
+    "server/crates/db",
+    "server/crates/auth",
+    "server/crates/guardrails",
+    "server/crates/sync",
+    "server/crates/agent",
+    "server/crates/distiller",
+    "server/crates/daemon",
+    "wrapper/crates/edge",
+    "wrapper/crates/mcp",
+    "wrapper/crates/lsp",
+    "wrapper/crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "GPL-2.0-only"
+publish = false
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+# Internal workspace crates.
+aa-protocol = { path = "crates/protocol" }
+aa-migration = { path = "server/crates/migration" }
+aa-db = { path = "server/crates/db" }
+aa-auth = { path = "server/crates/auth" }
+aa-guardrails = { path = "server/crates/guardrails" }
+aa-sync = { path = "server/crates/sync" }
+aa-agent = { path = "server/crates/agent" }
+aa-distiller = { path = "server/crates/distiller" }
+aa-daemon = { path = "server/crates/daemon" }
+aa-edge = { path = "wrapper/crates/edge" }
+aa-mcp = { path = "wrapper/crates/mcp" }
+aa-lsp = { path = "wrapper/crates/lsp" }
+aa-cli = { path = "wrapper/crates/cli" }
+
+# gRPC and protobuf stack.
+tonic = "=0.14.6"
+tonic-prost = "=0.14.6"
+tonic-prost-build = "=0.14.6"
+tonic-health = "=0.14.6"
+prost = "=0.14.6"
+
+# Async runtime and concurrency utilities.
+tokio = { version = "=1.54.1", features = ["full"] }
+tokio-stream = { version = "=0.1.18", features = ["net"] }
+tokio-util = { version = "=0.7.20", features = ["rt"] }
+futures-util = "=0.3.34"
+async-trait = "=0.1.92"
+bytes = "=1.11.1"
+
+# Serialization, configuration, and CLI parsing.
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.157"
+toml = "=1.2.1"
+toml_edit = "=0.25.21"
+clap = { version = "=4.6.10", features = ["derive"] }
+
+# Identifiers, time, and error handling.
+uuid = { version = "=1.29.3", features = ["v4", "serde"] }
+time = { version = "=0.3.55", features = ["formatting", "parsing", "serde"] }
+thiserror = "=2.0.18"
+anyhow = "=1.0.105"
+
+# Structured logging, OpenTelemetry, and Prometheus metrics.
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", features = ["fmt", "json", "env-filter", "registry", "std"] }
+opentelemetry = { version = "=0.33.0", features = ["trace", "metrics", "logs"] }
+opentelemetry_sdk = { version = "=0.33.0", default-features = false, features = ["rt-tokio", "trace", "metrics", "logs"] }
+opentelemetry-otlp = { version = "=0.33.0", default-features = false, features = ["grpc-tonic", "http-proto", "reqwest-client", "reqwest-rustls", "trace", "metrics", "logs", "tls-aws-lc", "tls-webpki-roots"] }
+tracing-opentelemetry = { version = "=0.34.0", default-features = false }
+opentelemetry-appender-tracing = "=0.33.0"
+metrics = "=0.24.6"
+metrics-exporter-prometheus = "=0.18.3"
+
+# Pure-Rust TLS and HTTP client stack (aws-lc-rs + webpki-roots only).
+rustls = { version = "=0.23.48", default-features = false, features = ["aws-lc-rs", "std", "tls12", "logging"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
+rcgen = { version = "=0.14.10", default-features = false, features = ["pem", "aws_lc_rs"] }
+webpki-roots = "=1.0.12"
+reqwest = { version = "=0.13.5", default-features = false, features = ["json", "rustls-no-provider", "http2", "charset"] }
+
+# Auth, secrets, crypto, and encoding.
+jsonwebtoken = { version = "=11.1.0", default-features = false, features = ["aws_lc_rs"] }
+keyring = "=4.2.0"
+chacha20poly1305 = "=0.11.0"
+zeroize = { version = "=1.9.2", features = ["derive"] }
+sha2 = "=0.10.9"
+hex = "=0.4.3"
+base64 = "=0.23.1"
+url = "=2.5.9"
+
+# Filesystem, platform, matching, and caching utilities.
+dirs = "=6.0.0"
+nix = { version = "=0.31.4", features = ["user", "fs", "socket"] }
+globset = "=0.4.19"
+regex = "=1.13.2"
+lru = "=0.18.5"
+
+# Database stack for server crates (excluded from aa-protocol).
+# Use `runtime-tokio` + explicit `sqlx` `tls-rustls-aws-lc-rs` so `sqlx/tls-rustls` never pulls `ring`.
+sea-orm = { version = "=2.0.4", default-features = false, features = ["sqlx-postgres", "sqlx-sqlite", "runtime-tokio", "macros", "with-uuid", "with-time", "with-json", "postgres-array", "postgres-vector"] }
+sea-orm-migration = { version = "=2.0.4", default-features = false, features = ["sqlx-postgres", "sqlx-sqlite", "runtime-tokio", "with-uuid", "with-time", "with-json"] }
+sqlx = { version = "=0.9.1", default-features = false, features = ["postgres", "sqlite", "runtime-tokio", "tls-rustls-aws-lc-rs", "json", "time", "uuid"] }
+pgvector = { version = "=0.4.2", features = ["postgres"] }
+
+# HTTP/WebSocket stack for server web/bridge crates (excluded from aa-protocol).
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "ws", "tokio"] }
+tower = "=0.5.3"
+tower-http = { version = "=0.6.11", features = ["cors", "fs", "trace"] }
+hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio"] }
+
+# Test utilities.
+rstest = "=0.29.1"
+wiremock = "=0.6.5"
+tempfile = "=3.27.0"
