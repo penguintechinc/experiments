@@ -1,0 +1,26 @@
+# PenguinTech Default Local OpenShell Gateway Configuration (Schema v2)
+# Installed to ~/.config/openshell/gateway.toml by `make openshell`.
+# Start with:
+#   openshell-keychain-env -- openshell-gateway --config ~/.config/openshell/gateway.toml --disable-tls
+
+[openshell]
+version = 2
+
+[openshell.gateway]
+compute_driver = "vm"
+
+[openshell.gateway.auth]
+# Trusted loopback-only local development; use OIDC or mTLS for shared gateways.
+allow_unauthenticated_users = true
+
+[openshell.drivers.vm]
+vcpus = 4
+mem_mib = 8192
+overlay_disk_mib = 20480
+enable_bind_mounts = true
+allow_driver_config = true
+sandbox_uid = 1000
+sandbox_gid = 1000
+
+[openshell.drivers.vm.resource_admission]
+enabled = false
