@@ -269,11 +269,12 @@ install_default_config() {
   fi
 
   local agent agent_dot keep_flag exec_cmd wrap_dst
-  for agent in claude codex agy; do
+  for agent in claude codex agy opencode; do
     case "$agent" in
-      claude) agent_dot=".claude" ;;
-      codex)  agent_dot=".codex" ;;
-      agy)    agent_dot=".gemini" ;;
+      claude)   agent_dot=".claude" ;;
+      codex)    agent_dot=".codex" ;;
+      agy)      agent_dot=".gemini" ;;
+      opencode) agent_dot=".config/opencode" ;;
     esac
     keep_flag="--no-keep"
     exec_cmd="eval \"\$(gnome-keyring-daemon --start --components=secrets 2>/dev/null || true)\" && cd /workspace/project && exec ${agent} \"\$@\""
@@ -693,9 +694,10 @@ setup_shell_aliases() {
       echo "alias os-claude='openshell sandbox create --policy ${config_dir}/agent-policy.yaml --no-keep -- claude'"
       echo "alias os-codex='openshell sandbox create --policy ${config_dir}/agent-policy.yaml --no-keep -- codex'"
       echo "alias os-agy='openshell sandbox create --policy ${config_dir}/agent-policy.yaml -- agy'"
+      echo "alias os-opencode='openshell sandbox create --policy ${config_dir}/agent-policy.yaml --no-keep -- opencode'"
       echo "$marker_end"
     } >> "$rc"
-    ok "Updated os-claude, os-codex, os-agy aliases in ${rc}"
+    ok "Updated os-claude, os-codex, os-agy, os-opencode aliases in ${rc}"
   done
 }
 

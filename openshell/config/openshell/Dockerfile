@@ -1,6 +1,6 @@
 # PenguinTech OpenShell Agent Sandbox Image
 # Base: NVIDIA Ubuntu 24.04 (same base as OpenShell's default VM rootfs)
-# Includes: git, python3, node/npm, ripgrep, jq, claude, codex, and optional agy overlay.
+# Includes: git, python3, node/npm, ripgrep, jq, claude, codex, and optional agy/opencode overlays.
 
 FROM nvcr.io/nvidia/base/ubuntu:24.04@sha256:83f1b064a50512287718d82b40a56aa22f8bf79d3031aa966cc82ae863bfa01d
 
