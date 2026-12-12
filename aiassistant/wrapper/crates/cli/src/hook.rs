@@ -573,42 +573,50 @@ fn build_stop_reason(resp: &HookHttpResponse, hooks_cfg: &HooksConfig) -> Option
 
 fn render_additional_context(resp: &HookHttpResponse) -> String {
     let mut sections = Vec::new();
+    let injected_has_memories = resp
+        .injected_context
+        .as_deref()
+        .is_some_and(|ctx| ctx.contains("Recalled Context:"));
+    let injected_has_tasks = resp
+        .injected_context
+        .as_deref()
+        .is_some_and(|ctx| ctx.contains("Active Tasks:"));
     if let Some(ref ctx) = resp.injected_context
         && !ctx.trim().is_empty()
     {
         sections.push(ctx.trim().to_string());
-    } else {
-        if !resp.recalled_memories.is_empty() {
-            let items: Vec<String> = resp
-                .recalled_memories
-                .iter()
-                .take(8)
-                .map(|m| {
-                    if m.title.trim().is_empty() {
-                        format!("- {}", truncate_chars(&m.content, 200))
-                    } else {
-                        format!("- {}: {}", m.title, truncate_chars(&m.content, 180))
-                    }
-                })
-                .collect();
-            sections.push(format!("Recalled Context:\n{}", items.join("\n")));
-        }
-        if resp.degraded && !resp.suggested_tasks.is_empty() {
-            let items: Vec<String> = resp
-                .suggested_tasks
-                .iter()
-                .take(6)
-                .map(|t| {
-                    let owner = t
-                        .assigned_to
-                        .as_deref()
-                        .map(|o| format!(" (@{o})"))
-                        .unwrap_or_default();
-                    format!("- [{}] {}{owner}", t.status, t.title)
-                })
-                .collect();
-            sections.push(format!("Active Tasks:\n{}", items.join("\n")));
-        }
+    }
+    if !injected_has_memories && !resp.recalled_memories.is_empty() {
+        let items: Vec<String> = resp
+            .recalled_memories
+            .iter()
+            .take(8)
+            .map(|m| {
+                if m.title.trim().is_empty() {
+                    format!("- {}", truncate_chars(&m.content, 200))
+                } else {
+                    format!("- {}: {}", m.title, truncate_chars(&m.content, 180))
+                }
+            })
+            .collect();
+        sections.push(format!("Recalled Context:\n{}", items.join("\n")));
+    }
+
+    if !injected_has_tasks && !resp.suggested_tasks.is_empty() {
+        let items: Vec<String> = resp
+            .suggested_tasks
+            .iter()
+            .take(6)
+            .map(|t| {
+                let owner = t
+                    .assigned_to
+                    .as_deref()
+                    .map(|o| format!(" (@{o})"))
+                    .unwrap_or_default();
+                format!("- [{}] {}{owner}", t.status, t.title)
+            })
+            .collect();
+        sections.push(format!("Active Tasks:\n{}", items.join("\n")));
     }
 
     if !resp.active_handoffs.is_empty() {
@@ -661,6 +669,13 @@ fn render_additional_context(resp: &HookHttpResponse) -> String {
             .map(|p| format!("- {} ({}): {}", p.pane_id, p.active_file_path, p.summary))
             .collect();
         sections.push(format!("Peer Pane Activity:\n{}", items.join("\n")));
+    }
+
+    if !sections.is_empty() {
+        sections.push(
+            "Agentic Assistant MCP: more memories, tasks, and code-graph context available via `aa_discover` / `aa_exec` (or `aa` CLI)."
+                .to_string(),
+        );
     }
 
     sections.join("\n\n")
