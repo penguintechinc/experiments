@@ -1,4 +1,4 @@
-# OpenCode Safety (`auto-classifier`)
+# Local Coder (`auto-classifier`)
 
 Claude Code / AGY-style **auto-mode** safety gate plugin for OpenCode, supporting both **NPU / GPU Hybrid** (FastFlowLM NPU + GPU main model) and **Dual GPU / Ollama** (ShieldGemma or Gemma on a secondary/remote GPU or CPU fallback).
 
