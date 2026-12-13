@@ -21,7 +21,7 @@ make orca
 
 - **`config/openshell/agent-policy.yaml`** — OpenShell v1 policy (`filesystem_policy`, `landlock`, `network_policies` with `binaries` allowlist for OPA `require_binary_identity`, default-deny egress).
 - **`config/openshell/gateway.toml`** — OpenShell v2 gateway config (`compute_driver = "vm"`, `enable_bind_mounts = true`, `allow_driver_config = true`, `sandbox_uid/gid = 1000`).
-- **`config/openshell/Dockerfile`** — Digest-pinned Ubuntu 24.04 VM image with `git`, `python3` (3.12+), `nodejs`/`npm`, `uv`, `ruff`, `shellcheck`, `dbus`, `gnome-keyring`, `claude`, `codex`, and optional host-staged `agy`.
+- **`config/openshell/Dockerfile`** — Digest-pinned Ubuntu 24.04 VM image with `git`, `python3` (3.12+), `nodejs`/`npm`, `rustc`/`cargo`/`rustfmt`, `bubblewrap` (`bwrap`), `uv`, `ruff`, `shellcheck`, `dbus`, `gnome-keyring`, `claude`, `codex`, and optional host-staged `agy`.
 - **`config/openshell/searxng-settings.yml`** — Loopback-only (`127.0.0.1:18888`) SearXNG config pointing at DuckDuckGo + Wikipedia with JSON output enabled.
 - **`scripts/setup-openshell.sh`** — Checksum-verified installer for OpenShell CLI/gateway/VM driver, systemd (`--user`) / macOS `launchd` service, local gateway registration, sandbox JWT PKI (`generate-certs`), SearXNG container, `os-{claude,codex,agy}` shell aliases, and `~/.local/bin/openshell-wrap-{claude,codex,agy}` IDE wrappers.
 - **`scripts/openshell-keychain-env.sh`** — Injects host system keychain secrets (`secret-tool` on Linux / `security` on macOS, with `0600` local fallback) into the OpenShell gateway proxy without exposing raw keys inside the VM.
@@ -35,3 +35,9 @@ make orca
 3. **Two-tier web access**:
    - **Approved hosts** (GitHub, model providers, package registries, custom org domains in `agent-policy.yaml`): direct R/W through OpenShell's `network_policies`.
    - **All other websites**: blocked from direct VM egress; agents use `safe_search` (local SearXNG → DuckDuckGo) and `safe_fetch` / `safe_exec` through the host-side MCP safety barrier which leverages pattern and external feeds (like ipvoid) to block known bad patterns. MCP server also leverage cloudflare malware dns endpoint by default for dns too.
+
+## Known Limitations
+
+- **Nested user namespaces (`CLONE_NEWUSER`) blocked in OpenShell sandboxes:** OpenShell's seccomp filter (`NoNewPrivs: 1`, `Seccomp: 2`) blocks creating unprivileged user namespaces inside the VM (`EPERM`), which prevents nested sandboxes from running:
+  - **`agy` Auto mode & `bwrap`:** `agy` disables Auto mode and falls back to `accept-edits`, and `bwrap` fails to create a namespace — tracked in [ai-openshell/openshell#6522](https://github.com/ai-openshell/openshell/issues/6522).
+  - **Claude Science:** Cannot start inside OpenShell because its mandatory `bwrap` sandbox requires user namespaces — tracked in [ai-openshell/openshell#5370](https://github.com/ai-openshell/openshell/issues/5370).
