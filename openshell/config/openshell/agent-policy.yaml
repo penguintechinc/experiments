@@ -50,6 +50,10 @@ network_policies:
         port: 443
       - host: api.openai.com
         port: 443
+      - host: auth.openai.com
+        port: 443
+      - host: chatgpt.com
+        port: 443
       - host: generativelanguage.googleapis.com
         port: 443
       - host: oauth2.googleapis.com
