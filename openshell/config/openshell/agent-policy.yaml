@@ -125,5 +125,6 @@ network_policies:
       - path: /usr/local/bin/opencode
       - path: /usr/bin/node
       - path: /usr/bin/npm
+      - path: /usr/bin/cargo
       - path: /usr/bin/curl
       - path: /usr/bin/python3
