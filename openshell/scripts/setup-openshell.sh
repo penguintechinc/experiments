@@ -517,7 +517,7 @@ setup_searxng() {
   settings_dst="${searx_dir}/settings.yml"
 
   if [ "$dry_run" = "1" ]; then
-    info "[dry-run] Would configure SearXNG (DuckDuckGo + JSON) at ${settings_dst} on 127.0.0.1:8888"
+    info "[dry-run] Would configure SearXNG (DuckDuckGo + JSON) at ${settings_dst} on 127.0.0.1:18888"
     return 0
   fi
 
@@ -539,16 +539,16 @@ setup_searxng() {
   fi
 
   if "$rt" ps --format '{{.Names}}' 2>/dev/null | grep -qx 'penguintech-searxng' \
-      || curl -sf http://127.0.0.1:8888/ >/dev/null 2>&1; then
-    ok "SearXNG container (penguintech-searxng) already running on 127.0.0.1:8888"
+      || curl -sf http://127.0.0.1:18888/ >/dev/null 2>&1; then
+    ok "SearXNG container (penguintech-searxng) already running on 127.0.0.1:18888"
   else
     "$rt" rm -f penguintech-searxng >/dev/null 2>&1 || true
-    info "Starting local SearXNG container on 127.0.0.1:8888..."
+    info "Starting local SearXNG container on 127.0.0.1:18888..."
     "$rt" run -d --name penguintech-searxng --restart unless-stopped \
-      -p 127.0.0.1:8888:8080 \
+      -p 127.0.0.1:18888:8080 \
       -v "${settings_dst}:/etc/searxng/settings.yml:ro" \
       "$SEARXNG_IMAGE" >/dev/null
-    ok "Started penguintech-searxng on 127.0.0.1:8888"
+    ok "Started penguintech-searxng on 127.0.0.1:18888"
   fi
 }
 

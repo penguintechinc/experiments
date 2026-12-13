@@ -46,7 +46,7 @@ network_policies:
   model_providers:
     name: model-providers
     endpoints:
-      - host: api.anthropic.com
+      - host: "*.anthropic.com"
         port: 443
       - host: api.openai.com
         port: 443
@@ -77,6 +77,8 @@ network_policies:
       - host: github.com
         port: 443
       - host: api.github.com
+        port: 443
+      - host: api.githubcopilot.com
         port: 443
       - host: "*.githubusercontent.com"
         port: 443

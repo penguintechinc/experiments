@@ -16,7 +16,7 @@ Single source of truth lives in `penguintechinc/experiments/openshell/` and is c
 | Custom Rootfs | `~/.local/share/openshell/agent-rootfs.tar.gz` | Digest-pinned Ubuntu 24.04 (`claude`, `codex`, host-staged `agy`, `gh`, `git`, `node`, `npm`, `python3 >= 3.12`, `uv`, `ruff`, `shellcheck`, `dbus`, `gnome-keyring`) |
 | Agent Wrappers | `~/.local/bin/openshell-wrap-{claude,codex,agy}` | Bind mounts, git worktree detection, scoped VM keyring bootstrap, `--env-from GH_TOKEN`, telemetry-off env |
 | Host Keychain Helper | `~/.local/bin/openshell-keychain-env` | Injects host keychain (`service=penguintech-openshell`) / `0600 keys.env` into gateway process |
-| Safe Web Fetch MCP | `~/.local/bin/openshell-safe-fetch-mcp` + `penguintech-searxng` (`127.0.0.1:8888`) | Two-tier web policy: allowlisted hosts direct R/W; all other web traffic read-only through SSRF, DNSBL (Spamhaus/SURBL), Cloudflare Malware (`1.1.1.2` DoH), URLhaus, and prompt-injection filters |
+| Safe Web Fetch MCP | `~/.local/bin/openshell-safe-fetch-mcp` + `penguintech-searxng` (`127.0.0.1:18888`) | Two-tier web policy: allowlisted hosts direct R/W; all other web traffic read-only through SSRF, DNSBL (Spamhaus/SURBL), Cloudflare Malware (`1.1.1.2` DoH), URLhaus, and prompt-injection filters |
 | Orca IDE Wiring | `scripts/setup-orca.sh` (`make orca`) | Updates Orca `settings.agentCmdOverrides` in SQLite when Orca is closed |
 
 ## Hard-Won Gotchas (Do Not Regress)
@@ -103,7 +103,7 @@ Single source of truth lives in `penguintechinc/experiments/openshell/` and is c
 | `fatal: not a git repository: .../worktrees/...` | Worktree parent `.git` not mounted | Use updated `openshell-wrap-*` (mounts `/workspace/.git-common` + sets `GIT_DIR`/`GIT_WORK_TREE`) |
 | `gh: command not found` | Stale rootfs tarball | Re-run `make openshell-image` |
 | `gh auth status` not logged in | No `GH_TOKEN` injected | Ensure host `gh auth status` is logged in or set `GITHUB_TOKEN` in keychain / `keys.env` |
-| `bind for 127.0.0.1:8888 failed` on re-run | SearXNG already listening | Checked via `curl -sf http://127.0.0.1:8888/` in `setup-openshell.sh` |
+| `bind for 127.0.0.1:18888 failed` on re-run | SearXNG already listening | Checked via `curl -sf http://127.0.0.1:18888/` in `setup-openshell.sh` |
 
 ## Verification Commands
 
@@ -116,7 +116,7 @@ openshell policy lint config/openshell/agent-policy.yaml
 
 # Gateway + SearXNG health
 openshell status
-curl -sf 'http://127.0.0.1:8888/search?q=test&format=json' | head -c 200
+curl -sf 'http://127.0.0.1:18888/search?q=test&format=json' | head -c 200
 
 # Live ephemeral VM smoke test (gh auth + PTY + network policy)
 GH_TOKEN="$(gh auth token)" openshell sandbox create \

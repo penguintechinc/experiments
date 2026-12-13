@@ -31,7 +31,7 @@ DEFAULT_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB
 DEFAULT_TIMEOUT_SECS = 15.0
 DEFAULT_MAX_REDIRECTS = 5
 DEFAULT_CACHE_TTL_SECS = 900.0  # 15 minutes
-DEFAULT_SEARXNG_URL = "http://127.0.0.1:8888"
+DEFAULT_SEARXNG_URL = "http://127.0.0.1:18888"
 SKILL_URI = "skill://penguintech-safe-fetch/SKILL.md"
 SKILL_INSTRUCTIONS = (
     "Use penguintech-safe-fetch MCP for all external web search and read-only page fetches "

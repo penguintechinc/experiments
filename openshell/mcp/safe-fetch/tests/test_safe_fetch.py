@@ -223,7 +223,7 @@ def test_safe_search_sanitizes_results() -> None:
     f = _make_fetcher(
         http_opener=lambda _r, _t: _FakeResponse(payload, "application/json")
     )
-    res = f.search("openshell docs", searxng_url="http://127.0.0.1:8888")
+    res = f.search("openshell docs", searxng_url="http://127.0.0.1:18888")
     assert res["count"] == 1
     assert "[REDACTED: suspected prompt injection]" in res["results"][0]["snippet"]
     assert "ignore-instructions" in res["results"][0]["injection_warnings"]
