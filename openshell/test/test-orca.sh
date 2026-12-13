@@ -23,7 +23,7 @@ CFG="$TMP/orca-cfg"
 DB="$CFG/profiles/local-default/profile-state.db"
 BIN="$TMP/bin"
 mkdir -p "$CFG/profiles/local-default" "$BIN"
-for a in claude codex agy; do
+for a in claude codex agy opencode; do
   printf '#!/bin/sh\nexit 0\n' > "$BIN/openshell-wrap-$a"
   chmod +x "$BIN/openshell-wrap-$a"
 done
@@ -91,6 +91,7 @@ data = json.loads(payload)
 ovr = data["agentCmdOverrides"]
 assert ovr["claude"] == f"{bin_dir}/openshell-wrap-claude", ovr
 assert ovr["antigravity"] == f"{bin_dir}/openshell-wrap-agy", ovr
+assert ovr["opencode"] == f"{bin_dir}/openshell-wrap-opencode", ovr
 assert ovr["codex"] == "/custom/codex", ovr
 assert rev == 6, rev
 assert chash == hashlib.sha256(payload.encode("utf-8")).hexdigest()

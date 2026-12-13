@@ -46,12 +46,25 @@ main() {
   # Keep a placeholder so COPY bin/ never fails when no host binary is staged
   touch "$ctx/bin/.keep"
 
-  # Stage host agy binary if present so agy works inside the local microVM
+  # Stage host agy and opencode binaries if present so they work inside the local microVM
   if command -v agy >/dev/null 2>&1; then
     cp -L "$(command -v agy)" "$ctx/bin/agy"
     ok "Staged host agy binary into image build context"
   else
-    warn "Host agy binary not found on PATH — image will include claude & codex only"
+    warn "Host agy binary not found on PATH — skipping agy overlay"
+  fi
+
+  local oc_bin=""
+  if command -v opencode >/dev/null 2>&1; then
+    oc_bin="$(command -v opencode)"
+  elif [ -x "${HOME}/.opencode/bin/opencode" ]; then
+    oc_bin="${HOME}/.opencode/bin/opencode"
+  fi
+  if [ -n "$oc_bin" ]; then
+    cp -L "$oc_bin" "$ctx/bin/opencode"
+    ok "Staged host opencode binary into image build context"
+  else
+    warn "Host opencode binary not found — skipping opencode overlay"
   fi
 
   "$rt" build -t "$IMAGE_TAG" "$ctx"
@@ -67,7 +80,7 @@ main() {
   mv "${ROOTFS_OUT}.tmp" "$ROOTFS_OUT"
   "$rt" rm -f "$cid" >/dev/null 2>&1 || true
   ok "Exported VM rootfs: ${ROOTFS_OUT}"
-  info "openshell-wrap-{claude,codex,agy} will automatically use ${ROOTFS_OUT}."
+  info "openshell-wrap-{claude,codex,agy,opencode} will automatically use ${ROOTFS_OUT}."
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then

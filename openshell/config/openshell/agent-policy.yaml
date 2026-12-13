@@ -19,6 +19,7 @@ filesystem_policy:
     - /dev/ptmx
     - /dev/pts
     - /workspace/project
+    - /workspace/.git-common
     - /sandbox
     - /home/ubuntu
     - /home/sandbox
@@ -35,7 +36,9 @@ network_policies:
     binaries:
       - path: /usr/local/bin/agy
       - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
       - path: /usr/local/bin/codex
+      - path: /usr/local/bin/opencode
       - path: /usr/bin/node
       - path: /usr/bin/curl
       - path: /usr/bin/python3
@@ -44,9 +47,17 @@ network_policies:
   model_providers:
     name: model-providers
     endpoints:
-      - host: api.anthropic.com
+      - host: "*.anthropic.com"
         port: 443
       - host: api.openai.com
+        port: 443
+      - host: auth.openai.com
+        port: 443
+      - host: chatgpt.com
+        port: 443
+      - host: claude.ai
+        port: 443
+      - host: claude.com
         port: 443
       - host: generativelanguage.googleapis.com
         port: 443
@@ -59,7 +70,9 @@ network_policies:
     binaries:
       - path: /usr/local/bin/agy
       - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
       - path: /usr/local/bin/codex
+      - path: /usr/local/bin/opencode
       - path: /usr/bin/node
       - path: /usr/bin/curl
       - path: /usr/bin/python3
@@ -71,6 +84,8 @@ network_policies:
         port: 443
       - host: api.github.com
         port: 443
+      - host: api.githubcopilot.com
+        port: 443
       - host: "*.githubusercontent.com"
         port: 443
       - host: ghcr.io
@@ -78,7 +93,9 @@ network_policies:
     binaries:
       - path: /usr/local/bin/agy
       - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
       - path: /usr/local/bin/codex
+      - path: /usr/local/bin/opencode
       - path: /usr/bin/node
       - path: /usr/bin/git
       - path: /usr/bin/gh
@@ -103,8 +120,11 @@ network_policies:
     binaries:
       - path: /usr/local/bin/agy
       - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
       - path: /usr/local/bin/codex
+      - path: /usr/local/bin/opencode
       - path: /usr/bin/node
       - path: /usr/bin/npm
+      - path: /usr/bin/cargo
       - path: /usr/bin/curl
       - path: /usr/bin/python3
