@@ -2,6 +2,8 @@
 
 Cross-harness AI **Executive Assistant (EA)**, **Technical Program Manager / Kanban (TPM)**, and **hybrid Dev Code-Graph (DEV)** sidecar for **Claude Code, Codex, Antigravity (AGY), OpenCode, and Orca**. Supersedes `agentic-kanban/`.
 
+![Agentic Assistant Orca Kanban Plugin Sidebar](docs/screenshots/orca-kanban-sidebar.png)
+
 ## Key Capabilities
 
 - **Three Independently Toggleable Modes (`[modes]`)**:

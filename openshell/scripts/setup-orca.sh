@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # setup-orca.sh — Optional setup for Orca IDE + wiring OpenShell sandbox wrappers
-# (openshell-wrap-{claude,codex,agy}) into Orca's per-provider agentCmdOverrides.
+# (openshell-wrap-{claude,codex,agy,opencode}) into Orca's per-provider agentCmdOverrides.
 #
 # Safety guarantees:
 # - Never modifies profile-state.db while Orca is running (checks orcad.lock / SingletonLock).
@@ -81,6 +81,7 @@ configure_orca_db() {
     info "[dry-run]   claude      -> ${bin_dir}/openshell-wrap-claude"
     info "[dry-run]   codex       -> ${bin_dir}/openshell-wrap-codex"
     info "[dry-run]   antigravity -> ${bin_dir}/openshell-wrap-agy"
+    info "[dry-run]   opencode    -> ${bin_dir}/openshell-wrap-opencode"
     return 0
   fi
 
@@ -102,6 +103,7 @@ desired = {
     "claude": f"{bin_dir}/openshell-wrap-claude",
     "codex": f"{bin_dir}/openshell-wrap-codex",
     "antigravity": f"{bin_dir}/openshell-wrap-agy",
+    "opencode": f"{bin_dir}/openshell-wrap-opencode",
 }
 
 conn = sqlite3.connect(db_path, timeout=5.0)
@@ -270,7 +272,7 @@ main() {
 
   # 2. Check OpenShell wrappers
   local missing=0 agent
-  for agent in claude codex agy; do
+  for agent in claude codex agy opencode; do
     if [ ! -x "${bin_dir}/openshell-wrap-${agent}" ]; then
       warn "Missing ${bin_dir}/openshell-wrap-${agent}"
       missing=1
@@ -287,6 +289,7 @@ main() {
     info "  Claude:      ${bin_dir}/openshell-wrap-claude"
     info "  Codex:       ${bin_dir}/openshell-wrap-codex"
     info "  Antigravity: ${bin_dir}/openshell-wrap-agy"
+    info "  OpenCode:    ${bin_dir}/openshell-wrap-opencode"
     return 1
   fi
 

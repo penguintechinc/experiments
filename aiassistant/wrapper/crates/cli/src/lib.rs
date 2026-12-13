@@ -419,10 +419,11 @@ mod tests {
             claude_start["hookSpecificOutput"]["hookEventName"],
             "SessionStart"
         );
-        assert_eq!(
-            claude_start["hookSpecificOutput"]["additionalContext"],
-            "Remember rustls only"
-        );
+        let claude_ctx = claude_start["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("");
+        assert!(claude_ctx.starts_with("Remember rustls only"));
+        assert!(claude_ctx.contains("Agentic Assistant MCP:"));
 
         let codex_prompt: Value = serde_json::from_str(
             &format_harness_stdout(HookHarness::Codex, "UserPromptSubmit", &resp, false, &cfg)
@@ -962,11 +963,11 @@ mod tests {
     }
 
     #[test]
-    fn claude_prompt_omits_suggested_tasks_unless_degraded() {
+    fn claude_prompt_injects_suggested_tasks_by_default() {
         let cfg = HooksConfig::default();
         let task = TaskJson {
             id: "t-delta".to_string(),
-            title: "Suppressed prompt echo".to_string(),
+            title: "Queued task item".to_string(),
             description: String::new(),
             status: "in_progress".to_string(),
             task_status: 3,
@@ -982,7 +983,7 @@ mod tests {
             updated_at_unix_ms: 0,
         };
 
-        let online_suppressed = HookHttpResponse {
+        let online = HookHttpResponse {
             allow: true,
             injected_context: None,
             suggested_tasks: vec![task.clone()],
@@ -993,7 +994,7 @@ mod tests {
             &format_harness_stdout(
                 HookHarness::Claude,
                 "UserPromptSubmit",
-                &online_suppressed,
+                &online,
                 false,
                 &cfg,
             )
@@ -1004,8 +1005,8 @@ mod tests {
             .as_str()
             .unwrap_or("");
         assert!(
-            !online_ctx.contains("Suppressed prompt echo"),
-            "online delta-suppressed response must not echo suggested_tasks: {online_out}"
+            online_ctx.contains("Active Tasks:") && online_ctx.contains("Queued task item"),
+            "online response must inject suggested_tasks by default: {online_out}"
         );
 
         let offline_degraded = HookHttpResponse {
@@ -1030,7 +1031,7 @@ mod tests {
             .as_str()
             .unwrap_or("");
         assert!(
-            offline_ctx.contains("Active Tasks:") && offline_ctx.contains("Suppressed prompt echo"),
+            offline_ctx.contains("Active Tasks:") && offline_ctx.contains("Queued task item"),
             "degraded offline response should surface Active Tasks fallback: {offline_out}"
         );
     }
