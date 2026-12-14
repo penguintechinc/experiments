@@ -10,7 +10,8 @@ use std::time::Instant;
 use aa_db::{
     CreateBoardInput, CreateEntityInput, CreateFactInput, CreatePackageInput,
     CreateRelationshipInput, CreateTaskInput, CreateTaskNoteInput, CreateTeamLessonInput,
-    DatabaseConnection, ScopeContext, ScopedDb, TaskFilter, UpdateTaskInput, UpsertPreferenceInput,
+    DatabaseConnection, ScopeContext, ScopedDb, TaskFilter, TaskRecord, UpdateTaskInput,
+    UpsertPreferenceInput,
 };
 use aa_protocol::config::{LlmConfig, ModesConfig};
 use aa_protocol::enums::{
@@ -285,8 +286,13 @@ impl SidecarWorker {
             && let Some(ref llm) = self.llm
             && should_invoke_llm(&job, flash_transition.is_some())
         {
+            let open_tasks = if job.modes.tpm {
+                self.list_open_board_tasks(&scoped_db, &job).await
+            } else {
+                Vec::new()
+            };
             match self
-                .extract_with_llm(llm.as_ref(), &job, flash_transition.as_ref())
+                .extract_with_llm(llm.as_ref(), &job, flash_transition.as_ref(), &open_tasks)
                 .await
             {
                 Ok(extracted) => {
@@ -606,6 +612,7 @@ impl SidecarWorker {
         llm: &dyn SidecarLlm,
         job: &TurnReviewJob,
         flash: Option<&(PendingBuildError, String)>,
+        open_tasks: &[TaskRecord],
     ) -> Result<LlmExtractionPayload, AgentError> {
         let sanitizer = PiiSanitizer::new();
         let prompt_clean = sanitizer.sanitize_text(&job.user_prompt);
@@ -619,6 +626,17 @@ impl SidecarWorker {
             None => String::new(),
         };
 
+        let tasks_hint = if open_tasks.is_empty() {
+            String::new()
+        } else {
+            let lines: Vec<String> = open_tasks
+                .iter()
+                .take(20)
+                .map(|t| format!("- {} [{}] {}", t.public_id, t.status_code.as_str(), t.title))
+                .collect();
+            format!("\nOpen Kanban tasks:\n{}", lines.join("\n"))
+        };
+
         let sys_prompt = "You are the background memory & engineering intelligence extractor for Agentic Assistant. \
 Respond with STRICT JSON only matching schema: \
 {\"preferences\":[{\"key\":\"...\",\"title\":\"...\",\"content\":\"...\",\"scope\":\"user|team|workspace\"}], \
@@ -627,13 +645,14 @@ Respond with STRICT JSON only matching schema: \
 \"entities\":[{\"kind\":\"repository|service|crate|package|module|library|api|database|config\",\"name\":\"...\",\"summary\":\"...\"}], \
 \"relationships\":[{\"from\":\"...\",\"relation\":\"contains|depends_on|uses_library|calls|exposes|persists_to|implements|configures\",\"to\":\"...\"}], \
 \"flash_lessons\":[{\"kind\":\"debugging|anti_pattern|convention|architecture|security|workflow\",\"title\":\"...\",\"content\":\"...\",\"tags\":[]}], \
-\"task_updates\":[{\"action\":\"create|complete|note\",\"title\":\"...\",\"description\":\"...\",\"status\":\"todo|in_progress|in_review|done\",\"note\":\"...\"}]}. \
+\"task_updates\":[{\"action\":\"create|update|complete|note\",\"task_id\":\"optional-uuid-from-open-tasks\",\"title\":\"...\",\"description\":\"...\",\"status\":\"backlog|todo|in_progress|blocked|in_review|done|cancelled\",\"note\":\"...\"}]}. \
+Use action=\"update\" (with task_id or matching title from Open Kanban tasks) whenever work on an existing task starts (in_progress), hits a blocker (blocked), is ready for review (in_review), or finishes (done/complete). \
 Role separation: EA (preferences, facts) and TPM (flash_lessons, task_updates) are flat/less-graphed—do NOT create graph entities or relationships for personal preferences, issues, or lessons learned. \
 Reserve entities, relationships, and dev_notes strictly for DEV mode top-level code structure, preferred libraries/frameworks, services, APIs, and architectural metadata. \
 Keep lists empty when nothing novel or reusable was observed.";
 
         let user_msg = format!(
-            "Modes: ea={}, tpm={}, dev={}\nWorkspace: {}\nTool: {:?}\nCommand: {:?}\nChanged paths: {:?}\nUser prompt: {}\nTurn output: {}{}",
+            "Modes: ea={}, tpm={}, dev={}\nWorkspace: {}\nTool: {:?}\nCommand: {:?}\nChanged paths: {:?}\nUser prompt: {}\nTurn output: {}{}{}",
             job.modes.ea,
             job.modes.tpm,
             job.modes.dev,
@@ -644,6 +663,7 @@ Keep lists empty when nothing novel or reusable was observed.";
             truncate_line(&prompt_clean, 1_000),
             truncate_line(&output_clean, 1_800),
             flash_hint,
+            tasks_hint,
         );
 
         let response = llm
@@ -865,8 +885,40 @@ Keep lists empty when nothing novel or reusable was observed.";
                         .await?;
                     self.emit_task_event(task.public_id, job);
                 }
+                "update" | "move" | "status" => {
+                    if let Some(target_id) = self.resolve_target_task_id(db, job, &upd).await? {
+                        let status_code = upd
+                            .status
+                            .as_deref()
+                            .and_then(|s| TaskStatusCode::from_str(s.trim()).ok());
+                        let description = upd.description.filter(|s| !s.trim().is_empty());
+                        if status_code.is_some() || description.is_some() {
+                            let _ = db
+                                .update_task(
+                                    target_id,
+                                    UpdateTaskInput {
+                                        status_code,
+                                        description,
+                                        ..Default::default()
+                                    },
+                                )
+                                .await?;
+                        }
+                        if let Some(note) = upd.note.filter(|s| !s.trim().is_empty()) {
+                            let _ = db
+                                .create_task_note(CreateTaskNoteInput {
+                                    task_public_id: target_id,
+                                    author: harness_assignee_label(job.harness).to_string(),
+                                    kind_code: Some(NoteKindCode::Context),
+                                    content: note,
+                                })
+                                .await?;
+                        }
+                        self.emit_task_event(target_id, job);
+                    }
+                }
                 "complete" => {
-                    if let Some(target_id) = self.resolve_active_task_id(db, job).await? {
+                    if let Some(target_id) = self.resolve_target_task_id(db, job, &upd).await? {
                         let _ = db
                             .update_task(
                                 target_id,
@@ -891,7 +943,7 @@ Keep lists empty when nothing novel or reusable was observed.";
                 }
                 "note" => {
                     if let (Some(target_id), Some(note)) = (
-                        self.resolve_active_task_id(db, job).await?,
+                        self.resolve_target_task_id(db, job, &upd).await?,
                         upd.note.filter(|s| !s.trim().is_empty()),
                     ) {
                         let _ = db
@@ -990,6 +1042,71 @@ Keep lists empty when nothing novel or reusable was observed.";
             })
             .await?;
         Ok(created.public_id)
+    }
+
+    async fn list_open_board_tasks(&self, db: &ScopedDb, job: &TurnReviewJob) -> Vec<TaskRecord> {
+        let board_id = if let Some(id) = job.board_public_id {
+            Some(id)
+        } else {
+            db.list_boards()
+                .await
+                .ok()
+                .and_then(|boards| {
+                    boards
+                        .into_iter()
+                        .find(|b| !job.workspace_root.is_empty() && b.workspace_path == job.workspace_root)
+                })
+                .map(|b| b.public_id)
+        };
+        let Ok(tasks) = db
+            .list_tasks(TaskFilter {
+                board_public_id: board_id,
+                ..Default::default()
+            })
+            .await
+        else {
+            return Vec::new();
+        };
+        tasks
+            .into_iter()
+            .filter(|t| {
+                !matches!(
+                    t.status_code,
+                    TaskStatusCode::Done | TaskStatusCode::Cancelled
+                )
+            })
+            .take(20)
+            .collect()
+    }
+
+    async fn resolve_target_task_id(
+        &self,
+        db: &ScopedDb,
+        job: &TurnReviewJob,
+        upd: &LlmTaskUpdateItem,
+    ) -> Result<Option<Uuid>, AgentError> {
+        if let Some(raw_id) = upd.task_id.as_deref()
+            && let Ok(parsed) = Uuid::parse_str(raw_id.trim())
+        {
+            return Ok(Some(parsed));
+        }
+        let needle = upd.title.trim().to_ascii_lowercase();
+        if !needle.is_empty() {
+            let open = self.list_open_board_tasks(db, job).await;
+            if let Some(exact) = open
+                .iter()
+                .find(|t| t.title.trim().to_ascii_lowercase() == needle)
+            {
+                return Ok(Some(exact.public_id));
+            }
+            if let Some(partial) = open.iter().find(|t| {
+                let title = t.title.trim().to_ascii_lowercase();
+                title.contains(&needle) || needle.contains(&title)
+            }) {
+                return Ok(Some(partial.public_id));
+            }
+        }
+        self.resolve_active_task_id(db, job).await
     }
 
     async fn resolve_active_task_id(
@@ -1193,6 +1310,8 @@ struct LlmLessonItem {
 struct LlmTaskUpdateItem {
     #[serde(default)]
     action: String,
+    #[serde(default)]
+    task_id: Option<String>,
     #[serde(default)]
     title: String,
     #[serde(default)]
@@ -1544,6 +1663,119 @@ mod tests {
             received_events += 1;
         }
         assert!(received_events >= 4);
+
+        drop(handle);
+        join.await.unwrap();
+        cleanup_tenant(&mig_db, scope.tenant_id).await;
+    }
+
+    #[tokio::test]
+    async fn sidecar_updates_existing_task_status_from_hook_turn() {
+        let (app_db, mig_db, scope) = setup_test_scope().await;
+
+        let scoped_db = ScopedDb::new(app_db.clone(), scope.clone());
+        let board = scoped_db
+            .create_board(CreateBoardInput {
+                workspace_path: Some("/tmp/ws-status".to_string()),
+                name: "ws-status".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let existing_task = scoped_db
+            .create_task(CreateTaskInput {
+                board_public_id: board.public_id,
+                title: "Wire OAuth callback".to_string(),
+                status_code: Some(TaskStatusCode::Todo),
+                domain_code: Some(DomainCode::Tpm),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "message": {
+                    "role": "assistant",
+                    "content": serde_json::json!({
+                        "preferences": [],
+                        "facts": [],
+                        "dev_notes": [],
+                        "entities": [],
+                        "relationships": [],
+                        "flash_lessons": [],
+                        "task_updates": [{
+                            "action": "update",
+                            "title": "Wire OAuth callback",
+                            "status": "in_review",
+                            "note": "Ready for PR review"
+                        }]
+                    }).to_string()
+                }
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let llm_cfg = LlmConfig {
+            enabled: true,
+            provider: LlmProvider::Ollama,
+            model: "gemma4:e4b".to_string(),
+            base_url: Some(mock_server.uri()),
+            timeout_ms: 5_000,
+            ..Default::default()
+        };
+        let llm: Arc<dyn SidecarLlm> = Arc::new(OllamaLlm::from_config(&llm_cfg).unwrap());
+        let flags = Arc::new(FlagClient::new(FlagClientOptions::default()).unwrap());
+
+        let (handle, join) = SidecarWorker::spawn(
+            app_db.clone(),
+            llm_cfg,
+            flags,
+            None,
+            Some(llm),
+            16,
+        );
+
+        handle
+            .try_enqueue(TurnReviewJob {
+                scope: scope.clone(),
+                modes: ModesConfig {
+                    ea: false,
+                    tpm: true,
+                    dev: false,
+                },
+                workspace_root: "/tmp/ws-status".to_string(),
+                session_id: "sess-status".to_string(),
+                pane_id: "pane-status".to_string(),
+                harness: HarnessKind::ClaudeCode,
+                user_prompt: "Finished wiring OAuth callback, ready for review".to_string(),
+                assistant_or_tool_output: "Opened PR for OAuth callback".to_string(),
+                tool_name: None,
+                command_line: None,
+                changed_paths: vec![],
+                git_branch: None,
+                active_task_id: None,
+                board_public_id: Some(board.public_id),
+                occurred_at_unix_ms: 1_733_770_010_000,
+            })
+            .unwrap();
+        handle.flush().await.unwrap();
+
+        let tasks = scoped_db
+            .list_tasks(TaskFilter {
+                board_public_id: Some(board.public_id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let updated = tasks
+            .iter()
+            .find(|t| t.public_id == existing_task.public_id)
+            .expect("existing task should still exist");
+        assert_eq!(updated.status_code, TaskStatusCode::InReview);
 
         drop(handle);
         join.await.unwrap();
