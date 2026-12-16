@@ -67,5 +67,5 @@ CMD ["--help"]
 LABEL org.opencontainers.image.title="Squawk DNS Client (Go)"
 LABEL org.opencontainers.image.description="DNS-over-HTTPS client with mTLS support and local DNS forwarding"
 LABEL org.opencontainers.image.vendor="PenguinTech Group"
-LABEL org.opencontainers.image.licenses="MIT"
+LABEL org.opencontainers.image.licenses="MPL-2.0"
 LABEL org.opencontainers.image.source="https://github.com/penguincloud/squawk"

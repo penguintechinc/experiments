@@ -912,7 +912,7 @@ CACHE_ENABLED=true VALKEY_URL=redis://localhost:6379 python tests/benchmark_cach
 
 ## License
 
-See LICENSE.md in the docs folder for licensing information.
+Mozilla Public License 2.0 (MPL-2.0) — see the repository [LICENSE](../LICENSE) for licensing information.
 
 ## Roadmap
 

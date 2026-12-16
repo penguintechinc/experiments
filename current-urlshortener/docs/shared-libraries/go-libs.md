@@ -2,7 +2,7 @@
 
 High-performance Go library providing secure, reusable components for validation, security, cryptography, and more. Designed for Gin framework applications with support for gRPC and Redis.
 
-**License**: GNU Affero General Public License v3 (AGPL-3.0)
+**License**: Mozilla Public License 2.0 (MPL-2.0)
 **Go**: 1.23+
 **Status**: Stable (v1.0.0)
 
@@ -592,9 +592,9 @@ openssl req -x509 -newkey rsa:4096 -keyout key.pem -out cert.pem -days 365
 
 ## License
 
-GNU Affero General Public License v3 (AGPL-3.0)
+Mozilla Public License 2.0 (MPL-2.0)
 
-This library is part of the Penguin Tech Inc project template. See LICENSE file for details.
+This library is part of the Penguin Tech Inc project template. See the repository [LICENSE](../../../LICENSE) file for details.
 
 ## Support
 

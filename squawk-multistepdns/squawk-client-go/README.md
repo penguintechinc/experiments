@@ -599,7 +599,7 @@ sudo ./squawk-dns-client forward
 
 ## License
 
-See LICENSE.md in the parent directory for licensing information.
+Mozilla Public License 2.0 (MPL-2.0) — see the repository [LICENSE](../../LICENSE) for licensing information.
 
 ## Contributing
 

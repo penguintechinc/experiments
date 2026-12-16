@@ -2,7 +2,7 @@
 
 Enterprise-grade Python library providing secure, reusable components for validation, security, cryptography, and more. Designed for Flask applications with full type hints and async support.
 
-**License**: GNU Affero General Public License v3 (AGPL-3.0)
+**License**: Mozilla Public License 2.0 (MPL-2.0)
 **Python**: 3.12+
 **Status**: Stable (v1.0.0)
 
@@ -499,9 +499,9 @@ pip install types-redis types-cryptography
 
 ## License
 
-GNU Affero General Public License v3 (AGPL-3.0)
+Mozilla Public License 2.0 (MPL-2.0)
 
-This library is part of the Penguin Tech Inc project template. See LICENSE file for details.
+This library is part of the Penguin Tech Inc project template. See the repository [LICENSE](../../../LICENSE) file for details.
 
 ## Support
 

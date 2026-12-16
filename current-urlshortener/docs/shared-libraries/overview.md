@@ -295,9 +295,9 @@ All libraries are designed with security-first principles:
 
 ## License
 
-Licensed under GNU Affero General Public License v3 (AGPL-3.0)
+Licensed under Mozilla Public License 2.0 (MPL-2.0)
 
-See LICENSE files in individual library directories for details.
+See the repository [LICENSE](../../../LICENSE) file for details.
 
 ---
 
