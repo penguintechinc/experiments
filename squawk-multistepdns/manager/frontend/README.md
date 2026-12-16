@@ -172,4 +172,4 @@ Role-based permissions control UI visibility:
 
 ## License
 
-Copyright Penguin Technologies - All Rights Reserved
+Mozilla Public License 2.0 (MPL-2.0) — see the repository [LICENSE](../../../LICENSE).

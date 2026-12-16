@@ -467,7 +467,7 @@ make license-check-features  # Check available features
 - **Build status badges**: Always include in README.md
 - **ASCII art**: Include catchy, project-appropriate ASCII art in README
 - **Company homepage**: Point to www.penguintech.io
-- **License**: All projects use Limited AGPL3 with preamble for fair use
+- **License**: All projects use Mozilla Public License 2.0 (MPL-2.0) — see the repository `LICENSE`
 
 ### File Size Limits
 - **Maximum file size**: 25,000 characters for ALL code and markdown files
@@ -736,11 +736,11 @@ docker compose up -d --build <service-name>
 
 ## License & Legal
 
-**License File**: `LICENSE.md` (located at project root)
+**License File**: `LICENSE` (located at repository root)
 
-**License Type**: Limited AGPL-3.0 with commercial use restrictions and Contributor Employer Exception
+**License Type**: Mozilla Public License 2.0 (MPL-2.0)
 
-The `LICENSE.md` file is located at the project root following industry standards. This project uses a modified AGPL-3.0 license with additional exceptions for commercial use and special provisions for companies employing contributors.
+See the repository [LICENSE](../LICENSE) file for full terms.
 
 
 ---

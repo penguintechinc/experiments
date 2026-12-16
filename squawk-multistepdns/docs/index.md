@@ -102,7 +102,7 @@ graph TB
 
 ## License
 
-Squawk DNS is released under the [AGPL v3 License](LICENSE.md).
+Squawk DNS is released under the [MPL-2.0 License](../../LICENSE).
 
 ---
 
