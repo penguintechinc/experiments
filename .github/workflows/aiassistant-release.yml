@@ -1,0 +1,151 @@
+name: Agentic Assistant Build and Release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'aiassistant/**'
+      - '.github/workflows/aiassistant-release.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'aiassistant/**'
+      - '.github/workflows/aiassistant-release.yml'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-14
+            target: aarch64-apple-darwin
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: aiassistant/server/webui/package-lock.json
+
+      - name: Build WebUI bundle
+        working-directory: aiassistant/server/webui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install system build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler cmake
+
+      - name: Install system build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install protobuf cmake
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: '1.98.0'
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af57290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: aiassistant
+
+      - name: Build release binaries
+        working-directory: aiassistant
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} --bin aa --bin agentic-assistant --bin aa-server
+
+      - name: Package release archive
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(tr -d '[:space:]' < aiassistant/.version)
+          PKG_NAME="agentic-assistant-${VERSION}-${{ matrix.target }}"
+          STAGE_DIR="${RUNNER_TEMP}/${PKG_NAME}"
+          rm -rf "${STAGE_DIR}"
+          mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/webui"
+
+          cp "aiassistant/target/${{ matrix.target }}/release/aa" "${STAGE_DIR}/bin/aa"
+          cp "aiassistant/target/${{ matrix.target }}/release/agentic-assistant" "${STAGE_DIR}/bin/agentic-assistant"
+          cp "aiassistant/target/${{ matrix.target }}/release/aa-server" "${STAGE_DIR}/bin/aa-server"
+          chmod 0755 "${STAGE_DIR}/bin/aa" "${STAGE_DIR}/bin/agentic-assistant" "${STAGE_DIR}/bin/aa-server"
+
+          cp -R aiassistant/server/webui/dist "${STAGE_DIR}/webui/dist"
+          cp aiassistant/README.md LICENSE "${STAGE_DIR}/"
+
+          mkdir -p dist
+          tar -C "${RUNNER_TEMP}" -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            (cd dist && shasum -a 256 "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256")
+          else
+            (cd dist && sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256")
+          fi
+          echo "archive=${PKG_NAME}.tar.gz" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: agentic-assistant-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build]
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download package artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: agentic-assistant-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish release with packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION=$(tr -d '[:space:]' < aiassistant/.version)
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          TAG="aiassistant-${VERSION}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            TAG="aiassistant-${VERSION}-${SHORT_SHA}"
+          fi
+
+          (cd release-assets && sha256sum *.tar.gz > SHA256SUMS.txt)
+
+          gh release create "${TAG}" release-assets/* \
+            --title "Agentic Assistant ${TAG}" \
+            --target "${{ github.sha }}" \
+            --notes "Automated build of \`aa\`, \`agentic-assistant\`, \`aa-server\`, and \`webui/dist\` from \`${{ github.sha }}\`."
