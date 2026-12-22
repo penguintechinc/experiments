@@ -6,7 +6,7 @@
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -27,6 +27,8 @@ pub struct TelemetryState {
     next_span_id: AtomicU64,
     egress_allowed: AtomicU64,
     egress_denied: AtomicU64,
+    vault_injections_allowed: AtomicU64,
+    vault_injections_denied: AtomicU64,
     sandboxes_started: AtomicU64,
     active_sandboxes: AtomicU64,
     egress_latency_ms: Mutex<Vec<f64>>,
@@ -74,6 +76,8 @@ impl TelemetryHandle {
                     next_span_id: AtomicU64::new(1),
                     egress_allowed: AtomicU64::new(0),
                     egress_denied: AtomicU64::new(0),
+                    vault_injections_allowed: AtomicU64::new(0),
+                    vault_injections_denied: AtomicU64::new(0),
                     sandboxes_started: AtomicU64::new(0),
                     active_sandboxes: AtomicU64::new(0),
                     egress_latency_ms: Mutex::new(Vec::new()),
@@ -109,6 +113,24 @@ impl TelemetryHandle {
         if let Ok(mut hist) = self.state.egress_latency_ms.lock() {
             if hist.len() < 4096 {
                 hist.push(duration_ms.max(0.0));
+            }
+        }
+    }
+
+    /// Records an allowed or denied credential vault injection and its latency sample.
+    pub fn record_vault_injection(&self, allowed: bool, latency_ms: f64) {
+        if allowed {
+            self.state
+                .vault_injections_allowed
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.state
+                .vault_injections_denied
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if let Ok(mut hist) = self.state.egress_latency_ms.lock() {
+            if hist.len() < 4096 {
+                hist.push(latency_ms.max(0.0));
             }
         }
     }
@@ -189,6 +211,8 @@ impl TelemetryHandle {
 
         let egress_allowed = self.state.egress_allowed.load(Ordering::Relaxed);
         let egress_denied = self.state.egress_denied.load(Ordering::Relaxed);
+        let vault_allowed = self.state.vault_injections_allowed.load(Ordering::Relaxed);
+        let vault_denied = self.state.vault_injections_denied.load(Ordering::Relaxed);
         let sandboxes_started = self.state.sandboxes_started.load(Ordering::Relaxed);
         let active = self.state.active_sandboxes.load(Ordering::Relaxed);
         let egress_samples = self
@@ -209,6 +233,11 @@ impl TelemetryHandle {
                 "gshell_egress_requests_total",
                 now_ns,
                 vec![("allowed", egress_allowed), ("denied", egress_denied)],
+            ),
+            sum_metric(
+                "gshell_vault_injections_total",
+                now_ns,
+                vec![("allowed", vault_allowed), ("denied", vault_denied)],
             ),
             sum_metric(
                 "gshell_sandboxes_started_total",
@@ -363,6 +392,8 @@ fn post_otlp_json(endpoint: &str, path: &str, payload: &str) -> Option<()> {
     );
     stream.write_all(req.as_bytes()).ok()?;
     let _ = stream.flush();
+    let mut resp = [0u8; 256];
+    let _ = stream.read(&mut resp);
     Some(())
 }
 

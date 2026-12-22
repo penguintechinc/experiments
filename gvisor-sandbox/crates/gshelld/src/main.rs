@@ -13,7 +13,8 @@ use gshell_core::ipc::{
 };
 use gshell_core::telemetry::TelemetryHandle;
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process;
 
 /// Parsed command-line options for `gshelld`.
@@ -26,6 +27,49 @@ struct CliOptions {
     max_age_hours: u64,
     reap_interval_secs: u64,
     healthcheck: bool,
+}
+
+/// Applies optional `max_age_hours` and `reap_interval_secs` settings from a daemon config file.
+///
+/// Validates that the file exists and is readable, failing loudly otherwise, and
+/// leaves values overridden explicitly on the CLI untouched.
+fn apply_config_file(
+    path: &Path,
+    opts: &mut CliOptions,
+    max_age_set: bool,
+    reap_interval_set: bool,
+) -> Result<(), String> {
+    let contents = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read config file {}: {e}", path.display()))?;
+    for (idx, raw_line) in contents.lines().enumerate() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with('[') {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if key == "max_age_hours" && !max_age_set {
+            opts.max_age_hours = val.parse::<u64>().map_err(|_| {
+                format!(
+                    "invalid max_age_hours in {}:{}: {val}",
+                    path.display(),
+                    idx + 1
+                )
+            })?;
+        } else if key == "reap_interval_secs" && !reap_interval_set {
+            opts.reap_interval_secs = val.parse::<u64>().map_err(|_| {
+                format!(
+                    "invalid reap_interval_secs in {}:{}: {val}",
+                    path.display(),
+                    idx + 1
+                )
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Parses `gshelld` command-line flags with explicit error reporting.
@@ -43,10 +87,20 @@ where
         reap_interval_secs: 900,
         healthcheck: false,
     };
+    let mut config_path: Option<PathBuf> = None;
+    let mut max_age_set = false;
+    let mut reap_interval_set = false;
 
     let mut i = 0;
     while i < raw.len() {
         match raw[i].as_str() {
+            "--config" => {
+                i += 1;
+                let val = raw
+                    .get(i)
+                    .ok_or_else(|| "--config requires a path".to_string())?;
+                config_path = Some(PathBuf::from(val));
+            }
             "--socket" => {
                 i += 1;
                 let val = raw
@@ -69,6 +123,7 @@ where
                 opts.max_age_hours = val
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --max-age-hours value: {val}"))?;
+                max_age_set = true;
             }
             "--reap-interval-secs" => {
                 i += 1;
@@ -78,13 +133,14 @@ where
                 opts.reap_interval_secs = val
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --reap-interval-secs value: {val}"))?;
+                reap_interval_set = true;
             }
             "--healthcheck" => {
                 opts.healthcheck = true;
             }
             "-h" | "--help" => {
                 return Err(
-                    "Usage: gshelld [--socket <path>] [--state-dir <dir>] [--max-age-hours <n>] [--reap-interval-secs <n>] [--healthcheck]"
+                    "Usage: gshelld [--config <path>] [--socket <path>] [--state-dir <dir>] [--max-age-hours <n>] [--reap-interval-secs <n>] [--healthcheck]"
                         .to_string(),
                 );
             }
@@ -93,6 +149,10 @@ where
             }
         }
         i += 1;
+    }
+
+    if let Some(cfg) = config_path {
+        apply_config_file(&cfg, &mut opts, max_age_set, reap_interval_set)?;
     }
 
     Ok(opts)
@@ -171,4 +231,46 @@ fn main() {
         process::exit(1);
     }
     telemetry.flush_otlp();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_cli_config_missing_and_valid() {
+        let missing = parse_cli(
+            ["--config", "/tmp/gshell-nonexistent-daemon.toml"]
+                .into_iter()
+                .map(String::from),
+        );
+        assert!(missing.is_err());
+
+        let cfg = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/gshell/daemon.toml");
+        let parsed = parse_cli(
+            ["--config", &cfg.to_string_lossy()]
+                .into_iter()
+                .map(String::from),
+        )
+        .expect("valid daemon.toml should parse");
+        assert_eq!(parsed.max_age_hours, 24);
+        assert_eq!(parsed.reap_interval_secs, 900);
+
+        let custom = env::temp_dir().join(format!("gshelld-cfg-test-{}.toml", process::id()));
+        fs::write(&custom, "max_age_hours = 12\nreap_interval_secs = 120\n").expect("write cfg");
+        let parsed_custom = parse_cli(
+            [
+                "--config",
+                &custom.to_string_lossy(),
+                "--reap-interval-secs",
+                "60",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .expect("custom config should parse");
+        let _ = fs::remove_file(&custom);
+        assert_eq!(parsed_custom.max_age_hours, 12);
+        assert_eq!(parsed_custom.reap_interval_secs, 60);
+    }
 }

@@ -1,6 +1,12 @@
-# PenguinTech Declarative gshell Sandbox Rootfs Manifest (Schema v1)
+# Minimal Org-Neutral gshell Sandbox Rootfs Manifest (Schema v1)
 # Consumed by `gshell rootfs build --manifest config/gshell/tools.yaml`
-# All base images and standalone binaries are pinned by SHA256 digest.
+#
+# Customize per organization or user without editing this base manifest:
+#   - Org profile:   scripts/setup-gshell.sh --profile penguintech
+#                    or drop fragments in /etc/gshell/tools.d/*.yaml
+#   - User drop-ins: ~/.config/gshell/tools.d/*.yaml
+#   - User local:    ~/.config/gshell/tools.local.yaml
+#   - Ad-hoc:        --overlay <path> (repeatable), or --no-overlays
 
 version: 1
 
@@ -13,150 +19,22 @@ base_image:
 apt:
   - bubblewrap
   - ca-certificates
-  - cargo
   - curl
-  - dbus
-  - gcc
-  - gh
   - git
-  - gnome-keyring
   - jq
-  - libc6-dev
-  - libsecret-tools
   - nodejs
   - npm
   - openssh-client
   - python3
-  - python3-pip
-  - python3-venv
-  - python3-yaml
   - ripgrep
-  - rustc
-  - rustfmt
-  - shellcheck
 
-pip:
-  - uv
-  - ruff
-  - checkov
+pip: []
 
-npm:
-  - "@anthropic-ai/claude-code"
-  - "@openai/codex"
+npm: []
 
-binaries:
-  - name: hadolint
-    version: v2.16.1
-    install_path: /usr/local/bin/hadolint
-    archive: raw
-    platforms:
-      amd64:
-        url: https://github.com/hadolint/hadolint/releases/download/v2.16.1/hadolint-Linux-x86_64
-        sha256: dc4d9601d8db2ce1ffb2dca0fb3ff2bfbeaff6bd2ff3f2fa6fb2a4526992dc18
-      arm64:
-        url: https://github.com/hadolint/hadolint/releases/download/v2.16.1/hadolint-Linux-arm64
-        sha256: a8f7bd3ef8fa57e36e48fb21d4fc9693d969f82dc45f2ed0703a3ca32f7d4d88
+binaries: []
 
-  - name: trivy
-    version: v0.69.3
-    install_path: /usr/local/bin/trivy
-    archive: tar.gz
-    binary_subpath: trivy
-    platforms:
-      amd64:
-        url: https://github.com/aquasecurity/trivy/releases/download/v0.69.3/trivy_0.69.3_Linux-64bit.tar.gz
-        sha256: 3736a921fb9be2fb7be1ffab23f80bc38c8ffdc44bd6cd080e5f23f49f6fa6c7
-      arm64:
-        url: https://github.com/aquasecurity/trivy/releases/download/v0.69.3/trivy_0.69.3_Linux-ARM64.tar.gz
-        sha256: 7c5aa962f1280992af4f1ee76e60cf133a622a4efce5219d2b5783a9646d5ca5
-
-  - name: gitleaks
-    version: v8.30.1
-    install_path: /usr/local/bin/gitleaks
-    archive: tar.gz
-    binary_subpath: gitleaks
-    platforms:
-      amd64:
-        url: https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
-        sha256: 551f6fc83ea457d62a0d98237cbad105af8d55700305fedf62f3e7ca75fadef8
-      arm64:
-        url: https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_arm64.tar.gz
-        sha256: 96c1f1a0bc9b27fbcca1fb3ad47cf4fb13d3f9c23f7b11fbffc81aa3cf51f40b
-
-  - name: doctl
-    version: v2.20.0
-    install_path: /usr/local/bin/doctl
-    archive: tar.gz
-    binary_subpath: doctl
-    platforms:
-      amd64:
-        url: https://github.com/digitalocean/doctl/releases/download/v2.20.0/doctl-2.20.0-linux-amd64.tar.gz
-        sha256: 02dead5a1aa0322ab2404530d8ec1288c37b95bf88376b27cfe5d0981143b415
-      arm64:
-        url: https://github.com/digitalocean/doctl/releases/download/v2.20.0/doctl-2.20.0-linux-arm64.tar.gz
-        sha256: 08addff99fa25677b3ea5a88e08da3d67e8f2dfc690bd95997cb5f762b06d85d
-
-  - name: docker-buildx
-    version: v0.39.1
-    install_path: /usr/local/bin/docker-buildx
-    archive: raw
-    platforms:
-      amd64:
-        url: https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-amd64
-        sha256: 903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4
-      arm64:
-        url: https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-arm64
-        sha256: 05c88e0f9152825e609a1cdb391faf14d5f94d23d071eaecb87bae69d98da8b8
-
-wrapper_scripts:
-  - name: docker
-    install_path: /usr/local/bin/docker
-    mode: "0755"
-    content: |
-      #!/bin/sh
-      set -eu
-      sub="${1:-}"
-      case "$sub" in
-        buildx)
-          shift
-          exec /usr/local/bin/docker-buildx "$@"
-          ;;
-        build|version)
-          exec /usr/local/bin/docker-buildx "$@"
-          ;;
-        *)
-          printf 'docker: daemon subcommand %s is disabled inside gshell; only build, buildx, and version via BuildKit are allowed\n' "${sub:-<none>}" >&2
-          exit 1
-          ;;
-      esac
-
-  - name: buildctl
-    install_path: /usr/local/bin/buildctl
-    mode: "0755"
-    content: |
-      #!/bin/sh
-      set -eu
-      tls_dir="${BUILDKIT_TLS_DIR:-/sandbox/.buildkit}"
-      real_bin="${BUILDCTL_BIN:-/usr/local/libexec/buildctl}"
-      if [ ! -x "$real_bin" ]; then
-        printf 'buildctl: underlying binary not found at %s\n' "$real_bin" >&2
-        exit 127
-      fi
-      uses_tcp=0
-      has_tlsdir=0
-      case "${BUILDKIT_HOST:-}" in
-        tcp://*) uses_tcp=1 ;;
-      esac
-      for arg in "$@"; do
-        case "$arg" in
-          tcp://*|*tcp://*) uses_tcp=1 ;;
-          --tlsdir|--tlsdir=*) has_tlsdir=1 ;;
-        esac
-      done
-      if [ "$uses_tcp" = "1" ] && [ "$has_tlsdir" = "0" ] && [ -r "${tls_dir}/ca.pem" ]; then
-        exec "$real_bin" --tlsdir "$tls_dir" "$@"
-      fi
-      exec "$real_bin" "$@"
+wrapper_scripts: []
 
 host_overlays:
   - name: gshell-guest
@@ -165,24 +43,21 @@ host_overlays:
   - name: gshell-safe-fetch-mcp
     target_path: /usr/local/bin/gshell-safe-fetch-mcp
     required: false
-  - name: agy
-    target_path: /usr/local/bin/agy
-    required: false
-  - name: opencode
-    target_path: /usr/local/bin/opencode
-    required: false
-  - name: aia
-    target_path: /usr/local/bin/aia
-    required: false
-  - name: penguin
-    target_path: /usr/local/bin/penguin
-    required: false
-  - name: kubectl
-    target_path: /usr/local/bin/kubectl
-    required: false
-  - name: helm
-    target_path: /usr/local/bin/helm
-    required: false
-  - name: buildctl
-    target_path: /usr/local/bin/buildctl
-    required: false
+
+agents:
+  claude:
+    npm:
+      - "@anthropic-ai/claude-code"
+  codex:
+    npm:
+      - "@openai/codex"
+  agy:
+    host_overlays:
+      - name: agy
+        target_path: /bin/agy
+        required: false
+  opencode:
+    host_overlays:
+      - name: opencode
+        target_path: /bin/opencode
+        required: false

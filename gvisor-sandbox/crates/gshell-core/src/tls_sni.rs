@@ -197,7 +197,7 @@ fn is_non_global_ipv6(v6: Ipv6Addr) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Builds a valid TLS ClientHello record with optional SNI hostname.

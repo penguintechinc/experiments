@@ -320,6 +320,7 @@ fn unpack_layer_tar(blob_path: &Path, dest_rootfs: &Path) -> Result<(), String> 
 
     let flag = if is_gzip { "-xzf" } else { "-xf" };
     let output = Command::new("tar")
+        .arg("--no-same-owner")
         .arg(flag)
         .arg(blob_path)
         .arg("-C")

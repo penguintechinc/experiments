@@ -3,6 +3,7 @@
 //! Parses `tools.yaml` manifests specifying pinned OCI base images, OS/language
 //! packages, SHA-256 verified binary downloads, wrapper scripts, and host ELF overlays.
 
+use crate::agent::{AgentKind, GUEST_AGENT_MOUNT_DIR};
 use crate::yaml::parse_yaml;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -37,6 +38,25 @@ pub struct ToolsManifest {
     #[serde(default)]
     pub wrapper_scripts: Vec<WrapperScriptSpec>,
     /// Host binaries eligible to be staged into the guest when ELF arch matches.
+    #[serde(default)]
+    pub host_overlays: Vec<HostOverlayTool>,
+    /// Per-agent isolated tooling specs mounted read-only at `/opt/gshell-agent`.
+    #[serde(default)]
+    pub agents: BTreeMap<String, AgentToolSpec>,
+}
+
+/// Per-agent packages, binaries, and host overlays staged outside the shared rootfs.
+///
+/// Only the active agent's staged directory is bind-mounted into a sandbox run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentToolSpec {
+    /// Global `npm` packages installed with `--prefix /opt/gshell-agent`.
+    #[serde(default)]
+    pub npm: Vec<String>,
+    /// Architecture-pinned binary downloads staged beneath `/opt/gshell-agent`.
+    #[serde(default)]
+    pub binaries: Vec<PinnedBinaryTool>,
+    /// Host ELF overlays copied into the per-agent staging directory.
     #[serde(default)]
     pub host_overlays: Vec<HostOverlayTool>,
 }
@@ -195,18 +215,29 @@ fn append_binary_install_script(
         .parent()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| "/".to_string());
+    let q_label = shell_quote(&format!("{} ({})", bin.name, bin.version));
     let q_install = shell_quote(&bin.install_path);
     let q_parent = shell_quote(&parent);
     let q_url = shell_quote(&asset.url);
     let q_sha = shell_quote(&asset.sha256.to_ascii_lowercase());
 
     script.push_str(&format!("# Tool: {} ({})\n", bin.name, bin.version));
+    script.push_str(&format!(
+        "printf '[gshell] Installing %s...\\n' {q_label}\n"
+    ));
     script.push_str(&format!("mkdir -p {q_parent}\n"));
     script.push_str("tmp_dl=\"$(mktemp)\"\n");
     script.push_str(&format!("curl -fsSL {q_url} -o \"$tmp_dl\"\n"));
     script.push_str(&format!(
-        "printf '%s  %s\\n' {q_sha} \"$tmp_dl\" | sha256sum -c -\n"
+        "if ! printf '%s  %s\\n' {q_sha} \"$tmp_dl\" | sha256sum -c -; then\n"
     ));
+    script.push_str("  actual_sha=\"$(sha256sum \"$tmp_dl\" | awk '{print $1}')\"\n");
+    script.push_str(&format!(
+        "  printf '[gshell] ERROR: sha256 mismatch for %s (%s): expected %s, got %s\\n' {q_label} {q_url} {q_sha} \"$actual_sha\" >&2\n"
+    ));
+    script.push_str("  rm -f \"$tmp_dl\"\n");
+    script.push_str("  exit 1\n");
+    script.push_str("fi\n");
 
     match bin.archive.as_str() {
         "raw" => {
@@ -279,13 +310,24 @@ impl ToolsManifest {
         serde_json::from_value(val).map_err(|e| format!("invalid tools manifest schema: {e}"))
     }
 
-    /// Reads and parses a [`ToolsManifest`] from disk.
+    /// Reads and parses a [`ToolsManifest`] from disk without extra overlays.
     ///
-    /// Fails loudly on I/O errors or malformed YAML/schema definitions.
+    /// Resolves any `extends:` chains declared inside `path` and fails loudly on
+    /// I/O errors or malformed YAML/schema definitions.
     pub fn from_yaml_file(path: &Path) -> Result<Self, String> {
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read tools file {}: {e}", path.display()))?;
-        Self::from_yaml_str(&raw)
+        Self::load_with_overlays(path, &[])
+    }
+
+    /// Reads `path` and merges `overlays` in order using [`crate::layering::merge_tools_values`].
+    ///
+    /// Each file may declare `extends:` parent chains.
+    pub fn load_with_overlays(path: &Path, overlays: &[PathBuf]) -> Result<Self, String> {
+        let val = crate::layering::load_layered_yaml(
+            path,
+            overlays,
+            crate::layering::merge_tools_values,
+        )?;
+        serde_json::from_value(val).map_err(|e| format!("invalid tools manifest schema: {e}"))
     }
 
     /// Validates manifest schema, digest formats, HTTPS URLs, paths, and file modes.
@@ -319,46 +361,7 @@ impl ToolsManifest {
         }
 
         for (idx, bin) in self.binaries.iter().enumerate() {
-            if bin.name.trim().is_empty() {
-                errors.push(format!("binaries[{idx}].name must not be empty"));
-            }
-            if bin.version.trim().is_empty() {
-                errors.push(format!("binaries[{idx}].version must not be empty"));
-            }
-            if !is_clean_abs_path(&bin.install_path) {
-                errors.push(format!(
-                    "binaries[{idx}].install_path '{}' must be a normalized absolute path",
-                    bin.install_path
-                ));
-            }
-            if !matches!(bin.archive.as_str(), "raw" | "tar.gz" | "tar.bz2") {
-                errors.push(format!(
-                    "binaries[{idx}].archive '{}' must be one of raw, tar.gz, tar.bz2",
-                    bin.archive
-                ));
-            }
-            if bin.targets.is_empty() {
-                errors.push(format!("binaries[{idx}].targets must not be empty"));
-            }
-            for (arch, asset) in &bin.targets {
-                if normalize_guest_arch(arch).is_err() {
-                    errors.push(format!(
-                        "binaries[{idx}].targets['{arch}']: unsupported architecture"
-                    ));
-                }
-                if !asset.url.starts_with("https://") {
-                    errors.push(format!(
-                        "binaries[{idx}].targets['{arch}'].url '{}' must use https://",
-                        asset.url
-                    ));
-                }
-                if !is_hex64(&asset.sha256) {
-                    errors.push(format!(
-                        "binaries[{idx}].targets['{arch}'].sha256 '{}' must be 64 hex chars",
-                        asset.sha256
-                    ));
-                }
-            }
+            validate_binary_tool(&format!("binaries[{idx}]"), bin, &mut errors);
         }
 
         for (idx, ws) in self.wrapper_scripts.iter().enumerate() {
@@ -381,16 +384,31 @@ impl ToolsManifest {
             }
         }
 
-        for (idx, ov) in self.host_overlays.iter().enumerate() {
-            if ov.name.trim().is_empty() {
-                errors.push(format!("host_overlays[{idx}].name must not be empty"));
-            }
-            if !is_clean_abs_path(&ov.install_path) {
+        validate_overlay_list("host_overlays", &self.host_overlays, &mut errors);
+
+        for (agent_name, spec) in &self.agents {
+            if AgentKind::parse(agent_name).is_err() {
                 errors.push(format!(
-                    "host_overlays[{idx}].install_path '{}' must be a normalized absolute path",
-                    ov.install_path
+                    "agents.{agent_name}: unknown agent name (expected claude, codex, agy, or opencode)"
                 ));
             }
+            for (idx, pkg) in spec.npm.iter().enumerate() {
+                if pkg.trim().is_empty() {
+                    errors.push(format!("agents.{agent_name}.npm[{idx}] must not be empty"));
+                }
+            }
+            for (idx, bin) in spec.binaries.iter().enumerate() {
+                validate_binary_tool(
+                    &format!("agents.{agent_name}.binaries[{idx}]"),
+                    bin,
+                    &mut errors,
+                );
+            }
+            validate_overlay_list(
+                &format!("agents.{agent_name}.host_overlays"),
+                &spec.host_overlays,
+                &mut errors,
+            );
         }
 
         if errors.is_empty() {
@@ -398,6 +416,52 @@ impl ToolsManifest {
         } else {
             Err(errors)
         }
+    }
+
+    /// Renders a provisioning script installing only `agent`'s npm/binary tools into `/opt/gshell-agent`.
+    ///
+    /// Returns `Ok(None)` when `agent` has no entry or declares no `npm`/`binaries` items.
+    pub fn render_agent_provision_script(
+        &self,
+        agent: AgentKind,
+        guest_arch: &str,
+    ) -> Result<Option<String>, String> {
+        let norm_arch = normalize_guest_arch(guest_arch)?;
+        let Some(spec) = self.agents.get(agent.as_str()) else {
+            return Ok(None);
+        };
+        if spec.npm.is_empty() && spec.binaries.is_empty() {
+            return Ok(None);
+        }
+
+        let q_prefix = shell_quote(GUEST_AGENT_MOUNT_DIR);
+        let mut script = format!(
+            "#!/usr/bin/env bash\nset -euo pipefail\n\nmkdir -p {}/bin\n\n",
+            GUEST_AGENT_MOUNT_DIR
+        );
+
+        if !spec.npm.is_empty() {
+            let pkgs: Vec<String> = spec.npm.iter().map(|p| shell_quote(p)).collect();
+            script.push_str(&format!(
+                "npm install -g --prefix {q_prefix} {}\n\n",
+                pkgs.join(" ")
+            ));
+        }
+
+        for bin in &spec.binaries {
+            let mut staged = bin.clone();
+            if !staged.install_path.starts_with(GUEST_AGENT_MOUNT_DIR) {
+                staged.install_path = format!(
+                    "{}/{}",
+                    GUEST_AGENT_MOUNT_DIR,
+                    staged.install_path.trim_start_matches('/')
+                );
+            }
+            append_binary_install_script(&mut script, &staged, norm_arch)?;
+            script.push('\n');
+        }
+
+        Ok(Some(script))
     }
 
     /// Generates a deterministic `set -euo pipefail` provisioning bash script.
@@ -425,6 +489,9 @@ impl ToolsManifest {
                 "tool '{target_name}' not found in tools manifest binaries or wrapper_scripts"
             ));
         }
+
+        // Pre-create standard mountpoints so read_only_root sandboxes never hit EROFS.
+        script.push_str("mkdir -p /workspace /sandbox /mnt /run/gshell\n\n");
 
         if !self.apt.is_empty() {
             let pkgs: Vec<String> = self.apt.iter().map(|p| shell_quote(p)).collect();
@@ -506,20 +573,75 @@ pub fn verify_linux_elf_arch(binary_path: &Path, expected_arch: &str) -> Result<
     Ok(e_machine == expected_machine)
 }
 
-/// Copies matching Linux ELF host binaries into `rootfs_dir` under their target paths.
-///
-/// Fails loudly if a `required: true` overlay cannot be found with a matching
-/// ELF architecture in `search_dirs`.
-pub fn stage_host_overlays(
-    manifest: &ToolsManifest,
-    rootfs_dir: &Path,
-    guest_arch: &str,
+/// Validates one pinned binary download tool entry.
+fn validate_binary_tool(prefix: &str, bin: &PinnedBinaryTool, errors: &mut Vec<String>) {
+    if bin.name.trim().is_empty() {
+        errors.push(format!("{prefix}.name must not be empty"));
+    }
+    if bin.version.trim().is_empty() {
+        errors.push(format!("{prefix}.version must not be empty"));
+    }
+    if !is_clean_abs_path(&bin.install_path) {
+        errors.push(format!(
+            "{prefix}.install_path '{}' must be a normalized absolute path",
+            bin.install_path
+        ));
+    }
+    if !matches!(bin.archive.as_str(), "raw" | "tar.gz" | "tar.bz2") {
+        errors.push(format!(
+            "{prefix}.archive '{}' must be one of raw, tar.gz, tar.bz2",
+            bin.archive
+        ));
+    }
+    if bin.targets.is_empty() {
+        errors.push(format!("{prefix}.targets must not be empty"));
+    }
+    for (arch, asset) in &bin.targets {
+        if normalize_guest_arch(arch).is_err() {
+            errors.push(format!(
+                "{prefix}.targets['{arch}']: unsupported architecture"
+            ));
+        }
+        if !asset.url.starts_with("https://") {
+            errors.push(format!(
+                "{prefix}.targets['{arch}'].url '{}' must use https://",
+                asset.url
+            ));
+        }
+        if !is_hex64(&asset.sha256) {
+            errors.push(format!(
+                "{prefix}.targets['{arch}'].sha256 '{}' must be 64 hex chars",
+                asset.sha256
+            ));
+        }
+    }
+}
+
+/// Validates a slice of host overlay entries.
+fn validate_overlay_list(prefix: &str, overlays: &[HostOverlayTool], errors: &mut Vec<String>) {
+    for (idx, ov) in overlays.iter().enumerate() {
+        if ov.name.trim().is_empty() {
+            errors.push(format!("{prefix}[{idx}].name must not be empty"));
+        }
+        if !is_clean_abs_path(&ov.install_path) {
+            errors.push(format!(
+                "{prefix}[{idx}].install_path '{}' must be a normalized absolute path",
+                ov.install_path
+            ));
+        }
+    }
+}
+
+/// Copies matching Linux ELF host binaries from `overlays` into `dest_root`.
+fn stage_overlay_list(
+    overlays: &[HostOverlayTool],
+    dest_root: &Path,
+    norm_arch: &str,
     search_dirs: &[PathBuf],
 ) -> Result<Vec<String>, String> {
-    let norm_arch = normalize_guest_arch(guest_arch)?;
     let mut summary = Vec::new();
 
-    for overlay in &manifest.host_overlays {
+    for overlay in overlays {
         let mut staged_from: Option<PathBuf> = None;
 
         for dir in search_dirs {
@@ -541,7 +663,7 @@ pub fn stage_host_overlays(
                     overlay.install_path, overlay.name
                 ));
             }
-            let dest = rootfs_dir.join(rel_dest);
+            let dest = dest_root.join(rel_dest);
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).map_err(|e| {
                     format!(
@@ -583,6 +705,40 @@ pub fn stage_host_overlays(
     }
 
     Ok(summary)
+}
+
+/// Copies matching Linux ELF host binaries into `rootfs_dir` under their target paths.
+///
+/// Fails loudly if a `required: true` overlay cannot be found with a matching
+/// ELF architecture in `search_dirs`.
+pub fn stage_host_overlays(
+    manifest: &ToolsManifest,
+    rootfs_dir: &Path,
+    guest_arch: &str,
+    search_dirs: &[PathBuf],
+) -> Result<Vec<String>, String> {
+    let norm_arch = normalize_guest_arch(guest_arch)?;
+    stage_overlay_list(&manifest.host_overlays, rootfs_dir, norm_arch, search_dirs)
+}
+
+/// Copies matching Linux ELF host overlays declared for `agent` into `agent_stage_dir`.
+///
+/// Returns an empty list when `agent` has no entry or no `host_overlays`.
+pub fn stage_agent_host_overlays(
+    manifest: &ToolsManifest,
+    agent: AgentKind,
+    agent_stage_dir: &Path,
+    guest_arch: &str,
+    search_dirs: &[PathBuf],
+) -> Result<Vec<String>, String> {
+    let norm_arch = normalize_guest_arch(guest_arch)?;
+    let Some(spec) = manifest.agents.get(agent.as_str()) else {
+        return Ok(Vec::new());
+    };
+    if spec.host_overlays.is_empty() {
+        return Ok(Vec::new());
+    }
+    stage_overlay_list(&spec.host_overlays, agent_stage_dir, norm_arch, search_dirs)
 }
 
 #[cfg(test)]
@@ -664,6 +820,9 @@ host_overlays:
         assert!(full.contains("--break-system-packages 'httpx'"));
         assert!(full.contains("npm install -g '@anthropic-ai/claude-code'"));
         assert!(full.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(full.contains("[gshell] Installing %s...\\n' 'ripgrep (14.1.0)'"));
+        assert!(full.contains("sha256 mismatch for %s"));
+        assert!(full.contains("exit 1"));
         assert!(full.contains("chmod '0755' '/usr/local/bin/agent-env'"));
 
         let only = manifest
@@ -768,13 +927,102 @@ wrapper_scripts:
     #[test]
     fn test_parse_and_validate_repo_config_tools_yaml() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/gshell/tools.yaml");
-        let manifest = ToolsManifest::from_yaml_file(&path).expect("parse repo tools.yaml");
-        manifest.validate().expect("validate repo tools.yaml");
-        let script = manifest
+        let manifest = ToolsManifest::from_yaml_file(&path).expect("parse minimal tools.yaml");
+        manifest.validate().expect("validate minimal tools.yaml");
+        assert!(manifest.pip.is_empty());
+        assert!(manifest.npm.is_empty());
+        assert!(manifest.binaries.is_empty());
+        assert!(manifest.wrapper_scripts.is_empty());
+        assert!(manifest
+            .host_overlays
+            .iter()
+            .any(|o| o.name == "gshell-guest" && o.required));
+        for key in ["claude", "codex", "agy", "opencode"] {
+            assert!(manifest.agents.contains_key(key), "missing agent {key}");
+        }
+        let claude_script = manifest
+            .render_agent_provision_script(AgentKind::Claude, "amd64")
+            .expect("render claude")
+            .expect("claude script");
+        assert!(claude_script
+            .contains("npm install -g --prefix '/opt/gshell-agent' '@anthropic-ai/claude-code'"));
+        assert!(manifest
+            .render_agent_provision_script(AgentKind::Agy, "amd64")
+            .expect("render agy")
+            .is_none());
+
+        let profile_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config/gshell/profiles/penguintech/tools.yaml");
+        let layered =
+            ToolsManifest::load_with_overlays(&path, &[profile_path]).expect("parse layered");
+        layered.validate().expect("validate layered tools.yaml");
+        let script = layered
             .render_provision_script("amd64", None)
-            .expect("render script");
+            .expect("render layered script");
         assert!(script.contains("/usr/local/bin/hadolint"));
         assert!(script.contains("/usr/local/bin/trivy"));
-        assert!(!manifest.host_overlays.is_empty());
+        assert!(layered.pip.contains(&"checkov".to_string()));
+        assert!(layered.wrapper_scripts.iter().any(|w| w.name == "docker"));
+        assert!(layered.wrapper_scripts.iter().any(|w| w.name == "buildctl"));
+        assert!(layered.host_overlays.iter().any(|o| o.name == "aia"));
+        assert!(layered.host_overlays.iter().any(|o| o.name == "penguin"));
+    }
+
+    #[test]
+    fn test_agents_validation_and_stage_agent_host_overlays() {
+        let bad = r#"
+version: 1
+base_image:
+  registry: nvcr.io
+  repository: nvidia/base/ubuntu
+  tag: "24.04"
+  digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+agents:
+  bogus:
+    npm: [""]
+    host_overlays:
+      - name: ""
+        target_path: relative/bin
+"#;
+        let m = ToolsManifest::from_yaml_str(bad).expect("parse bad agents");
+        let errs = m.validate().expect_err("must reject bad agents");
+        assert!(errs.iter().any(|e| e.contains("unknown agent name")));
+        assert!(errs.iter().any(|e| e.contains("npm[0]")));
+        assert!(errs.iter().any(|e| e.contains("host_overlays[0].name")));
+        assert!(errs.iter().any(|e| e.contains("install_path")));
+
+        let ok_yaml = r#"
+version: 1
+base_image:
+  registry: nvcr.io
+  repository: nvidia/base/ubuntu
+  tag: "24.04"
+  digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+agents:
+  agy:
+    host_overlays:
+      - name: agy
+        target_path: /bin/agy
+        required: false
+"#;
+        let ok = ToolsManifest::from_yaml_str(ok_yaml).expect("parse ok agents");
+        ok.validate().expect("valid ok agents");
+
+        let dir = std::env::temp_dir().join(format!(
+            "gshell-agent-overlay-{}",
+            generate_capability_token().expect("rand")
+        ));
+        let host_bin = dir.join("host");
+        let stage = dir.join("stage-agy");
+        fs::create_dir_all(&host_bin).expect("mkdir host");
+        fs::create_dir_all(&stage).expect("mkdir stage");
+        fs::write(host_bin.join("agy"), make_elf_header(2, 1, 0x003E)).expect("write agy");
+
+        let summary = stage_agent_host_overlays(&ok, AgentKind::Agy, &stage, "amd64", &[host_bin])
+            .expect("stage agy");
+        assert_eq!(summary.len(), 1);
+        assert!(stage.join("bin/agy").is_file());
+
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

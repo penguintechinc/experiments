@@ -18,6 +18,7 @@
 # Flags:
 #   --db <path>           Explicit path to profile-state.db
 #   --install-dir <path>  Directory containing gshell-wrap-* (overrides GSHELL_INSTALL_DIR)
+#   --agents <csv>        Comma-separated agents to wire (default: claude,codex,agy,opencode)
 #   --force               Overwrite existing non-empty agentCmdOverrides entries
 #   --uninstall           Remove gshell-wrap-* entries from agentCmdOverrides
 #   --dry-run             Print planned actions without modifying profile-state.db
@@ -38,7 +39,7 @@ usage() {
 setup-orca.sh — Configure Orca IDE to use gshell agent sandbox wrappers
 
 Usage:
-  scripts/setup-orca.sh [--db <path>] [--install-dir <path>] [--force] [--uninstall] [--dry-run] [--help]
+  scripts/setup-orca.sh [--db <path>] [--install-dir <path>] [--agents <csv>] [--force] [--uninstall] [--dry-run] [--help]
 
 Environment:
   ORCA_CONFIG_DIR     Orca config directory (auto-detected by OS)
@@ -75,20 +76,48 @@ is_orca_running() {
   return 1
 }
 
-# configure_orca_db <db_path> <bin_dir> <force> <uninstall> <dry_run>
+# parse_agents_csv <csv> — validate and deduplicate selected agent names.
+parse_agents_csv() {
+  local raw="$1" old_ifs="$IFS" item norm out=""
+  [ -n "$raw" ] || err "setup-orca: --agents requires a non-empty list" || return 1
+  IFS=','
+  for item in $raw; do
+    IFS="$old_ifs"
+    item="$(printf '%s' "$item" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+    case "$item" in
+      claude|codex|agy|opencode) norm="$item" ;;
+      antigravity) norm="agy" ;;
+      *) err "setup-orca: unknown agent '$item' (expected claude, codex, agy, antigravity, or opencode)" || return 1 ;;
+    esac
+    case " $out " in
+      *" $norm "*) ;;
+      *) out="${out:+${out} }${norm}" ;;
+    esac
+    IFS=','
+  done
+  IFS="$old_ifs"
+  echo "$out"
+}
+
+# configure_orca_db <db_path> <bin_dir> <force> <uninstall> <dry_run> [agents_csv]
 configure_orca_db() {
-  local db="$1" bin_dir="$2" force="$3" uninstall="$4" dry_run="$5" backup
+  local db="$1" bin_dir="$2" force="$3" uninstall="$4" dry_run="$5"
+  local agents_csv="${6:-claude,codex,agy,opencode}" backup agent_list
+  agent_list="$(parse_agents_csv "$agents_csv")" || return 1
   [ -f "$db" ] || err "setup-orca: profile database not found at ${db} (launch Orca once to initialize it)" || return 1
 
   if [ "$dry_run" = "1" ]; then
     if [ "$uninstall" = "1" ]; then
-      info "[dry-run] Would back up ${db} and remove gshell-wrap-* entries from agentCmdOverrides in domain='settings'"
+      info "[dry-run] Would back up ${db} and remove gshell-wrap-* entries (${agent_list}) from agentCmdOverrides in domain='settings'"
     else
       info "[dry-run] Would back up ${db} and set agentCmdOverrides in domain='settings':"
-      info "[dry-run]   claude      -> ${bin_dir}/gshell-wrap-claude"
-      info "[dry-run]   codex       -> ${bin_dir}/gshell-wrap-codex"
-      info "[dry-run]   antigravity -> ${bin_dir}/gshell-wrap-agy"
-      info "[dry-run]   opencode    -> ${bin_dir}/gshell-wrap-opencode"
+      local a
+      for a in $agent_list; do
+        case "$a" in
+          agy) info "[dry-run]   antigravity -> ${bin_dir}/gshell-wrap-agy" ;;
+          *)   info "[dry-run]   ${a} -> ${bin_dir}/gshell-wrap-${a}" ;;
+        esac
+      done
     fi
     return 0
   fi
@@ -97,7 +126,7 @@ configure_orca_db() {
   cp -p "$db" "$backup"
   ok "Backed up profile database: ${backup}"
 
-  python3 - "$db" "$bin_dir" "$force" "$uninstall" <<'PY'
+  python3 - "$db" "$bin_dir" "$force" "$uninstall" "$agent_list" <<'PY'
 import hashlib
 import json
 import os
@@ -105,16 +134,20 @@ import sqlite3
 import sys
 import time
 
-db_path, bin_dir, force_str, uninstall_str = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+db_path, bin_dir, force_str, uninstall_str, agent_list_str = (
+    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+)
 force = force_str == "1"
 uninstall = uninstall_str == "1"
 
-desired = {
+all_desired = {
     "claude": f"{bin_dir}/gshell-wrap-claude",
     "codex": f"{bin_dir}/gshell-wrap-codex",
     "antigravity": f"{bin_dir}/gshell-wrap-agy",
     "opencode": f"{bin_dir}/gshell-wrap-opencode",
 }
+key_map = {"claude": "claude", "codex": "codex", "agy": "antigravity", "opencode": "opencode"}
+desired = {key_map[a]: all_desired[key_map[a]] for a in agent_list_str.split() if a in key_map}
 
 conn = sqlite3.connect(db_path, timeout=5.0)
 try:
@@ -188,6 +221,7 @@ PY
 
 main() {
   local force=0 uninstall=0 dry_run=0 cfg_dir profile bin_dir db_path=""
+  local agents_csv="${GSHELL_AGENTS:-claude,codex,agy,opencode}" agent_list
   bin_dir="${GSHELL_INSTALL_DIR:-$HOME/.local/bin}"
 
   while [ "$#" -gt 0 ]; do
@@ -198,6 +232,9 @@ main() {
       --install-dir)
         [ "$#" -ge 2 ] || err "setup-orca: --install-dir requires a path"
         bin_dir="$2"; shift 2 ;;
+      --agents)
+        [ "$#" -ge 2 ] || err "setup-orca: --agents requires a comma-separated list"
+        agents_csv="$2"; shift 2 ;;
       --force)     force=1; shift ;;
       --uninstall) uninstall=1; shift ;;
       --dry-run)   dry_run=1; shift ;;
@@ -206,17 +243,18 @@ main() {
     esac
   done
 
+  agent_list="$(parse_agents_csv "$agents_csv")"
   cfg_dir="${ORCA_CONFIG_DIR:-$(default_orca_config_dir)}"
   profile="${ORCA_PROFILE:-local-default}"
   if [ -z "$db_path" ]; then
     db_path="${cfg_dir}/profiles/${profile}/profile-state.db"
   fi
 
-  info "Configuring Orca IDE for gshell (db: ${db_path})"
+  info "Configuring Orca IDE for gshell (db: ${db_path}, agents: ${agent_list})"
 
   if [ "$uninstall" = "0" ]; then
     local missing=0 agent
-    for agent in claude codex agy opencode; do
+    for agent in $agent_list; do
       if [ ! -x "${bin_dir}/gshell-wrap-${agent}" ]; then
         warn "Missing ${bin_dir}/gshell-wrap-${agent}"
         missing=1
@@ -233,7 +271,7 @@ main() {
     return 1
   fi
 
-  configure_orca_db "$db_path" "$bin_dir" "$force" "$uninstall" "$dry_run"
+  configure_orca_db "$db_path" "$bin_dir" "$force" "$uninstall" "$dry_run" "$agents_csv"
   if [ "$uninstall" = "1" ]; then
     ok "Orca IDE gshell uninstall complete."
   else

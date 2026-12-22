@@ -1,0 +1,29 @@
+# Example per-user gshell policy overlay (~/.config/gshell/agent-policy.local.yaml)
+# Automatically merged on top of base agent-policy.yaml and /etc/gshell/policy.d/*.yaml.
+# You can also place named fragments in ~/.config/gshell/policy.d/*.yaml.
+
+filesystem_policy:
+  # Add personal read-only or read-write mounts:
+  mounts:
+    - host: ~/dotfiles/agent-rules
+      guest: /sandbox/.rules
+      read_only: true
+      optional: true
+  # deny masks are additive-only (overlays cannot remove inherited deny entries):
+  deny:
+    - /sandbox/.ssh-backup
+
+# Tune resource limits for your workstation:
+resources:
+  cpus: 8
+  mem_mib: 8192
+
+# Add personal egress allowlist rules or extend existing ones:
+# network_policies:
+#   internal_docs:
+#     name: internal-docs
+#     endpoints:
+#       - host: docs.example.internal
+#         port: 443
+#     binaries:
+#       - path: /usr/bin/curl

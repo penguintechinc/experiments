@@ -5,6 +5,7 @@
 
 mod bridge;
 mod proc_ident;
+mod secure_channel;
 
 use bridge::{BridgeConfig, UpstreamTarget};
 use std::env;
@@ -42,7 +43,7 @@ extern "C" fn forward_signal_handler(sig: i32) {
 /// Ensures sandbox shutdown signals propagate cleanly to the supervised agent
 /// process rather than leaving orphaned child processes.
 fn install_signal_handlers() {
-    let handler_addr = forward_signal_handler as usize;
+    let handler_addr = forward_signal_handler as *const () as usize;
     unsafe {
         let _ = signal(SIGINT_NUM, handler_addr);
         let _ = signal(SIGTERM_NUM, handler_addr);

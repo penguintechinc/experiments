@@ -4,14 +4,20 @@
 //! declarative tool catalogs, daemonless OCI rootfs extraction, runtime spec
 //! compilation, L7/TLS-SNI/SSRF egress proxying, feature flags, and OTLP telemetry.
 
+pub mod agent;
 pub mod compiler;
 pub mod crypto;
 pub mod flags;
 pub mod ipc;
+pub mod landlock;
+pub mod layering;
 pub mod oci_pull;
+pub mod peer_cred;
 pub mod policy;
 pub mod proxy;
+pub mod secure_channel;
 pub mod telemetry;
 pub mod tls_sni;
 pub mod tools;
+pub mod vault;
 pub mod yaml;

@@ -4,6 +4,7 @@
 //! `proc_ident`, signs request metadata, and relays traffic to the host proxy.
 
 use crate::proc_ident;
+use crate::secure_channel;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
@@ -361,7 +362,7 @@ fn handle_client(mut client: TcpStream, config: &BridgeConfig) -> Result<(), Str
 
     match &config.upstream {
         UpstreamTarget::Uds(path) => {
-            let mut upstream = match UnixStream::connect(path) {
+            let upstream = match UnixStream::connect(path) {
                 Ok(u) => u,
                 Err(err) => {
                     let _ = write_http_error(
@@ -372,15 +373,37 @@ fn handle_client(mut client: TcpStream, config: &BridgeConfig) -> Result<(), Str
                     return Err(format!("upstream UDS {} failed: {err}", path.display()));
                 }
             };
-            upstream
+            let up_writer = upstream
+                .try_clone()
+                .map_err(|e| format!("clone upstream uds failed: {e}"))?;
+            let (up_rd, mut up_wr) = match secure_channel::client_handshake(
+                upstream,
+                up_writer,
+                &config.hmac_secret,
+                secure_channel::PURPOSE_EGRESS,
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = write_http_error(
+                        &mut client,
+                        "502 Bad Gateway",
+                        &format!("upstream UDS secure handshake failed: {err}"),
+                    );
+                    return Err(format!(
+                        "upstream UDS {} secure handshake failed: {err}",
+                        path.display()
+                    ));
+                }
+            };
+            up_wr
                 .write_all(outbound.as_bytes())
-                .and_then(|_| upstream.write_all(&trailing))
-                .and_then(|_| upstream.flush())
+                .and_then(|_| up_wr.write_all(&trailing))
+                .and_then(|_| up_wr.flush())
                 .map_err(|e| format!("failed writing CONNECT head to upstream UDS: {e}"))?;
-            relay_uds_bidirectional(client, upstream)
+            relay_uds_bidirectional(client, up_rd, up_wr)
         }
         UpstreamTarget::Tcp(addr) => {
-            let mut upstream = match TcpStream::connect(addr) {
+            let upstream = match TcpStream::connect(addr) {
                 Ok(t) => t,
                 Err(err) => {
                     let _ = write_http_error(
@@ -391,12 +414,33 @@ fn handle_client(mut client: TcpStream, config: &BridgeConfig) -> Result<(), Str
                     return Err(format!("upstream TCP {addr} failed: {err}"));
                 }
             };
-            upstream
+            let up_writer = upstream
+                .try_clone()
+                .map_err(|e| format!("clone upstream tcp failed: {e}"))?;
+            let (up_rd, mut up_wr) = match secure_channel::client_handshake(
+                upstream,
+                up_writer,
+                &config.hmac_secret,
+                secure_channel::PURPOSE_EGRESS,
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = write_http_error(
+                        &mut client,
+                        "502 Bad Gateway",
+                        &format!("upstream TCP secure handshake failed: {err}"),
+                    );
+                    return Err(format!(
+                        "upstream TCP {addr} secure handshake failed: {err}"
+                    ));
+                }
+            };
+            up_wr
                 .write_all(outbound.as_bytes())
-                .and_then(|_| upstream.write_all(&trailing))
-                .and_then(|_| upstream.flush())
+                .and_then(|_| up_wr.write_all(&trailing))
+                .and_then(|_| up_wr.flush())
                 .map_err(|e| format!("failed writing CONNECT head to upstream TCP: {e}"))?;
-            relay_tcp_bidirectional(client, upstream)
+            relay_tcp_bidirectional(client, up_rd, up_wr)
         }
     }
 }
@@ -475,23 +519,25 @@ fn write_http_error(stream: &mut TcpStream, status: &str, body: &str) -> io::Res
     stream.flush()
 }
 
-/// Relays bytes bidirectionally between a client `TcpStream` and upstream `TcpStream`.
+/// Relays bytes bidirectionally between a client `TcpStream` and encrypted TCP upstream.
 ///
-/// Propagates half-close (`Shutdown::Write`) in each direction and joins the
-/// helper thread before returning.
-fn relay_tcp_bidirectional(mut client: TcpStream, mut upstream: TcpStream) -> Result<(), String> {
+/// Emits an authenticated EOF frame upstream via `SecureWriter::finish` and
+/// propagates half-close (`Shutdown::Write`) in each direction.
+fn relay_tcp_bidirectional(
+    mut client: TcpStream,
+    mut upstream_rd: secure_channel::SecureReader<TcpStream>,
+    mut upstream_wr: secure_channel::SecureWriter<TcpStream>,
+) -> Result<(), String> {
     let mut client_rd = client
         .try_clone()
         .map_err(|e| format!("clone client tcp failed: {e}"))?;
-    let mut upstream_wr = upstream
-        .try_clone()
-        .map_err(|e| format!("clone upstream tcp failed: {e}"))?;
     let c2u = thread::spawn(move || {
         let res = io::copy(&mut client_rd, &mut upstream_wr);
-        let _ = upstream_wr.shutdown(Shutdown::Write);
+        let _ = upstream_wr.finish();
+        let _ = upstream_wr.inner_mut().shutdown(Shutdown::Write);
         res
     });
-    let u2c = io::copy(&mut upstream, &mut client);
+    let u2c = io::copy(&mut upstream_rd, &mut client);
     let _ = client.shutdown(Shutdown::Write);
     let c2u_res = c2u
         .join()
@@ -501,23 +547,25 @@ fn relay_tcp_bidirectional(mut client: TcpStream, mut upstream: TcpStream) -> Re
     Ok(())
 }
 
-/// Relays bytes bidirectionally between a client `TcpStream` and upstream `UnixStream`.
+/// Relays bytes bidirectionally between a client `TcpStream` and encrypted UDS upstream.
 ///
-/// Propagates half-close (`Shutdown::Write`) in each direction and joins the
-/// helper thread before returning.
-fn relay_uds_bidirectional(mut client: TcpStream, mut upstream: UnixStream) -> Result<(), String> {
+/// Emits an authenticated EOF frame upstream via `SecureWriter::finish` and
+/// propagates half-close (`Shutdown::Write`) in each direction.
+fn relay_uds_bidirectional(
+    mut client: TcpStream,
+    mut upstream_rd: secure_channel::SecureReader<UnixStream>,
+    mut upstream_wr: secure_channel::SecureWriter<UnixStream>,
+) -> Result<(), String> {
     let mut client_rd = client
         .try_clone()
         .map_err(|e| format!("clone client tcp failed: {e}"))?;
-    let mut upstream_wr = upstream
-        .try_clone()
-        .map_err(|e| format!("clone upstream uds failed: {e}"))?;
     let c2u = thread::spawn(move || {
         let res = io::copy(&mut client_rd, &mut upstream_wr);
-        let _ = upstream_wr.shutdown(Shutdown::Write);
+        let _ = upstream_wr.finish();
+        let _ = upstream_wr.inner_mut().shutdown(Shutdown::Write);
         res
     });
-    let u2c = io::copy(&mut upstream, &mut client);
+    let u2c = io::copy(&mut upstream_rd, &mut client);
     let _ = client.shutdown(Shutdown::Write);
     let c2u_res = c2u
         .join()
@@ -567,6 +615,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_bridge_rejects_non_connect_and_signs_tcp_upstream() {
         let upstream = TcpListener::bind("127.0.0.1:0").expect("bind upstream");
@@ -592,18 +641,29 @@ mod tests {
         bad_client.read_to_string(&mut resp).expect("read 405");
         assert!(resp.starts_with("HTTP/1.1 405"), "got: {resp}");
 
-        // 2. CONNECT must sign headers and relay bidirectional tunnel bytes.
+        // 2. CONNECT must complete encrypted handshake, sign headers, and relay duplex bytes.
+        let srv_secret = expected_secret.clone();
         let up_thread = thread::spawn(move || {
-            let (mut sock, _) = upstream.accept().expect("accept upstream");
+            let (sock, _) = upstream.accept().expect("accept upstream");
+            let sock_wr = sock.try_clone().expect("clone sock");
+            let (mut s_rd, mut s_wr) = secure_channel::server_handshake(
+                sock,
+                sock_wr,
+                &srv_secret,
+                secure_channel::PURPOSE_EGRESS,
+            )
+            .expect("server handshake");
             let mut buf = [0u8; 4096];
-            let n = sock.read(&mut buf).expect("read CONNECT");
+            let n = s_rd.read(&mut buf).expect("read CONNECT");
             let req = String::from_utf8_lossy(&buf[..n]).to_string();
-            sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            s_wr.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .expect("write 200");
+            s_wr.flush().expect("flush 200");
             let mut ping = [0u8; 4];
-            sock.read_exact(&mut ping).expect("read ping");
+            s_rd.read_exact(&mut ping).expect("read ping");
             assert_eq!(&ping, b"ping");
-            sock.write_all(b"pong").expect("write pong");
+            s_wr.write_all(b"pong").expect("write pong");
+            s_wr.finish().expect("finish pong");
             req
         });
 
@@ -658,6 +718,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_bridge_relays_over_uds_upstream() {
         let sock_path =
@@ -674,12 +735,21 @@ mod tests {
         .expect("spawn uds bridge");
 
         let up_thread = thread::spawn(move || {
-            let (mut sock, _) = uds_listener.accept().expect("accept uds");
+            let (sock, _) = uds_listener.accept().expect("accept uds");
+            let sock_wr = sock.try_clone().expect("clone uds");
+            let (mut s_rd, mut s_wr) = secure_channel::server_handshake(
+                sock,
+                sock_wr,
+                "uds-secret",
+                secure_channel::PURPOSE_EGRESS,
+            )
+            .expect("uds server handshake");
             let mut buf = [0u8; 2048];
-            let n = sock.read(&mut buf).expect("read uds req");
+            let n = s_rd.read(&mut buf).expect("read uds req");
             assert!(String::from_utf8_lossy(&buf[..n]).contains("X-GShell-Sandbox: gs-uds"));
-            sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nhello")
+            s_wr.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nhello")
                 .expect("write uds 200");
+            s_wr.finish().expect("finish uds");
         });
 
         let mut client = TcpStream::connect(bridge.local_addr()).expect("connect");
@@ -693,5 +763,40 @@ mod tests {
 
         up_thread.join().expect("join uds thread");
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_bridge_rejects_wrong_upstream_psk() {
+        let upstream = TcpListener::bind("127.0.0.1:0").expect("bind upstream");
+        let upstream_addr = upstream.local_addr().expect("addr");
+        let bridge = spawn_bridge(BridgeConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            upstream: UpstreamTarget::Tcp(upstream_addr.to_string()),
+            sandbox_id: "gs-badpsk".to_string(),
+            hmac_secret: "client-secret".to_string(),
+        })
+        .expect("spawn bridge");
+
+        let srv = thread::spawn(move || {
+            let (sock, _) = upstream.accept().expect("accept");
+            let sock_wr = sock.try_clone().expect("clone");
+            assert!(secure_channel::server_handshake(
+                sock,
+                sock_wr,
+                "different-server-secret",
+                secure_channel::PURPOSE_EGRESS,
+            )
+            .is_err());
+        });
+
+        let mut client = TcpStream::connect(bridge.local_addr()).expect("connect");
+        client
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .expect("write CONNECT");
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).expect("read 502");
+        assert!(resp.starts_with("HTTP/1.1 502"), "got: {resp}");
+        srv.join().expect("join srv");
     }
 }

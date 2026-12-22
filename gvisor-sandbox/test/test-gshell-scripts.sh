@@ -33,7 +33,7 @@ fi
 if GSHELL_INSTALL_DIR="$TMP/dry_bin_x64" GSHELL_CONFIG_DIR="$TMP/dry_cfg_x64" bash -c \
   'uname() { if [ "$1" = -s ]; then echo Linux; else echo x86_64; fi; }; export -f uname; exec bash "$0" --dry-run --skip-rootfs --skip-searxng' \
   "$SETUP_SCRIPT" >"$TMP/dry_x64.out" 2>&1; then
-  if [ ! -e "$TMP/dry_bin_x64/runsc" ] && grep -q "gvisor-x86_64.tar.bz2" "$TMP/dry_x64.out" && grep -q "\[dry-run\]" "$TMP/dry_x64.out"; then
+  if [ ! -e "$TMP/dry_bin_x64/runsc" ] && grep -q "x86_64/gvisor.tar.bz2" "$TMP/dry_x64.out" && grep -q "\[dry-run\]" "$TMP/dry_x64.out"; then
     pass
   else
     fail "Linux x86_64 --dry-run missing expected output or created files"
@@ -46,7 +46,7 @@ fi
 if GSHELL_INSTALL_DIR="$TMP/dry_bin_arm" GSHELL_CONFIG_DIR="$TMP/dry_cfg_arm" bash -c \
   'uname() { if [ "$1" = -s ]; then echo Linux; else echo aarch64; fi; }; export -f uname; exec bash "$0" --dry-run --skip-rootfs --skip-searxng' \
   "$SETUP_SCRIPT" >"$TMP/dry_arm.out" 2>&1; then
-  if [ ! -e "$TMP/dry_bin_arm/runsc" ] && grep -q "gvisor-aarch64.tar.bz2" "$TMP/dry_arm.out"; then
+  if [ ! -e "$TMP/dry_bin_arm/runsc" ] && grep -q "aarch64/gvisor.tar.bz2" "$TMP/dry_arm.out"; then
     pass
   else
     fail "Linux aarch64 --dry-run missing expected output"
@@ -75,13 +75,15 @@ else
 fi
 
 # 5. Wrong checksum for gvisor-x86_64.tar.bz2 via real entry point must fail loudly and install nothing.
-mkdir -p "$TMP/bad_assets/runsc_src"
+mkdir -p "$TMP/bad_assets/runsc_src/gvisor-bin"
 printf '#!/bin/sh\necho bad-runsc\n' > "$TMP/bad_assets/runsc_src/runsc"
-chmod +x "$TMP/bad_assets/runsc_src/runsc"
-python3 - "$TMP/bad_assets/gvisor-x86_64.tar.bz2" "$TMP/bad_assets/runsc_src/runsc" <<'PY'
+printf '#!/bin/sh\necho bad-sentry\n' > "$TMP/bad_assets/runsc_src/gvisor-bin/gvisor_sentry"
+chmod +x "$TMP/bad_assets/runsc_src/runsc" "$TMP/bad_assets/runsc_src/gvisor-bin/gvisor_sentry"
+python3 - "$TMP/bad_assets/gvisor-x86_64.tar.bz2" "$TMP/bad_assets/runsc_src/runsc" "$TMP/bad_assets/runsc_src/gvisor-bin/gvisor_sentry" <<'PY'
 import sys, tarfile
 with tarfile.open(sys.argv[1], "w:bz2") as tf:
     tf.add(sys.argv[2], arcname="runsc")
+    tf.add(sys.argv[3], arcname="gvisor-bin/gvisor_sentry")
 PY
 if GSHELL_ASSET_DIR="$TMP/bad_assets" GSHELL_INSTALL_DIR="$TMP/bad_bin" GSHELL_CONFIG_DIR="$TMP/bad_cfg" bash -c \
   'uname() { if [ "$1" = -s ]; then echo Linux; else echo x86_64; fi; }; export -f uname; exec bash "$0" --skip-rootfs --skip-searxng --skip-service --skip-aliases' \
@@ -99,13 +101,14 @@ fi
 # shellcheck disable=SC1090
 . "$SETUP_SCRIPT"
 
-# 6. install_runsc_from_tarbz2 with valid tar.bz2 and matching sha256 installs 0755 runsc.
+# 6. install_runsc_from_tarbz2 with valid tar.bz2 and matching sha256 installs 0755 runsc + gvisor-bin/gvisor_sentry.
 GOOD_RUNSC_SHA="$(sha256sum "$TMP/bad_assets/gvisor-x86_64.tar.bz2" | cut -d' ' -f1)"
 if install_runsc_from_tarbz2 "$TMP/bad_assets/gvisor-x86_64.tar.bz2" "$GOOD_RUNSC_SHA" "$TMP/good_runsc_bin" >/dev/null 2>&1 \
-  && [ -x "$TMP/good_runsc_bin/runsc" ]; then
+  && [ -x "$TMP/good_runsc_bin/runsc" ] \
+  && [ -x "$TMP/good_runsc_bin/gvisor-bin/gvisor_sentry" ]; then
   pass
 else
-  fail "install_runsc_from_tarbz2 failed on matching sha256"
+  fail "install_runsc_from_tarbz2 failed to extract executable runsc and gvisor-bin/gvisor_sentry"
 fi
 
 # 7. setup_gvisor_darwin offline asset with valid sha256 installs sentrydarwin.
@@ -143,16 +146,16 @@ else
   fail "install_default_config did not install all configs/helpers/wrappers"
 fi
 
-# 10. All gshell-wrap-* wrappers invoke gshell-keychain-env -- gshell run --agent-dot ...
+# 10. All gshell-wrap-* wrappers invoke gshell-keychain-env with scoped --keys, --agent, and --agent-dot.
 if grep -q 'KEYCHAIN_ENV=.*gshell-keychain-env' "$TMP/bin_cfg/gshell-wrap-claude" \
   && grep -q 'GSHELL_BIN=.*gshell' "$TMP/bin_cfg/gshell-wrap-claude" \
-  && grep -q 'KEYCHAIN_ENV.*-- .*GSHELL_BIN.* run --policy .*--agent-dot "\.claude"' "$TMP/bin_cfg/gshell-wrap-claude" \
-  && grep -q 'KEYCHAIN_ENV.*-- .*GSHELL_BIN.* run --policy .*--agent-dot "\.codex"' "$TMP/bin_cfg/gshell-wrap-codex" \
-  && grep -q 'KEYCHAIN_ENV.*-- .*GSHELL_BIN.* run --policy .*--agent-dot "\.gemini"' "$TMP/bin_cfg/gshell-wrap-agy" \
-  && grep -q 'KEYCHAIN_ENV.*-- .*GSHELL_BIN.* run --policy .*--agent-dot "\.config/opencode"' "$TMP/bin_cfg/gshell-wrap-opencode"; then
+  && grep -q 'KEYCHAIN_ENV.*--keys "ANTHROPIC_API_KEY,GITHUB_TOKEN" -- .*GSHELL_BIN.* run --policy .*--agent "claude" --agent-dot "\.claude"' "$TMP/bin_cfg/gshell-wrap-claude" \
+  && grep -q 'KEYCHAIN_ENV.*--keys "OPENAI_API_KEY,GITHUB_TOKEN" -- .*GSHELL_BIN.* run --policy .*--agent "codex" --agent-dot "\.codex"' "$TMP/bin_cfg/gshell-wrap-codex" \
+  && grep -q 'KEYCHAIN_ENV.*--keys "GEMINI_API_KEY,GITHUB_TOKEN" -- .*GSHELL_BIN.* run --policy .*--agent "agy" --agent-dot "\.gemini"' "$TMP/bin_cfg/gshell-wrap-agy" \
+  && grep -q 'KEYCHAIN_ENV.*--keys "ANTHROPIC_API_KEY,OPENAI_API_KEY,GEMINI_API_KEY,GITHUB_TOKEN" -- .*GSHELL_BIN.* run --policy .*--agent "opencode" --agent-dot "\.config/opencode"' "$TMP/bin_cfg/gshell-wrap-opencode"; then
   pass
 else
-  fail "gshell-wrap-* missing expected gshell-keychain-env / --agent-dot invocation"
+  fail "gshell-wrap-* missing expected scoped --keys / --agent / --agent-dot invocation"
 fi
 
 # 11. Existing configs preserved when force=0, overwritten when force=1.
@@ -236,7 +239,9 @@ printf '#!/bin/sh\nexit 1\n' > "$TMP/stubsvc/systemctl"
 printf '#!/bin/sh\nexit 0\n' > "$TMP/stubsvc/launchctl"
 chmod +x "$TMP/stubsvc/systemctl" "$TMP/stubsvc/launchctl"
 GSHELL_SYSTEMD_DIR="$TMP/systemd" PATH="$TMP/stubsvc:$PATH" setup_service_linux "$TMP/cfg" "$TMP/bin_cfg" 0 >/dev/null 2>&1
-if [ -f "$TMP/systemd/penguintech-gshelld.service" ] && grep -q "gshell-keychain-env -- $TMP/bin_cfg/gshelld" "$TMP/systemd/penguintech-gshelld.service"; then
+if [ -f "$TMP/systemd/penguintech-gshelld.service" ] \
+  && grep -q "gshell-keychain-env --keys-file $TMP/cfg/keys.env -- $TMP/bin_cfg/gshelld" "$TMP/systemd/penguintech-gshelld.service" \
+  && grep -q "Environment=\"GSHELL_CONFIG_DIR=$TMP/cfg\"" "$TMP/systemd/penguintech-gshelld.service"; then
   pass
 else
   fail "systemd unit penguintech-gshelld.service missing or malformed"
@@ -256,12 +261,15 @@ else
   fail "build-gshell-rootfs.sh --help failed"
 fi
 
-# 19. build-gshell-rootfs.sh --dry-run succeeds and prints gshell rootfs build command.
-if bash "$BUILD_ROOTFS_SCRIPT" --manifest "${REPO_ROOT}/config/gshell/tools.yaml" --rootfs "$TMP/out/rootfs.tar.gz" --arch amd64 --dry-run >"$TMP/rootfs_dry.out" 2>&1 \
-  && grep -q "rootfs build --manifest" "$TMP/rootfs_dry.out"; then
+# 19. build-gshell-rootfs.sh --dry-run succeeds and honors explicit --rootfs and GSHELL_ROOTFS_DIR.
+if bash "$BUILD_ROOTFS_SCRIPT" --manifest "${REPO_ROOT}/config/gshell/tools.yaml" --rootfs "$TMP/out/rootfs" --arch amd64 --dry-run >"$TMP/rootfs_dry.out" 2>&1 \
+  && grep -q "rootfs build --manifest" "$TMP/rootfs_dry.out" \
+  && grep -q -- "--rootfs $TMP/out/rootfs" "$TMP/rootfs_dry.out" \
+  && GSHELL_ROOTFS_DIR="$TMP/env/rootfs" bash "$BUILD_ROOTFS_SCRIPT" --manifest "${REPO_ROOT}/config/gshell/tools.yaml" --arch amd64 --dry-run >"$TMP/rootfs_dry_env.out" 2>&1 \
+  && grep -q -- "--rootfs $TMP/env/rootfs" "$TMP/rootfs_dry_env.out"; then
   pass
 else
-  fail "build-gshell-rootfs.sh --dry-run failed"
+  fail "build-gshell-rootfs.sh --dry-run or GSHELL_ROOTFS_DIR check failed"
 fi
 
 # 20. build-gshell-rootfs.sh fails loudly when gshell binary is missing (no silent fallback).
@@ -271,61 +279,88 @@ else
   pass
 fi
 
-# 21. Validate config/gshell/tools.yaml YAML syntax, base_image digest, all 5 pinned binaries, wrappers, and overlays.
-if python3 - "${REPO_ROOT}/config/gshell/tools.yaml" <<'PY'
+# 21. Validate minimal config/gshell/tools.yaml AND PenguinTech profile overlay YAML syntax, digests, wrappers, and overlays.
+if python3 - "${REPO_ROOT}/config/gshell/tools.yaml" "${REPO_ROOT}/config/gshell/profiles/penguintech/tools.yaml" <<'PY'
 import re, sys, yaml
 
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    doc = yaml.safe_load(fh)
+    base = yaml.safe_load(fh)
+with open(sys.argv[2], "r", encoding="utf-8") as fh:
+    prof = yaml.safe_load(fh)
 
-assert doc["version"] == 1
-assert doc["base_image"]["digest"] == "sha256:83f1b064a50512287718d82b40a56aa22f8bf79d3031aa966cc82ae863bfa01d"
-for pkg in ("bubblewrap", "cargo", "rustc", "rustfmt", "shellcheck", "python3-yaml"):
-    assert pkg in doc["apt"], pkg
+assert base["version"] == 1
+assert base["base_image"]["digest"] == "sha256:83f1b064a50512287718d82b40a56aa22f8bf79d3031aa966cc82ae863bfa01d"
+for pkg in ("bubblewrap", "curl", "git", "jq", "nodejs", "npm", "python3", "ripgrep"):
+    assert pkg in base["apt"], pkg
+assert base["pip"] == [], f"expected minimal base pip empty, got {base['pip']}"
+assert base["npm"] == [], f"expected base npm empty, got {base['npm']}"
+assert base["binaries"] == [], f"expected minimal base binaries empty, got {base['binaries']}"
+assert base["wrapper_scripts"] == [], f"expected minimal base wrapper_scripts empty, got {base['wrapper_scripts']}"
+
+base_overlays = {o["name"]: o for o in base["host_overlays"]}
+assert base_overlays["gshell-guest"]["required"] is True
+assert base_overlays["gshell-safe-fetch-mcp"]["required"] is False
+for agent_only in ("agy", "opencode"):
+    assert agent_only not in base_overlays, f"{agent_only} should be under agents:, not base host_overlays"
+
+agents = base["agents"]
+for name in ("claude", "codex", "agy", "opencode"):
+    assert name in agents, f"missing agents.{name}"
+assert "@anthropic-ai/claude-code" in agents["claude"]["npm"]
+assert "@openai/codex" in agents["codex"]["npm"]
+assert any(o["name"] == "agy" for o in agents["agy"]["host_overlays"])
+assert any(o["name"] == "opencode" for o in agents["opencode"]["host_overlays"])
+
+# PenguinTech org profile overlay checks.
+for pkg in ("cargo", "rustc", "rustfmt", "shellcheck", "python3-yaml"):
+    assert pkg in prof["apt"], pkg
 for pkg in ("uv", "ruff", "checkov"):
-    assert pkg in doc["pip"], pkg
-for pkg in ("@anthropic-ai/claude-code", "@openai/codex"):
-    assert pkg in doc["npm"], pkg
-
-bins = {b["name"]: b for b in doc["binaries"]}
+    assert pkg in prof["pip"], pkg
+bins = {b["name"]: b for b in prof["binaries"]}
 for name in ("hadolint", "trivy", "gitleaks", "doctl", "docker-buildx"):
     assert name in bins, name
     for arch in ("amd64", "arm64"):
         sha = bins[name]["platforms"][arch]["sha256"]
         assert re.fullmatch(r"[0-9a-f]{64}", sha), (name, arch, sha)
+assert bins["trivy"]["platforms"]["amd64"]["sha256"] == "1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75"
+assert bins["trivy"]["platforms"]["arm64"]["sha256"] == "7e3924a974e912e57b4a99f65ece7931f8079584dae12eb7845024f97087bdfd"
 
-wrappers = {w["name"]: w for w in doc["wrapper_scripts"]}
+wrappers = {w["name"]: w for w in prof["wrapper_scripts"]}
 assert "docker" in wrappers and "buildctl" in wrappers
 assert wrappers["docker"]["mode"] == "0755"
 assert wrappers["buildctl"]["mode"] == "0755"
 
-overlays = {o["name"]: o for o in doc["host_overlays"]}
-assert overlays["gshell-guest"]["required"] is True
-for opt in ("gshell-safe-fetch-mcp", "agy", "opencode", "aia", "penguin", "kubectl", "helm", "buildctl"):
-    assert opt in overlays and overlays[opt]["required"] is False
+prof_overlays = {o["name"]: o for o in prof["host_overlays"]}
+for opt in ("aia", "penguin", "kubectl", "helm", "buildctl"):
+    assert opt in prof_overlays and prof_overlays[opt]["required"] is False
 PY
 then
   pass
 else
-  fail "tools.yaml schema/pin validation failed"
+  fail "tools.yaml / penguintech profile schema/pin validation failed"
 fi
 
-# 22. Validate config/gshell/agent-policy.yaml YAML syntax, resources, gvisor, env, and all network policy groups.
-if python3 - "${REPO_ROOT}/config/gshell/agent-policy.yaml" <<'PY'
+# 22. Validate minimal config/gshell/agent-policy.yaml AND PenguinTech profile overlay YAML syntax and groups.
+if python3 - "${REPO_ROOT}/config/gshell/agent-policy.yaml" "${REPO_ROOT}/config/gshell/profiles/penguintech/agent-policy.yaml" <<'PY'
 import sys, yaml
 
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     doc = yaml.safe_load(fh)
+with open(sys.argv[2], "r", encoding="utf-8") as fh:
+    prof = yaml.safe_load(fh)
 
 assert doc["version"] == 1
 assert doc["filesystem_policy"]["include_workdir"] is True
+assert doc["filesystem_policy"]["protect_git_hooks"] is True
+assert doc["filesystem_policy"]["read_only_root"] is False
+assert doc["filesystem_policy"]["mounts"] == []
 assert doc["landlock"]["compatibility"] == "best_effort"
 assert doc["resources"] == {"cpus": 4, "mem_mib": 4096, "pids_max": 1024, "nofile": 65536}
 gv = doc["gvisor"]
 assert gv["linux_platform"] == "systrap"
 assert gv["macos_platform"] == "hvf"
 assert gv["overlay"] == "memory"
-assert gv["directfs"] is True
+assert gv["directfs"] is False
 assert gv["allow_userns"] is True
 assert gv["enforce_tls_sni"] is True
 assert gv["enforce_binary_identity"] is True
@@ -333,13 +368,10 @@ assert doc["env"]["pass_through"] == ["TERM", "COLORTERM", "LANG", "LC_ALL", "NO
 assert doc["env"]["set"] == {}
 
 np = doc["network_policies"]
-required_groups = (
-    "penguintech_cloud", "model_providers", "github", "package_registries",
-    "cdn_releases", "public_docs", "searxng_local", "aa_edge",
-    "gemini_google", "claude_auth", "codex_openai",
-)
-for g in required_groups:
-    assert g in np, f"missing group {g}"
+for g in ("model_providers", "github", "package_registries", "cdn_releases", "public_docs", "searxng_local", "gemini_google", "claude_auth", "codex_openai"):
+    assert g in np, f"missing base group {g}"
+assert "penguintech_cloud" not in np
+assert "aa_edge" not in np
 
 cdn_hosts = {e["host"] for e in np["cdn_releases"]["endpoints"]}
 assert "gvisor.dev" in cdn_hosts and "storage.googleapis.com" in cdn_hosts
@@ -348,13 +380,22 @@ searx_eps = {(e["host"], e["port"], e.get("allow_private")) for e in np["searxng
 assert ("host.gshell.internal", 18888, True) in searx_eps
 assert ("host.openshell.internal", 18888, True) in searx_eps
 
-aa_eps = {(e["host"], e["port"], e.get("allow_private")) for e in np["aa_edge"]["endpoints"]}
+# PenguinTech org policy overlay checks.
+assert {
+    "host": "~/.agents",
+    "guest": "/sandbox/.agents",
+    "read_only": True,
+    "optional": True,
+} in prof["filesystem_policy"]["mounts"]
+pnp = prof["network_policies"]
+assert "penguintech_cloud" in pnp and "aa_edge" in pnp
+aa_eps = {(e["host"], e["port"], e.get("allow_private")) for e in pnp["aa_edge"]["endpoints"]}
 assert ("host.gshell.internal", 8785, True) in aa_eps
 PY
 then
   pass
 else
-  fail "agent-policy.yaml schema validation failed"
+  fail "agent-policy.yaml / penguintech profile schema validation failed"
 fi
 
 # 23. Validate daemon.toml (TOML) and searxng-settings.yml (YAML).
@@ -365,6 +406,8 @@ with open(sys.argv[1], "rb") as fh:
     daemon = tomllib.load(fh)
 assert daemon["gshell"]["version"] == 1
 assert daemon["gshell"]["daemon"]["compute_driver"] == "gvisor"
+assert daemon["gshell"]["daemon"]["auth"]["allow_unauthenticated_users"] is False
+assert daemon["gshell"]["daemon"]["auth"]["encrypt_ipc"] is True
 assert daemon["gshell"]["drivers"]["gvisor"]["linux_platform"] == "systrap"
 
 with open(sys.argv[2], "r", encoding="utf-8") as fh:
@@ -450,6 +493,187 @@ if bash "$CHECK_STUBS_SCRIPT" "$TMP/synth_no_trace" >"$TMP/stubs_no_trace.out" 2
   fail "check-no-stubs.sh accepted gshelld without tracing import"
 else
   pass
+fi
+
+# 29. Per-agent filtering in setup-gshell.sh installs only requested wrapper/alias and rejects unknown agents.
+install_default_config "$REPO_ROOT" "$TMP/cfg_only_claude" "$TMP/bin_only_claude" 0 0 "claude" >/dev/null 2>&1
+GSHELL_RC_FILE="$TMP/claude.bashrc" setup_shell_aliases "$TMP/bin_only_claude" "$TMP/cfg_only_claude" 0 "claude" >/dev/null 2>&1
+if [ -x "$TMP/bin_only_claude/gshell-wrap-claude" ] \
+  && [ ! -e "$TMP/bin_only_claude/gshell-wrap-codex" ] \
+  && [ ! -e "$TMP/bin_only_claude/gshell-wrap-agy" ] \
+  && [ ! -e "$TMP/bin_only_claude/gshell-wrap-opencode" ] \
+  && grep -q "alias gs-claude=" "$TMP/claude.bashrc" \
+  && ! grep -q "alias gs-codex=" "$TMP/claude.bashrc" \
+  && ! grep -q "alias gs-agy=" "$TMP/claude.bashrc" \
+  && ! grep -q "alias gs-opencode=" "$TMP/claude.bashrc" \
+  && ! GSHELL_INSTALL_DIR="$TMP/bad_agent_bin" GSHELL_CONFIG_DIR="$TMP/bad_agent_cfg" bash "$SETUP_SCRIPT" --dry-run --agents bogus --skip-rootfs --skip-searxng >"$TMP/bad_agent.out" 2>&1; then
+  pass
+else
+  fail "setup-gshell.sh --agents filtering or unknown-agent rejection failed"
+fi
+
+# 30. install-apparmor-ubuntu.sh --dry-run emits valid AppArmor 4.0 profile and rejects bad install dirs.
+APPARMOR_SCRIPT="${REPO_ROOT}/scripts/install-apparmor-ubuntu.sh"
+aa_ok=1
+if bash "$APPARMOR_SCRIPT" --dry-run --install-dir "$TMP/bin" >"$TMP/aa_dry.out" 2>&1 \
+  && grep -qF "abi <abi/4.0>," "$TMP/aa_dry.out" \
+  && grep -qF "profile gshell $TMP/bin/{gshell,runsc} flags=(unconfined) {" "$TMP/aa_dry.out" \
+  && grep -qF "userns," "$TMP/aa_dry.out" \
+  && bash "$APPARMOR_SCRIPT" --dry-run --install-dir "/" >"$TMP/aa_root.out" 2>&1 \
+  && grep -qF "profile gshell /{gshell,runsc} flags=(unconfined) {" "$TMP/aa_root.out" \
+  && ! bash "$APPARMOR_SCRIPT" --dry-run --install-dir "relative/bin" >"$TMP/aa_bad1.out" 2>&1 \
+  && ! bash "$APPARMOR_SCRIPT" --dry-run --install-dir "/tmp/bad dir" >"$TMP/aa_bad2.out" 2>&1 \
+  && ! bash "$APPARMOR_SCRIPT" --dry-run --install-dir "/tmp/bad{glob}" >"$TMP/aa_bad3.out" 2>&1; then
+  if command -v apparmor_parser >/dev/null 2>&1 && [ -f /etc/apparmor.d/abi/4.0 ]; then
+    if ! apparmor_parser -Q -T -K "$TMP/aa_dry.out" >"$TMP/aa_parse.out" 2>&1; then
+      aa_ok=0
+    fi
+  fi
+else
+  aa_ok=0
+fi
+if [ "$aa_ok" -eq 1 ]; then
+  pass
+else
+  fail "install-apparmor-ubuntu.sh --dry-run or validation failed"
+fi
+
+# 31. verify-tools-digests.sh checks real manifest count, rejects file:// by default, verifies, updates, and fails on missing URL.
+VERIFY_DIGESTS_SCRIPT="${REPO_ROOT}/scripts/verify-tools-digests.sh"
+printf 'gshell-digest-fixture-v1\n' > "$TMP/fixture.bin"
+fixture_sha="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$TMP/fixture.bin")"
+bad_sha="0000000000000000000000000000000000000000000000000000000000000000"
+cat > "$TMP/tools-fixture.yaml" <<EOF
+# preserve this comment
+version: 1
+binaries:
+  - name: fixture
+    version: v1.0.0
+    install_path: /usr/local/bin/fixture
+    archive: raw
+    platforms:
+      amd64:
+        url: file://${TMP}/fixture.bin
+        sha256: ${fixture_sha}
+EOF
+cat > "$TMP/tools-bad-sha.yaml" <<EOF
+# keep-comment
+version: 1
+binaries:
+  - name: fixture
+    version: v1.0.0
+    install_path: /usr/local/bin/fixture
+    archive: raw
+    targets:
+      amd64:
+        url: file://${TMP}/fixture.bin
+        sha256: ${bad_sha}
+EOF
+cat > "$TMP/tools-missing-url.yaml" <<EOF
+# untouched-comment
+version: 1
+binaries:
+  - name: fixture
+    version: v1.0.0
+    install_path: /usr/local/bin/fixture
+    archive: raw
+    platforms:
+      amd64:
+        url: file://${TMP}/does-not-exist.bin
+        sha256: ${bad_sha}
+EOF
+if bash "$VERIFY_DIGESTS_SCRIPT" --dry-run >"$TMP/vd_dry.out" 2>&1 \
+  && grep -qF "verify-tools-digests: examined=10 (dry-run)" "$TMP/vd_dry.out" \
+  && ! bash "$VERIFY_DIGESTS_SCRIPT" --manifest "$TMP/tools-fixture.yaml" >"$TMP/vd_nofile.out" 2>&1 \
+  && bash "$VERIFY_DIGESTS_SCRIPT" --allow-file-urls --manifest "$TMP/tools-fixture.yaml" >"$TMP/vd_ok.out" 2>&1 \
+  && grep -qF "verify-tools-digests: examined=1 passed=1 failed=0" "$TMP/vd_ok.out" \
+  && ! bash "$VERIFY_DIGESTS_SCRIPT" --allow-file-urls --manifest "$TMP/tools-bad-sha.yaml" >"$TMP/vd_mismatch.out" 2>&1 \
+  && grep -qF "[MISMATCH]" "$TMP/vd_mismatch.out" \
+  && grep -qF "pinned=${bad_sha}" "$TMP/vd_mismatch.out" \
+  && grep -qF "actual=${fixture_sha}" "$TMP/vd_mismatch.out" \
+  && bash "$VERIFY_DIGESTS_SCRIPT" --allow-file-urls --update --manifest "$TMP/tools-bad-sha.yaml" >"$TMP/vd_upd.out" 2>&1 \
+  && grep -qF "[UPDATED]" "$TMP/vd_upd.out" \
+  && grep -qF "# keep-comment" "$TMP/tools-bad-sha.yaml" \
+  && bash "$VERIFY_DIGESTS_SCRIPT" --allow-file-urls --manifest "$TMP/tools-bad-sha.yaml" >"$TMP/vd_reverify.out" 2>&1 \
+  && grep -qF "verify-tools-digests: examined=1 passed=1 failed=0" "$TMP/vd_reverify.out" \
+  && ! bash "$VERIFY_DIGESTS_SCRIPT" --allow-file-urls --update --manifest "$TMP/tools-missing-url.yaml" >"$TMP/vd_missing.out" 2>&1 \
+  && grep -qF "failed=1" "$TMP/vd_missing.out" \
+  && grep -qF "$bad_sha" "$TMP/tools-missing-url.yaml"; then
+  pass
+else
+  fail "verify-tools-digests.sh verification or update test failed"
+fi
+
+# 32. setup-gshell.sh --profile penguintech installs drop-ins, rejects unknown profile, and build-gshell-rootfs.sh forwards --overlay.
+install_default_config "$REPO_ROOT" "$TMP/cfg_prof" "$TMP/bin_prof" 0 0 "claude" "penguintech" >/dev/null 2>&1
+if [ -f "$TMP/cfg_prof/tools.d/10-profile-penguintech.yaml" ] \
+  && [ -f "$TMP/cfg_prof/policy.d/10-profile-penguintech.yaml" ] \
+  && ! install_default_config "$REPO_ROOT" "$TMP/cfg_bad_prof" "$TMP/bin_bad_prof" 0 0 "claude" "bogus" >/dev/null 2>&1 \
+  && bash "$BUILD_ROOTFS_SCRIPT" --manifest "${REPO_ROOT}/config/gshell/tools.yaml" --overlay "${REPO_ROOT}/config/gshell/profiles/penguintech/tools.yaml" --rootfs "$TMP/ov/rootfs" --arch amd64 --dry-run >"$TMP/rootfs_ov.out" 2>&1 \
+  && grep -qF -- "--overlay ${REPO_ROOT}/config/gshell/profiles/penguintech/tools.yaml" "$TMP/rootfs_ov.out"; then
+  pass
+else
+  fail "setup-gshell.sh --profile or build-gshell-rootfs.sh --overlay forwarding failed"
+fi
+
+# 33. package-gshell.sh builds real .tar.gz + .deb + SHA256SUMS, fails loud on missing rpm packager, and weekly workflow YAML passes static audit.
+PACKAGE_SCRIPT="${REPO_ROOT}/scripts/package-gshell.sh"
+mkdir -p "$TMP/stub_bins" "$TMP/pkg_out" "$TMP/empty_path_bin"
+for sb in gshell gshelld gshell-guest; do
+  printf '#!/bin/sh\necho %s\n' "$sb" > "$TMP/stub_bins/$sb"
+  chmod 0755 "$TMP/stub_bins/$sb"
+done
+pkg_ok=1
+if bash "$PACKAGE_SCRIPT" --version "0.1.0-weekly.20261222" --os linux --arch amd64 --bin-dir "$TMP/stub_bins" --out-dir "$TMP/pkg_out" --formats tar.gz,deb >"$TMP/pkg.out" 2>&1 \
+  && tar -tzf "$TMP/pkg_out/gshell-0.1.0-weekly.20261222-linux-amd64.tar.gz" >"$TMP/tar.list" \
+  && grep -qF "bin/gshell" "$TMP/tar.list" \
+  && grep -qF "config/profiles/penguintech/tools.yaml" "$TMP/tar.list" \
+  && grep -qF "apparmor/gshell" "$TMP/tar.list" \
+  && dpkg-deb --info "$TMP/pkg_out/gshell_0.1.0~weekly.20261222_amd64.deb" >"$TMP/deb.info" \
+  && dpkg-deb --contents "$TMP/pkg_out/gshell_0.1.0~weekly.20261222_amd64.deb" >"$TMP/deb.list" \
+  && grep -qF "./usr/bin/gshell" "$TMP/deb.list" \
+  && grep -qF "./etc/apparmor.d/gshell" "$TMP/deb.list" \
+  && grep -qF "./usr/lib/systemd/user/penguintech-gshelld.service" "$TMP/deb.list" \
+  && grep -qF "./usr/share/gshell/config/profiles/penguintech/tools.yaml" "$TMP/deb.list" \
+  && (cd "$TMP/pkg_out" && sha256sum -c SHA256SUMS-linux-amd64.txt >"$TMP/pkg_sum.out" 2>&1) \
+  && ! env PATH="/usr/bin:/bin" NFPM_BIN="" bash "$PACKAGE_SCRIPT" --version "0.1.0" --os linux --arch amd64 --bin-dir "$TMP/stub_bins" --out-dir "$TMP/pkg_out_rpm" --formats rpm >"$TMP/pkg_rpm_fail.out" 2>&1 \
+  && ! bash "$PACKAGE_SCRIPT" --version "0.1.0" --os darwin --arch amd64 --bin-dir "$TMP/stub_bins" --out-dir "$TMP/pkg_out_mac" --formats tar.gz >"$TMP/pkg_mac_fail.out" 2>&1; then
+  if ! python3 - "${REPO_ROOT}/../.github/workflows/gshell-weekly-packages.yml" <<'PY'
+import re, sys, yaml
+
+path = sys.argv[1]
+raw = open(path, "r", encoding="utf-8").read()
+assert "sudo " not in raw, "workflow must not use sudo"
+doc = yaml.safe_load(raw)
+assert "schedule" in doc.get("on", doc.get(True, {}))
+jobs = doc["jobs"]
+for name in ("prepare", "build-linux", "build-macos-arm64", "publish"):
+    assert name in jobs, f"missing job {name}"
+assert jobs["prepare"]["runs-on"]["group"] == "dal2alpha"
+assert jobs["publish"]["runs-on"]["group"] == "dal2alpha"
+assert "dal2alpha" in str(jobs["build-linux"]["runs-on"])
+assert "dal2-alpha-arm64" in str(jobs["build-linux"]["runs-on"])
+assert jobs["build-macos-arm64"]["runs-on"] == "macos-15"
+
+uses_count = 0
+for jname, job in jobs.items():
+    for step in job.get("steps", []):
+        uses = step.get("uses")
+        if uses:
+            uses_count += 1
+            assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", uses), f"unpinned action in {jname}: {uses}"
+assert uses_count >= 5, f"expected >=5 pinned uses entries, got {uses_count}"
+PY
+  then
+    pkg_ok=0
+  fi
+else
+  pkg_ok=0
+fi
+if [ "$pkg_ok" -eq 1 ]; then
+  pass
+else
+  fail "package-gshell.sh or gshell-weekly-packages.yml validation failed"
 fi
 
 echo "gshell scripts tests: $PASS passed, $FAIL failed"

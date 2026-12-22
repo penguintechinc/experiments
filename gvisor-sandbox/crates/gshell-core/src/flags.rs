@@ -14,6 +14,10 @@ pub const FLAG_DISABLE_SNI_CHECK: &str = "gshell.disable-sni-check";
 pub const FLAG_DISABLE_BINARY_CHECK: &str = "gshell.disable-binary-check";
 /// PostHog kill-switch flag key disabling macOS Seatbelt wrapping.
 pub const FLAG_DISABLE_SEATBELT: &str = "gshell.disable-seatbelt";
+/// PostHog kill-switch flag key disabling Linux host-side Landlock confinement.
+pub const FLAG_DISABLE_LANDLOCK: &str = "gshell.disable-landlock";
+/// PostHog kill-switch flag key disabling host-side proxy credential vault injection.
+pub const FLAG_DISABLE_VAULT_INJECTION: &str = "gshell.disable-vault-injection";
 
 /// Cached snapshot of `gshell` opt-out kill-switch feature flags.
 ///
@@ -82,6 +86,16 @@ impl FeatureFlags {
     pub fn seatbelt_enabled(&self) -> bool {
         !self.is_disabled(FLAG_DISABLE_SEATBELT)
     }
+
+    /// Returns whether Linux host-side Landlock confinement is active.
+    pub fn landlock_enabled(&self) -> bool {
+        !self.is_disabled(FLAG_DISABLE_LANDLOCK)
+    }
+
+    /// Returns whether host-side proxy credential vault injection is active.
+    pub fn vault_injection_enabled(&self) -> bool {
+        !self.is_disabled(FLAG_DISABLE_VAULT_INJECTION)
+    }
 }
 
 #[cfg(test)]
@@ -95,12 +109,16 @@ mod tests {
         assert!(flags.sni_check_enabled());
         assert!(flags.binary_check_enabled());
         assert!(flags.seatbelt_enabled());
+        assert!(flags.landlock_enabled());
+        assert!(flags.vault_injection_enabled());
 
         let corrupt = std::env::temp_dir().join("gshell-corrupt-flags.json");
         fs::write(&corrupt, "{bad json").expect("write");
         let flags2 = FeatureFlags::load_from(&corrupt);
         let _ = fs::remove_file(&corrupt);
         assert!(flags2.sni_check_enabled());
+        assert!(flags2.landlock_enabled());
+        assert!(flags2.vault_injection_enabled());
     }
 
     #[test]
@@ -112,5 +130,29 @@ mod tests {
         assert!(!flags.sni_check_enabled());
         assert!(flags.binary_check_enabled());
         assert!(flags.seatbelt_enabled());
+        assert!(flags.landlock_enabled());
+        assert!(flags.vault_injection_enabled());
+
+        let path2 = std::env::temp_dir().join("gshell-vault-flags.json");
+        fs::write(
+            &path2,
+            r#"{"flags":{"gshell.disable-vault-injection":true}}"#,
+        )
+        .expect("write");
+        let flags2 = FeatureFlags::load_from(&path2);
+        let _ = fs::remove_file(&path2);
+        assert!(!flags2.vault_injection_enabled());
+        assert!(flags2.sni_check_enabled());
+        assert!(flags2.landlock_enabled());
+
+        let path3 = std::env::temp_dir().join("gshell-landlock-flags.json");
+        fs::write(&path3, r#"{"flags":{"gshell.disable-landlock":true}}"#).expect("write");
+        let flags3 = FeatureFlags::load_from(&path3);
+        let _ = fs::remove_file(&path3);
+        assert!(!flags3.landlock_enabled());
+        assert!(flags3.sni_check_enabled());
+        assert!(flags3.binary_check_enabled());
+        assert!(flags3.seatbelt_enabled());
+        assert!(flags3.vault_injection_enabled());
     }
 }

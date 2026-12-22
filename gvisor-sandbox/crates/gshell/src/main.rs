@@ -5,26 +5,30 @@
 
 mod cli;
 mod runner;
+mod userns;
 
 use cli::{
-    default_oci_cache_dir, default_policy_path, default_rootfs_dir, default_tools_manifest_path,
-    find_companion_binary, find_executable_on_path, parse_cli, CliCommand, DaemonAction,
-    RootfsCommand, ToolsCommand,
+    default_agents_dir, default_oci_cache_dir, default_policy_path, default_rootfs_dir,
+    default_tools_manifest_path, find_companion_binary, find_executable_on_path, parse_cli,
+    resolve_effective_overlays, CliCommand, DaemonAction, RootfsCommand, ToolsCommand,
 };
+use gshell_core::agent::{AgentKind, GUEST_AGENT_MOUNT_DIR};
 use gshell_core::ipc::{
     default_control_socket_path, send_daemon_request, DaemonRequest, DaemonResponse,
 };
+use gshell_core::layering::LayerKind;
 use gshell_core::oci_pull::pull_and_extract_oci_base;
+use gshell_core::peer_cred::write_secret_file_0600;
 use gshell_core::policy::PolicyManifest;
 use gshell_core::telemetry::TelemetryHandle;
 use gshell_core::tools::{
-    normalize_guest_arch, stage_host_overlays, verify_linux_elf_arch, ToolsManifest,
+    normalize_guest_arch, stage_agent_host_overlays, stage_host_overlays, verify_linux_elf_arch,
+    ToolsManifest,
 };
 use serde_json::json;
 use std::env;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command, Stdio};
+use std::process;
 
 /// Runs `gshell`, flushing buffered OpenTelemetry signals before process exit.
 ///
@@ -61,13 +65,103 @@ fn dispatch(telemetry: &TelemetryHandle) -> Result<i32, String> {
             limit,
             json,
         } => cmd_logs(sandbox, limit, json),
-        CliCommand::PolicyLint { policy_path, json } => cmd_policy_lint(&policy_path, json),
+        CliCommand::PolicyLint {
+            policy_path,
+            policy_overlays,
+            no_overlays,
+            json,
+        } => cmd_policy_lint(&policy_path, &policy_overlays, no_overlays, json),
         CliCommand::Tools(sub) => cmd_tools(sub),
         CliCommand::Rootfs(sub) => cmd_rootfs(sub),
         CliCommand::Daemon(action) => cmd_daemon(action),
         CliCommand::Doctor { json } => cmd_doctor(json),
         CliCommand::Healthcheck => cmd_healthcheck(),
+        CliCommand::SandboxRegister {
+            policy_path,
+            policy_overlays,
+            no_overlays,
+            workdir,
+            name,
+            secret_file,
+            agent,
+            json,
+        } => cmd_sandbox_register(
+            &policy_path,
+            &policy_overlays,
+            no_overlays,
+            &workdir,
+            name,
+            &secret_file,
+            agent,
+            json,
+        ),
+        CliCommand::InternalExecRunsc {
+            landlock_plan,
+            runsc_bin,
+            runsc_args,
+        } => cmd_internal_exec_runsc(landlock_plan.as_deref(), &runsc_bin, &runsc_args),
     }
+}
+
+/// Enters rootless userns, applies Landlock, and `execv`s `runsc` inside a systemd scope.
+#[cfg(target_os = "linux")]
+fn cmd_internal_exec_runsc(
+    landlock_plan_path: Option<&Path>,
+    runsc_bin: &Path,
+    runsc_args: &[String],
+) -> Result<i32, String> {
+    use gshell_core::landlock::{
+        enforce_ruleset_fd_pre_exec, prepare_landlock_ruleset, LandlockPlan, PreparedLandlock,
+    };
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    let prepared_ll = if let Some(plan_path) = landlock_plan_path {
+        let raw = std::fs::read_to_string(plan_path)
+            .map_err(|e| format!("failed to read landlock plan {}: {e}", plan_path.display()))?;
+        let plan: LandlockPlan = serde_json::from_str(&raw)
+            .map_err(|e| format!("failed to parse landlock plan {}: {e}", plan_path.display()))?;
+        Some(prepare_landlock_ruleset(&plan)?)
+    } else {
+        None
+    };
+
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+    if uid != 0 {
+        if let Err(err) = unsafe { userns::enter_rootless_userns_pre_exec(uid, gid) } {
+            let install_dir = runsc_bin
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("/usr/local/bin"));
+            if userns::apparmor_restricts_userns() {
+                return Err(format!(
+                    "rootless user namespace setup failed ({err})\n{}",
+                    userns::apparmor_remediation_hint(&install_dir)
+                ));
+            }
+            return Err(format!("rootless user namespace setup failed ({err})"));
+        }
+    }
+
+    if let Some(PreparedLandlock::Ready(ref ruleset)) = prepared_ll {
+        unsafe { enforce_ruleset_fd_pre_exec(ruleset.raw_fd()) }
+            .map_err(|e| format!("failed to enforce Landlock ruleset: {e}"))?;
+    }
+
+    let err = Command::new(runsc_bin).args(runsc_args).exec();
+    drop(prepared_ll);
+    Err(format!("failed to exec {}: {err}", runsc_bin.display()))
+}
+
+/// Rejects Linux-only `__exec-runsc` on non-Linux hosts.
+#[cfg(not(target_os = "linux"))]
+fn cmd_internal_exec_runsc(
+    _landlock_plan_path: Option<&Path>,
+    _runsc_bin: &Path,
+    _runsc_args: &[String],
+) -> Result<i32, String> {
+    Err("__exec-runsc is only supported on Linux".to_string())
 }
 
 /// Lists sandboxes registered with `gshelld` (`gshell ps`).
@@ -85,8 +179,8 @@ fn cmd_ps(json_out: bool) -> Result<i32, String> {
                 println!("No sandboxes registered.");
             } else {
                 println!(
-                    "{:<16} {:<16} {:<10} {:<8} {}",
-                    "SANDBOX_ID", "NAME", "STATUS", "PID", "WORKDIR"
+                    "{:<16} {:<10} {:<16} {:<10} {:<8} {}",
+                    "SANDBOX_ID", "AGENT", "NAME", "STATUS", "PID", "WORKDIR"
                 );
                 for sb in sandboxes {
                     let pid_str = sb
@@ -94,8 +188,9 @@ fn cmd_ps(json_out: bool) -> Result<i32, String> {
                         .map(|p| p.to_string())
                         .unwrap_or_else(|| "-".to_string());
                     println!(
-                        "{:<16} {:<16} {:<10} {:<8} {}",
+                        "{:<16} {:<10} {:<16} {:<10} {:<8} {}",
                         sb.sandbox_id,
+                        sb.agent.as_deref().unwrap_or("-"),
                         sb.name.as_deref().unwrap_or("-"),
                         sb.status,
                         pid_str,
@@ -197,8 +292,15 @@ fn cmd_logs(sandbox_id: Option<String>, limit: usize, json_out: bool) -> Result<
 /// Validates an OpenShell policy YAML manifest (`gshell policy lint`).
 ///
 /// Exits non-zero when parsing or semantic validation fails.
-fn cmd_policy_lint(policy_path: &Path, json_out: bool) -> Result<i32, String> {
-    let policy = PolicyManifest::from_yaml_file(policy_path)
+fn cmd_policy_lint(
+    policy_path: &Path,
+    policy_overlays: &[PathBuf],
+    no_overlays: bool,
+    json_out: bool,
+) -> Result<i32, String> {
+    let effective_overlays =
+        resolve_effective_overlays(policy_path, LayerKind::Policy, policy_overlays, no_overlays)?;
+    let policy = PolicyManifest::load_with_overlays(policy_path, &effective_overlays)
         .map_err(|e| format!("failed to parse {}: {e}", policy_path.display()))?;
     match policy.validate() {
         Ok(warnings) => {
@@ -208,12 +310,16 @@ fn cmd_policy_lint(policy_path: &Path, json_out: bool) -> Result<i32, String> {
                     serde_json::to_string_pretty(&json!({
                         "valid": true,
                         "path": policy_path,
+                        "overlays": effective_overlays,
                         "warnings": warnings,
                     }))
                     .map_err(|e| format!("failed serializing lint result: {e}"))?
                 );
             } else {
                 println!("Policy valid: {}", policy_path.display());
+                for ov in &effective_overlays {
+                    println!("  overlay: {}", ov.display());
+                }
                 for w in &warnings {
                     println!("  warning: {w}");
                 }
@@ -227,6 +333,7 @@ fn cmd_policy_lint(policy_path: &Path, json_out: bool) -> Result<i32, String> {
                     serde_json::to_string_pretty(&json!({
                         "valid": false,
                         "path": policy_path,
+                        "overlays": effective_overlays,
                         "errors": errors,
                     }))
                     .map_err(|e| format!("failed serializing lint errors: {e}"))?
@@ -248,8 +355,20 @@ fn cmd_policy_lint(policy_path: &Path, json_out: bool) -> Result<i32, String> {
 /// overlays, or rendering/running provisioning scripts.
 fn cmd_tools(sub: ToolsCommand) -> Result<i32, String> {
     match sub {
-        ToolsCommand::List { manifest } => {
-            let tm = load_valid_tools_manifest(&manifest)?;
+        ToolsCommand::List {
+            manifest,
+            overlays,
+            no_overlays,
+        } => {
+            let effective_overlays =
+                resolve_effective_overlays(&manifest, LayerKind::Tools, &overlays, no_overlays)?;
+            let tm = load_valid_tools_manifest(&manifest, &effective_overlays)?;
+            if !effective_overlays.is_empty() {
+                println!("Overlays ({}):", effective_overlays.len());
+                for ov in &effective_overlays {
+                    println!("  - {}", ov.display());
+                }
+            }
             println!(
                 "Base image: {}/{}:{}@{}",
                 tm.base_image.registry,
@@ -278,15 +397,47 @@ fn cmd_tools(sub: ToolsCommand) -> Result<i32, String> {
                     ov.name, ov.install_path, ov.required
                 );
             }
+            println!("agents ({}):", tm.agents.len());
+            for (agent_name, spec) in &tm.agents {
+                println!(
+                    "  - {}: npm={} binaries={} host_overlays={}",
+                    agent_name,
+                    spec.npm.len(),
+                    spec.binaries.len(),
+                    spec.host_overlays.len()
+                );
+            }
             Ok(0)
         }
         ToolsCommand::Verify {
             manifest,
+            overlays,
+            no_overlays,
             rootfs,
             arch,
+            agents,
+            agents_dir,
         } => {
-            let tm = load_valid_tools_manifest(&manifest)?;
+            let effective_overlays =
+                resolve_effective_overlays(&manifest, LayerKind::Tools, &overlays, no_overlays)?;
+            let tm = load_valid_tools_manifest(&manifest, &effective_overlays)?;
             let norm_arch = normalize_guest_arch(&arch)?;
+            let _ = tm.render_provision_script(norm_arch, None)?;
+            let selected_agents = select_manifest_agents(&tm, &agents);
+            for agent in &selected_agents {
+                let _ = tm.render_agent_provision_script(*agent, norm_arch)?;
+            }
+            let Some(rootfs) = rootfs else {
+                println!(
+                    "Tools manifest valid: {} (arch={}, binaries={}, overlays={}, agents={})",
+                    manifest.display(),
+                    norm_arch,
+                    tm.binaries.len(),
+                    tm.host_overlays.len(),
+                    tm.agents.len()
+                );
+                return Ok(0);
+            };
             if !rootfs.is_dir() {
                 return Err(format!("rootfs directory not found: {}", rootfs.display()));
             }
@@ -327,6 +478,48 @@ fn cmd_tools(sub: ToolsCommand) -> Result<i32, String> {
                     Err(err) => failures.push(format!("overlay {}: {err}", ov.name)),
                 }
             }
+            for agent in &selected_agents {
+                let Some(spec) = tm.agents.get(agent.as_str()) else {
+                    continue;
+                };
+                let stage_dir = agents_dir.join(agent.as_str());
+                if !stage_dir.is_dir() {
+                    continue;
+                }
+                for ov in &spec.host_overlays {
+                    let target = stage_dir.join(ov.install_path.trim_start_matches('/'));
+                    if !target.exists() {
+                        if ov.required {
+                            failures.push(format!(
+                                "required agent '{}' overlay {} missing at {}",
+                                agent.as_str(),
+                                ov.name,
+                                target.display()
+                            ));
+                        }
+                        continue;
+                    }
+                    match verify_linux_elf_arch(&target, norm_arch) {
+                        Ok(true) => println!(
+                            "OK   agent {} overlay {} ({})",
+                            agent.as_str(),
+                            ov.name,
+                            target.display()
+                        ),
+                        Ok(false) => failures.push(format!(
+                            "agent {} overlay {}: {} ELF arch does not match {norm_arch}",
+                            agent.as_str(),
+                            ov.name,
+                            target.display()
+                        )),
+                        Err(err) => failures.push(format!(
+                            "agent {} overlay {}: {err}",
+                            agent.as_str(),
+                            ov.name
+                        )),
+                    }
+                }
+            }
             if failures.is_empty() {
                 Ok(0)
             } else {
@@ -338,10 +531,16 @@ fn cmd_tools(sub: ToolsCommand) -> Result<i32, String> {
         }
         ToolsCommand::Sync {
             manifest,
+            overlays,
+            no_overlays,
             rootfs,
             arch,
+            agents,
+            agents_dir,
         } => {
-            let tm = load_valid_tools_manifest(&manifest)?;
+            let effective_overlays =
+                resolve_effective_overlays(&manifest, LayerKind::Tools, &overlays, no_overlays)?;
+            let tm = load_valid_tools_manifest(&manifest, &effective_overlays)?;
             let norm_arch = normalize_guest_arch(&arch)?;
             let search_dirs = host_search_dirs();
             let staged = stage_host_overlays(&tm, &rootfs, norm_arch, &search_dirs)?;
@@ -352,17 +551,63 @@ fn cmd_tools(sub: ToolsCommand) -> Result<i32, String> {
                     println!("staged: {path}");
                 }
             }
+            for agent in select_manifest_agents(&tm, &agents) {
+                let stage_dir = agents_dir.join(agent.as_str());
+                let agent_staged =
+                    stage_agent_host_overlays(&tm, agent, &stage_dir, norm_arch, &search_dirs)?;
+                for path in agent_staged {
+                    println!("staged ({}): {path}", agent.as_str());
+                }
+            }
             Ok(0)
         }
         ToolsCommand::Install {
             tool,
             manifest,
+            overlays,
+            no_overlays,
             rootfs,
             arch,
+            agents,
+            agents_dir,
             dry_run,
         } => {
-            let tm = load_valid_tools_manifest(&manifest)?;
+            let effective_overlays =
+                resolve_effective_overlays(&manifest, LayerKind::Tools, &overlays, no_overlays)?;
+            let tm = load_valid_tools_manifest(&manifest, &effective_overlays)?;
             let norm_arch = normalize_guest_arch(&arch)?;
+            if agents.len() == 1 && tool.is_none() {
+                let agent = agents[0];
+                let Some(script) = tm.render_agent_provision_script(agent, norm_arch)? else {
+                    println!(
+                        "No npm/binary provisioning script declared for agent '{}'.",
+                        agent.as_str()
+                    );
+                    return Ok(0);
+                };
+                if dry_run {
+                    print!("{script}");
+                    return Ok(0);
+                }
+                let stage_dir = agents_dir.join(agent.as_str());
+                std::fs::create_dir_all(&stage_dir).map_err(|e| {
+                    format!(
+                        "failed to create agent stage dir {}: {e}",
+                        stage_dir.display()
+                    )
+                })?;
+                run_provision_script_with_binds(
+                    &rootfs,
+                    &script,
+                    &[(stage_dir.clone(), GUEST_AGENT_MOUNT_DIR.to_string(), false)],
+                )?;
+                println!(
+                    "Provisioned agent '{}' in {}",
+                    agent.as_str(),
+                    stage_dir.display()
+                );
+                return Ok(0);
+            }
             let script = tm.render_provision_script(norm_arch, tool.as_deref())?;
             if dry_run {
                 print!("{script}");
@@ -383,11 +628,15 @@ fn cmd_rootfs(sub: RootfsCommand) -> Result<i32, String> {
     match sub {
         RootfsCommand::Pull {
             manifest,
+            overlays,
+            no_overlays,
             rootfs,
             arch,
             dry_run,
         } => {
-            let tm = load_valid_tools_manifest(&manifest)?;
+            let effective_overlays =
+                resolve_effective_overlays(&manifest, LayerKind::Tools, &overlays, no_overlays)?;
+            let tm = load_valid_tools_manifest(&manifest, &effective_overlays)?;
             let norm_arch = normalize_guest_arch(&arch)?;
             let cache_dir = default_oci_cache_dir();
             if dry_run {
@@ -417,14 +666,27 @@ fn cmd_rootfs(sub: RootfsCommand) -> Result<i32, String> {
         }
         RootfsCommand::Build {
             manifest,
+            overlays,
+            no_overlays,
             rootfs,
             arch,
+            agents,
+            agents_dir,
             dry_run,
         } => {
-            let tm = load_valid_tools_manifest(&manifest)?;
+            let effective_overlays =
+                resolve_effective_overlays(&manifest, LayerKind::Tools, &overlays, no_overlays)?;
+            let tm = load_valid_tools_manifest(&manifest, &effective_overlays)?;
             let norm_arch = normalize_guest_arch(&arch)?;
             let cache_dir = default_oci_cache_dir();
             let script = tm.render_provision_script(norm_arch, None)?;
+            let selected_agents = select_manifest_agents(&tm, &agents);
+            let mut agent_scripts = serde_json::Map::new();
+            for agent in &selected_agents {
+                if let Some(a_script) = tm.render_agent_provision_script(*agent, norm_arch)? {
+                    agent_scripts.insert(agent.as_str().to_string(), json!(a_script));
+                }
+            }
             if dry_run {
                 println!(
                     "{}",
@@ -440,7 +702,10 @@ fn cmd_rootfs(sub: RootfsCommand) -> Result<i32, String> {
                         "arch": norm_arch,
                         "cache_dir": cache_dir,
                         "dest_rootfs": rootfs,
+                        "agents_dir": agents_dir,
+                        "agents": selected_agents.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
                         "provision_script": script,
+                        "agent_provision_scripts": agent_scripts,
                     }))
                     .map_err(|e| format!("failed serializing build plan: {e}"))?
                 );
@@ -450,11 +715,33 @@ fn cmd_rootfs(sub: RootfsCommand) -> Result<i32, String> {
             let search_dirs = host_search_dirs();
             let staged = stage_host_overlays(&tm, &rootfs, norm_arch, &search_dirs)?;
             run_provision_script(&rootfs, &script)?;
+            let mut agents_staged = 0usize;
+            for agent in &selected_agents {
+                let stage_dir = agents_dir.join(agent.as_str());
+                std::fs::create_dir_all(&stage_dir).map_err(|e| {
+                    format!(
+                        "failed to create agent stage dir {}: {e}",
+                        stage_dir.display()
+                    )
+                })?;
+                let ov_summary =
+                    stage_agent_host_overlays(&tm, *agent, &stage_dir, norm_arch, &search_dirs)?;
+                agents_staged += ov_summary.len();
+                if let Some(a_script) = tm.render_agent_provision_script(*agent, norm_arch)? {
+                    run_provision_script_with_binds(
+                        &rootfs,
+                        &a_script,
+                        &[(stage_dir, GUEST_AGENT_MOUNT_DIR.to_string(), false)],
+                    )?;
+                }
+            }
             println!(
-                "Built rootfs at {} ({} layers, {} overlays staged)",
+                "Built rootfs at {} ({} layers, {} base overlays, {} agents, {} agent overlays)",
                 rootfs.display(),
                 layers.len(),
-                staged.len()
+                staged.len(),
+                selected_agents.len(),
+                agents_staged
             );
             Ok(0)
         }
@@ -507,7 +794,12 @@ fn cmd_daemon(action: DaemonAction) -> Result<i32, String> {
 fn cmd_doctor(json_out: bool) -> Result<i32, String> {
     let policy_path = default_policy_path();
     let tools_path = default_tools_manifest_path();
+    let policy_overlays =
+        resolve_effective_overlays(&policy_path, LayerKind::Policy, &[], false).unwrap_or_default();
+    let tools_overlays =
+        resolve_effective_overlays(&tools_path, LayerKind::Tools, &[], false).unwrap_or_default();
     let rootfs_dir = default_rootfs_dir();
+    let agents_dir = default_agents_dir();
     let sock_path = default_control_socket_path();
 
     let runtime_bin_name = if cfg!(target_os = "macos") {
@@ -515,7 +807,12 @@ fn cmd_doctor(json_out: bool) -> Result<i32, String> {
     } else {
         "runsc"
     };
-    let runtime_found = find_executable_on_path(runtime_bin_name);
+    let companion_runtime = find_companion_binary(runtime_bin_name);
+    let runtime_found = if companion_runtime.is_file() {
+        Some(companion_runtime)
+    } else {
+        find_executable_on_path(runtime_bin_name)
+    };
     let gshelld_path = find_companion_binary("gshelld");
     let gshelld_exists = gshelld_path.is_file() || find_executable_on_path("gshelld").is_some();
     let guest_path = find_companion_binary("gshell-guest");
@@ -529,8 +826,19 @@ fn cmd_doctor(json_out: bool) -> Result<i32, String> {
     let systemd_run_found = find_executable_on_path("systemd-run").is_some();
     let sandbox_exec_found = find_executable_on_path("sandbox-exec").is_some();
 
+    let staged_agents: Vec<&'static str> = AgentKind::ALL
+        .iter()
+        .copied()
+        .filter(|a| agents_dir.join(a.as_str()).is_dir())
+        .map(AgentKind::as_str)
+        .collect();
+    let userns_res = userns::probe_rootless_userns();
+    let userns_ok = userns_res.is_ok();
+    let apparmor_restricts = userns::apparmor_restricts_userns();
+
     let ready = runtime_found.is_some()
         && (!cfg!(target_os = "macos") || sandbox_exec_found)
+        && (!cfg!(target_os = "linux") || userns_ok)
         && policy_path.is_file()
         && rootfs_dir.is_dir();
 
@@ -545,15 +853,21 @@ fn cmd_doctor(json_out: bool) -> Result<i32, String> {
                 "unshare_found": unshare_found,
                 "systemd_run_found": systemd_run_found,
                 "sandbox_exec_found": sandbox_exec_found,
+                "userns_ok": userns_ok,
+                "apparmor_restricts_userns": apparmor_restricts,
                 "gshelld_available": gshelld_exists,
                 "gshell_guest_available": guest_exists,
                 "daemon_reachable": daemon_ping,
                 "policy_path": policy_path,
                 "policy_exists": policy_path.is_file(),
+                "policy_overlays": policy_overlays,
                 "tools_manifest": tools_path,
                 "tools_exists": tools_path.is_file(),
+                "tools_overlays": tools_overlays,
                 "rootfs_dir": rootfs_dir,
                 "rootfs_exists": rootfs_dir.is_dir(),
+                "agents_dir": agents_dir,
+                "staged_agents": staged_agents,
                 "ready": ready,
             }))
             .map_err(|e| format!("failed serializing doctor output: {e}"))?
@@ -571,6 +885,10 @@ fn cmd_doctor(json_out: bool) -> Result<i32, String> {
         if cfg!(target_os = "linux") {
             println!("unshare:        {}", yes_no(unshare_found));
             println!("systemd-run:    {}", yes_no(systemd_run_found));
+            match userns_res {
+                Ok(()) => println!("userns:         ok"),
+                Err(ref msg) => println!("userns:         BLOCKED — {msg}"),
+            }
         } else if cfg!(target_os = "macos") {
             println!("sandbox-exec:   {}", yes_no(sandbox_exec_found));
         }
@@ -582,19 +900,121 @@ fn cmd_doctor(json_out: bool) -> Result<i32, String> {
             policy_path.display(),
             yes_no(policy_path.is_file())
         );
+        if !policy_overlays.is_empty() {
+            println!(
+                "policy overlays:{}",
+                policy_overlays
+                    .iter()
+                    .map(|p| format!(" {}", p.display()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+        }
         println!(
             "tools.yaml:     {} ({})",
             tools_path.display(),
             yes_no(tools_path.is_file())
         );
+        if !tools_overlays.is_empty() {
+            println!(
+                "tools overlays: {}",
+                tools_overlays
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
         println!(
             "rootfs:         {} ({})",
             rootfs_dir.display(),
             yes_no(rootfs_dir.is_dir())
         );
+        println!(
+            "agents:         {} ({})",
+            agents_dir.display(),
+            if staged_agents.is_empty() {
+                "none staged".to_string()
+            } else {
+                staged_agents.join(", ")
+            }
+        );
     }
 
     Ok(if ready { 0 } else { 1 })
+}
+
+/// Registers a sandbox over the encrypted control UDS and writes its secret to `secret_file`.
+///
+/// Outputs only metadata (`sandbox_id`, socket/TCP endpoint, and `secret_file`)
+/// so raw HMAC secrets never appear on stdout or stderr.
+#[allow(clippy::too_many_arguments)]
+fn cmd_sandbox_register(
+    policy_path: &Path,
+    policy_overlays: &[PathBuf],
+    no_overlays: bool,
+    workdir: &Path,
+    name: Option<String>,
+    secret_file: &Path,
+    agent: Option<AgentKind>,
+    json_out: bool,
+) -> Result<i32, String> {
+    let sock = default_control_socket_path();
+    let effective_overlays =
+        resolve_effective_overlays(policy_path, LayerKind::Policy, policy_overlays, no_overlays)?;
+    let overlay_strings: Vec<String> = effective_overlays
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let listen_tcp = if cfg!(target_os = "macos") {
+        Some("127.0.0.1:0".to_string())
+    } else {
+        None
+    };
+    match send_daemon_request(
+        &sock,
+        &DaemonRequest::RegisterSandbox {
+            sandbox_id: None,
+            name,
+            workdir: workdir.to_string_lossy().into_owned(),
+            policy_path: policy_path.to_string_lossy().into_owned(),
+            listen_tcp,
+            require_hmac: true,
+            agent,
+            policy_overlays: overlay_strings,
+        },
+    )? {
+        DaemonResponse::SandboxRegistered {
+            sandbox_id,
+            egress_uds,
+            egress_tcp,
+            hmac_secret,
+        } => {
+            write_secret_file_0600(secret_file, &hmac_secret)?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "sandbox_id": sandbox_id,
+                        "egress_uds": egress_uds,
+                        "egress_tcp": egress_tcp,
+                        "secret_file": secret_file,
+                    }))
+                    .map_err(|e| format!("failed serializing registration result: {e}"))?
+                );
+            } else {
+                println!(
+                    "sandbox_id={sandbox_id} egress_uds={} egress_tcp={} secret_file={}",
+                    egress_uds.as_deref().unwrap_or("-"),
+                    egress_tcp.as_deref().unwrap_or("-"),
+                    secret_file.display()
+                );
+            }
+            Ok(0)
+        }
+        DaemonResponse::Error { message } => Err(message),
+        other => Err(format!("unexpected response from gshelld: {other:?}")),
+    }
 }
 
 /// Probes `gshelld` over the control UDS and exits 0 only on `Pong`.
@@ -616,11 +1036,11 @@ fn cmd_healthcheck() -> Result<i32, String> {
     }
 }
 
-/// Loads and validates a `tools.yaml` manifest, failing loudly on any schema errors.
+/// Loads and validates a layered `tools.yaml` manifest, failing loudly on any schema errors.
 ///
 /// Shared by `gshell tools` and `gshell rootfs` subcommands.
-fn load_valid_tools_manifest(path: &Path) -> Result<ToolsManifest, String> {
-    let tm = ToolsManifest::from_yaml_file(path)
+fn load_valid_tools_manifest(path: &Path, overlays: &[PathBuf]) -> Result<ToolsManifest, String> {
+    let tm = ToolsManifest::load_with_overlays(path, overlays)
         .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
     if let Err(errs) = tm.validate() {
         return Err(format!(
@@ -648,34 +1068,259 @@ fn host_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Executes a rendered provisioning shell script against `rootfs` via `/bin/sh -eu`.
-///
-/// Fails loudly if `rootfs` does not exist or the provisioning script exits non-zero.
+/// Returns explicitly selected agents, or all valid agents declared in `tm.agents`.
+fn select_manifest_agents(tm: &ToolsManifest, requested: &[AgentKind]) -> Vec<AgentKind> {
+    if !requested.is_empty() {
+        return requested.to_vec();
+    }
+    let mut out = Vec::new();
+    for key in tm.agents.keys() {
+        if let Ok(kind) = AgentKind::parse(key) {
+            if !out.contains(&kind) {
+                out.push(kind);
+            }
+        }
+    }
+    out
+}
+
+/// Executes a rendered provisioning shell script inside `rootfs` using gVisor `runsc`.
 fn run_provision_script(rootfs: &Path, script: &str) -> Result<(), String> {
+    run_provision_script_with_binds(rootfs, script, &[])
+}
+
+/// Executes a rendered provisioning shell script inside `rootfs` with extra bind mounts.
+///
+/// Builds an ephemeral OCI bundle with `--network=host`, binds `/etc/resolv.conf`,
+/// `APT::Sandbox::User "root"`, and any `extra_binds`, wraps `runsc` with
+/// `unshare -Ur` when non-root, and cleans up the bundle directory unconditionally.
+#[cfg(target_os = "linux")]
+fn run_provision_script_with_binds(
+    rootfs: &Path,
+    script: &str,
+    extra_binds: &[(PathBuf, String, bool)],
+) -> Result<(), String> {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     if !rootfs.is_dir() {
         return Err(format!(
             "rootfs directory does not exist: {}",
             rootfs.display()
         ));
     }
-    let mut child = Command::new("/bin/sh")
-        .arg("-eu")
-        .env("ROOTFS", rootfs)
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to spawn /bin/sh for provisioning: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(script.as_bytes())
-            .map_err(|e| format!("failed writing provisioning script to /bin/sh: {e}"))?;
-    }
-    let status = child
-        .wait()
-        .map_err(|e| format!("failed waiting on provisioning script: {e}"))?;
-    if !status.success() {
-        return Err(format!("provisioning script exited with status {status}"));
-    }
-    Ok(())
+    let canonical_rootfs = fs::canonicalize(rootfs)
+        .map_err(|e| format!("failed to canonicalize rootfs {}: {e}", rootfs.display()))?;
+
+    let companion_runsc = find_companion_binary("runsc");
+    let runsc_bin = if companion_runsc.is_file() {
+        companion_runsc
+    } else {
+        find_executable_on_path("runsc").ok_or_else(|| {
+            "required runtime `runsc` not found beside gshell or on PATH; run scripts/setup-gshell.sh"
+                .to_string()
+        })?
+    };
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = process::id();
+    let provision_dir = env::temp_dir().join(format!("gshell-provision-{pid}-{nonce}"));
+    let state_dir = provision_dir.join("state");
+    fs::create_dir_all(&state_dir)
+        .map_err(|e| format!("failed to create {}: {e}", state_dir.display()))?;
+    let _ = fs::set_permissions(&provision_dir, fs::Permissions::from_mode(0o700));
+    let _ = fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700));
+
+    let res = (|| -> Result<(), String> {
+        let script_path = provision_dir.join("provision.sh");
+        fs::write(&script_path, script.as_bytes())
+            .map_err(|e| format!("failed to write {}: {e}", script_path.display()))?;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed to chmod {}: {e}", script_path.display()))?;
+
+        let apt_conf_path = provision_dir.join("apt.conf");
+        fs::write(&apt_conf_path, b"APT::Sandbox::User \"root\";\n")
+            .map_err(|e| format!("failed to write {}: {e}", apt_conf_path.display()))?;
+        fs::set_permissions(&apt_conf_path, fs::Permissions::from_mode(0o644))
+            .map_err(|e| format!("failed to chmod {}: {e}", apt_conf_path.display()))?;
+
+        let mut mounts = vec![
+            json!({ "destination": "/proc", "type": "proc", "source": "proc" }),
+            json!({
+                "destination": "/dev",
+                "type": "tmpfs",
+                "source": "tmpfs",
+                "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]
+            }),
+            json!({
+                "destination": "/dev/pts",
+                "type": "devpts",
+                "source": "devpts",
+                "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620"]
+            }),
+            json!({
+                "destination": "/tmp",
+                "type": "tmpfs",
+                "source": "tmpfs",
+                "options": ["nosuid", "nodev", "mode=1777"]
+            }),
+            json!({
+                "destination": "/run/gshell-provision.sh",
+                "type": "bind",
+                "source": script_path.to_string_lossy(),
+                "options": ["rbind", "ro"]
+            }),
+            json!({
+                "destination": "/run/gshell-apt.conf",
+                "type": "bind",
+                "source": apt_conf_path.to_string_lossy(),
+                "options": ["rbind", "ro"]
+            }),
+        ];
+
+        let resolv_copy = provision_dir.join("resolv.conf");
+        if let Ok(resolv_bytes) = fs::read("/etc/resolv.conf") {
+            fs::write(&resolv_copy, resolv_bytes)
+                .map_err(|e| format!("failed to write {}: {e}", resolv_copy.display()))?;
+            let _ = fs::set_permissions(&resolv_copy, fs::Permissions::from_mode(0o644));
+            mounts.push(json!({
+                "destination": "/etc/resolv.conf",
+                "type": "bind",
+                "source": resolv_copy.to_string_lossy(),
+                "options": ["rbind", "ro"]
+            }));
+        }
+        for (host_path, guest_path, read_only) in extra_binds {
+            let mode = if *read_only { "ro" } else { "rw" };
+            mounts.push(json!({
+                "destination": guest_path,
+                "type": "bind",
+                "source": host_path.to_string_lossy(),
+                "options": ["rbind", mode]
+            }));
+        }
+
+        let mut env_vars = vec![
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
+            "HOME=/root".to_string(),
+            "DEBIAN_FRONTEND=noninteractive".to_string(),
+            "APT_CONFIG=/run/gshell-apt.conf".to_string(),
+        ];
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "no_proxy",
+        ] {
+            if let Ok(val) = env::var(key) {
+                env_vars.push(format!("{key}={val}"));
+            }
+        }
+
+        let caps = vec![
+            "CAP_CHOWN",
+            "CAP_DAC_OVERRIDE",
+            "CAP_FOWNER",
+            "CAP_FSETID",
+            "CAP_KILL",
+            "CAP_SETGID",
+            "CAP_SETUID",
+            "CAP_NET_BIND_SERVICE",
+        ];
+        let empty_caps: Vec<&str> = Vec::new();
+        let oci_cfg = json!({
+            "ociVersion": "1.0.2",
+            "root": {
+                "path": canonical_rootfs.to_string_lossy(),
+                "readonly": false
+            },
+            "hostname": "gshell-provision",
+            "mounts": mounts,
+            "process": {
+                "terminal": false,
+                "user": { "uid": 0, "gid": 0 },
+                "args": ["/bin/bash", "-euo", "pipefail", "/run/gshell-provision.sh"],
+                "env": env_vars,
+                "cwd": "/",
+                "noNewPrivileges": false,
+                "capabilities": {
+                    "bounding": caps,
+                    "effective": caps,
+                    "inheritable": caps,
+                    "permitted": caps,
+                    "ambient": empty_caps
+                }
+            },
+            "linux": {
+                "namespaces": [
+                    { "type": "pid" },
+                    { "type": "ipc" },
+                    { "type": "uts" },
+                    { "type": "mount" }
+                ]
+            }
+        });
+
+        let config_path = provision_dir.join("config.json");
+        let cfg_text = serde_json::to_string_pretty(&oci_cfg)
+            .map_err(|e| format!("failed to serialize provisioning OCI config: {e}"))?;
+        fs::write(&config_path, cfg_text.as_bytes())
+            .map_err(|e| format!("failed to write {}: {e}", config_path.display()))?;
+
+        let container_id = format!("gshell-provision-{pid}");
+        userns::probe_rootless_userns()?;
+        let mut cmd = Command::new(&runsc_bin);
+        cmd.args([
+            "--platform=systrap",
+            "--network=host",
+            "--ignore-cgroups",
+            "--directfs",
+            "--root",
+        ]);
+        cmd.arg(&state_dir);
+        cmd.args(["run", "--bundle"]);
+        cmd.arg(&provision_dir);
+        cmd.arg(&container_id);
+        cmd.stdin(Stdio::null());
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        if uid != 0 {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.pre_exec(move || userns::enter_rootless_userns_pre_exec(uid, gid));
+            }
+        }
+
+        let status = cmd
+            .status()
+            .map_err(|e| format!("failed to spawn runsc for rootfs provisioning: {e}"))?;
+        if !status.success() {
+            return Err(format!("provisioning script exited with status {status}"));
+        }
+        Ok(())
+    })();
+
+    let _ = fs::remove_dir_all(&provision_dir);
+    res
+}
+
+/// Rejects Linux rootfs provisioning on non-Linux hosts without running host commands.
+///
+/// Prevents guest `apt-get`/install scripts from executing against a macOS host.
+#[cfg(not(target_os = "linux"))]
+fn run_provision_script_with_binds(
+    _rootfs: &Path,
+    _script: &str,
+    _extra_binds: &[(PathBuf, String, bool)],
+) -> Result<(), String> {
+    Err("guest Linux rootfs provisioning requires a Linux host with runsc".to_string())
 }
 
 /// Formats a boolean availability check as `"ok"` or `"missing"`.
@@ -692,7 +1337,10 @@ fn yes_no(val: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::{parse_agent_dot_spec, parse_mount_spec};
+    use crate::cli::{expand_tilde_path, parse_agent_dot_spec, parse_mount_spec, RunOptions};
+    use gshell_core::compiler::HostBindMount;
+    use gshell_core::policy::PolicyMount;
+    use std::fs;
 
     #[test]
     fn test_cli_parse_run_and_mounts() {
@@ -742,6 +1390,338 @@ mod tests {
         assert!(!m.read_only);
         assert!(parse_mount_spec("/host/a:/guest/a:bad").is_err());
         assert!(parse_agent_dot_spec("no_colon").is_err());
+        assert!(parse_agent_dot_spec("../bad").is_err());
+        assert!(parse_agent_dot_spec(".").is_err());
+        assert!(parse_agent_dot_spec("..").is_err());
+        let (host, guest) = parse_agent_dot_spec(".claude").expect("dot shorthand");
+        assert!(host.ends_with(".claude"));
+        assert_eq!(guest, "/root/.claude");
+
+        let expanded = expand_tilde_path("~/proj").expect("expand tilde");
+        assert!(expanded.ends_with("proj"));
+        assert_eq!(
+            expand_tilde_path("/abs/path").expect("abs"),
+            PathBuf::from("/abs/path")
+        );
+
+        assert!(parse_mount_spec("/host/a:/:ro").is_err());
+        assert!(parse_mount_spec("/host/a:relative/guest:ro").is_err());
+        assert!(parse_mount_spec("/host/a:/guest/../escape:rw").is_err());
+        let tilde_m = parse_mount_spec("~/.agents:/sandbox/.agents:ro").expect("tilde mount");
+        assert!(tilde_m.host_path.ends_with(".agents"));
+        assert!(tilde_m.read_only);
+        assert!(parse_agent_dot_spec("~/.claude:/").is_err());
+        assert!(parse_agent_dot_spec("~/.claude:rel").is_err());
+
+        assert!(parse_cli(
+            [
+                "run",
+                "--mount",
+                "/tmp/a:/mnt/dup:ro",
+                "--mount",
+                "/tmp/b:/mnt/dup:rw",
+                "--",
+                "/bin/true",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .expect_err("duplicate mount must fail")
+        .contains("duplicate"));
+    }
+
+    #[test]
+    fn test_resolve_sandbox_mounts_precedence_optional_and_git_hooks() {
+        let base = env::temp_dir().join(format!("gshell-resolve-mounts-{}", process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let workdir = base.join("repo");
+        let common_git = base.join("main-repo/.git");
+        let wt_gitdir = common_git.join("worktrees/feat");
+        let ro_dir = base.join("docs-ro");
+        let cli_override = base.join("docs-rw");
+        let missing_req = base.join("missing-required");
+        let missing_opt = base.join("missing-optional");
+        let dot_dir = base.join("new-dot");
+
+        fs::create_dir_all(&workdir).expect("mkdir workdir");
+        fs::create_dir_all(&wt_gitdir).expect("mkdir wt gitdir");
+        fs::create_dir_all(&ro_dir).expect("mkdir ro");
+        fs::create_dir_all(&cli_override).expect("mkdir override");
+        fs::write(
+            workdir.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .expect("write .git file");
+        fs::write(wt_gitdir.join("commondir"), "../..\n").expect("write commondir");
+
+        let mut policy = PolicyManifest::default();
+        policy.filesystem_policy.mounts = vec![
+            PolicyMount {
+                host: ro_dir.to_string_lossy().into_owned(),
+                guest: "/mnt/shared".to_string(),
+                read_only: true,
+                optional: false,
+            },
+            PolicyMount {
+                host: missing_opt.to_string_lossy().into_owned(),
+                guest: "/mnt/opt".to_string(),
+                read_only: true,
+                optional: true,
+            },
+        ];
+        let opts = RunOptions {
+            policy_path: PathBuf::from("/tmp/p.yaml"),
+            policy_overlays: Vec::new(),
+            no_overlays: false,
+            workdir: workdir.clone(),
+            agent: None,
+            agents_dir: base.join("agents"),
+            agent_dot: Some((dot_dir.clone(), "/root/.claude".to_string())),
+            mounts: vec![HostBindMount {
+                host_path: cli_override.clone(),
+                guest_path: "/mnt/shared".to_string(),
+                read_only: false,
+            }],
+            name: None,
+            rootfs: base.join("rootfs"),
+            standalone: false,
+            dry_run: false,
+            command: vec!["/bin/true".to_string()],
+        };
+
+        let resolved = runner::resolve_sandbox_mounts(&policy, &opts, &workdir).expect("resolve");
+        assert_eq!(resolved.workdir_guest, "/workspace");
+        assert!(resolved
+            .extra_deny_paths
+            .contains(&"/workspace/.git-common/hooks".to_string()));
+        assert!(dot_dir.is_dir(), "missing agent-dot dir must be created");
+        assert_eq!(
+            resolved
+                .extra_env
+                .get("GSHELL_SANDBOX_DOT")
+                .map(String::as_str),
+            Some("/root/.claude")
+        );
+        let shared = resolved
+            .host_binds
+            .iter()
+            .find(|b| b.guest_path == "/mnt/shared")
+            .expect("shared mount");
+        assert!(!shared.read_only, "CLI --mount must override policy mount");
+        assert_eq!(
+            shared.host_path,
+            fs::canonicalize(&cli_override).unwrap_or(cli_override)
+        );
+        assert!(resolved
+            .host_binds
+            .iter()
+            .all(|b| b.guest_path != "/mnt/opt"));
+
+        // Standard .git directory (non-worktree) protects /workspace/.git/hooks.
+        let std_repo = base.join("std-repo");
+        fs::create_dir_all(std_repo.join(".git/hooks")).expect("mkdir std .git");
+        let std_res = runner::resolve_sandbox_mounts(&PolicyManifest::default(), &opts, &std_repo)
+            .expect("resolve std repo");
+        assert!(std_res
+            .extra_deny_paths
+            .contains(&"/workspace/.git/hooks".to_string()));
+
+        // include_workdir: false drops /workspace and falls back to /sandbox cwd.
+        let mut no_wd_policy = PolicyManifest::default();
+        no_wd_policy.filesystem_policy.include_workdir = false;
+        let no_wd_res =
+            runner::resolve_sandbox_mounts(&no_wd_policy, &opts, &std_repo).expect("resolve no wd");
+        assert_eq!(no_wd_res.workdir_guest, "/sandbox");
+        assert!(no_wd_res
+            .host_binds
+            .iter()
+            .all(|b| b.guest_path != "/workspace"));
+
+        // Required missing policy mount fails loudly on non-dry-run.
+        let mut req_policy = PolicyManifest::default();
+        req_policy.filesystem_policy.mounts = vec![PolicyMount {
+            host: missing_req.to_string_lossy().into_owned(),
+            guest: "/mnt/req".to_string(),
+            read_only: true,
+            optional: false,
+        }];
+        assert!(runner::resolve_sandbox_mounts(&req_policy, &opts, &workdir)
+            .expect_err("missing required must fail")
+            .contains("does not exist"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_parse_sandbox_register() {
+        let cmd = parse_cli(
+            [
+                "sandbox",
+                "register",
+                "--policy",
+                "/tmp/p.yaml",
+                "--workdir",
+                "/tmp/w",
+                "--name",
+                "smoke",
+                "--secret-file",
+                "/tmp/s.key",
+                "--json",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .expect("parse sandbox register");
+        match cmd {
+            CliCommand::SandboxRegister {
+                policy_path,
+                policy_overlays,
+                no_overlays,
+                workdir,
+                name,
+                secret_file,
+                agent,
+                json,
+            } => {
+                assert_eq!(policy_path, PathBuf::from("/tmp/p.yaml"));
+                assert!(policy_overlays.is_empty());
+                assert!(!no_overlays);
+                assert_eq!(workdir, PathBuf::from("/tmp/w"));
+                assert_eq!(name.as_deref(), Some("smoke"));
+                assert_eq!(secret_file, PathBuf::from("/tmp/s.key"));
+                assert_eq!(agent, None);
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(parse_cli(
+            ["sandbox", "register", "--policy", "/tmp/p.yaml"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_parse_agent_flag_and_resolve_agent_mounts() {
+        let cmd = parse_cli(["run", "--agent", "claude"].into_iter().map(String::from))
+            .expect("parse run --agent claude");
+        match cmd {
+            CliCommand::Run(opts) => {
+                assert_eq!(opts.agent, Some(AgentKind::Claude));
+                assert_eq!(opts.command, vec!["claude"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let alias = parse_cli(
+            ["run", "--agent", "antigravity", "--", "agy", "--help"]
+                .into_iter()
+                .map(String::from),
+        )
+        .expect("parse alias");
+        match alias {
+            CliCommand::Run(opts) => {
+                assert_eq!(opts.agent, Some(AgentKind::Agy));
+                assert_eq!(opts.command, vec!["agy", "--help"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let base = env::temp_dir().join(format!("gshell-agent-mounts-{}", process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let workdir = base.join("repo");
+        let agents_dir = base.join("agents");
+        let claude_stage = agents_dir.join("claude");
+        let rootfs = base.join("rootfs");
+        fs::create_dir_all(&workdir).expect("mkdir workdir");
+        fs::create_dir_all(&claude_stage).expect("mkdir stage");
+        fs::create_dir_all(&rootfs).expect("mkdir rootfs");
+
+        let opts = RunOptions {
+            policy_path: PathBuf::from("/tmp/p.yaml"),
+            policy_overlays: Vec::new(),
+            no_overlays: false,
+            workdir: workdir.clone(),
+            agent: Some(AgentKind::Claude),
+            agents_dir: agents_dir.clone(),
+            agent_dot: None,
+            mounts: Vec::new(),
+            name: None,
+            rootfs: rootfs.clone(),
+            standalone: false,
+            dry_run: true,
+            command: vec!["claude".to_string()],
+        };
+        let resolved = runner::resolve_sandbox_mounts(&PolicyManifest::default(), &opts, &workdir)
+            .expect("resolve agent mounts");
+        let agent_mount = resolved
+            .host_binds
+            .iter()
+            .find(|b| b.guest_path == GUEST_AGENT_MOUNT_DIR)
+            .expect("staged agent mount");
+        assert!(agent_mount.read_only);
+        assert_eq!(
+            agent_mount.host_path,
+            fs::canonicalize(&claude_stage).unwrap_or(claude_stage)
+        );
+        assert_eq!(
+            resolved
+                .extra_env
+                .get("GSHELL_SANDBOX_DOT")
+                .map(String::as_str),
+            Some("/root/.claude")
+        );
+        assert!(resolved
+            .extra_deny_paths
+            .contains(&"/usr/local/bin/codex".to_string()));
+        assert!(resolved
+            .extra_deny_paths
+            .contains(&"/usr/local/bin/agy".to_string()));
+        assert!(resolved
+            .extra_deny_paths
+            .contains(&"/usr/local/bin/opencode".to_string()));
+
+        // Missing unstaged agent (and no legacy binary in rootfs) fails loudly.
+        let mut missing_opts = opts;
+        missing_opts.dry_run = false;
+        missing_opts.agent = Some(AgentKind::Codex);
+        assert!(runner::resolve_sandbox_mounts(
+            &PolicyManifest::default(),
+            &missing_opts,
+            &workdir
+        )
+        .expect_err("missing agent stage must fail")
+        .contains("not staged"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_parse_tools_verify_optional_rootfs() {
+        let cmd = parse_cli(
+            ["tools", "verify", "--manifest", "/tmp/tools.yaml"]
+                .into_iter()
+                .map(String::from),
+        )
+        .expect("parse tools verify");
+        match cmd {
+            CliCommand::Tools(ToolsCommand::Verify {
+                manifest,
+                overlays,
+                no_overlays,
+                rootfs,
+                arch: _,
+                agents: _,
+                agents_dir: _,
+            }) => {
+                assert_eq!(manifest, PathBuf::from("/tmp/tools.yaml"));
+                assert!(overlays.is_empty());
+                assert!(!no_overlays);
+                assert_eq!(rootfs, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]

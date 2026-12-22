@@ -8,7 +8,7 @@ SHELL         := /bin/bash
 SCRIPTS       := scripts
 INSTALL_DIR   ?= $(HOME)/.local/bin
 
-.PHONY: help build install setup rootfs orca lint test-no-stubs test-unit \
+.PHONY: help build install setup rootfs package orca lint test-no-stubs test-unit \
 	test-scripts test-orca test-safe-fetch-mcp smoke-test test-security \
 	test pre-commit clean
 
@@ -20,15 +20,35 @@ build: ## Build release workspace binaries (gshell, gshelld, gshell-guest)
 	@cargo build --release --workspace
 
 install: build ## Install release binaries and safe-fetch MCP to $(INSTALL_DIR)
-	@install -d "$(INSTALL_DIR)"
-	@install -m 0755 target/release/gshell target/release/gshelld target/release/gshell-guest "$(INSTALL_DIR)/"
-	@install -m 0755 mcp/safe-fetch/safe_fetch.py "$(INSTALL_DIR)/gshell-safe-fetch-mcp"
+	@target_dir="$${CARGO_TARGET_DIR:-}"; \
+	if [ -z "$$target_dir" ]; then \
+		if meta_dir="$$(cargo metadata --format-version=1 --no-deps 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin).get("target_directory", ""))' 2>/dev/null)" && [ -n "$$meta_dir" ]; then \
+			target_dir="$$meta_dir"; \
+		fi; \
+	fi; \
+	target_dir="$${target_dir:-target}"; \
+	install -d "$(INSTALL_DIR)"; \
+	install -m 0755 "$$target_dir/release/gshell" "$$target_dir/release/gshelld" "$$target_dir/release/gshell-guest" "$(INSTALL_DIR)/"; \
+	install -m 0755 mcp/safe-fetch/safe_fetch.py "$(INSTALL_DIR)/gshell-safe-fetch-mcp"
 
 setup: ## Install pinned gVisor (runsc/sentrydarwin), daemon service, SearXNG, wrappers, and rootfs
 	@$(SCRIPTS)/setup-gshell.sh
 
 rootfs: ## Build declarative Ubuntu 24.04 agent rootfs from config/gshell/tools.yaml
 	@$(SCRIPTS)/build-gshell-rootfs.sh
+
+package: build ## Build local distributable packages (.tar.gz/.deb/.rpm or .tar.gz/.pkg) into dist/
+	@target_dir="$${CARGO_TARGET_DIR:-}"; \
+	if [ -z "$$target_dir" ]; then \
+		if meta_dir="$$(cargo metadata --format-version=1 --no-deps 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin).get("target_directory", ""))' 2>/dev/null)" && [ -n "$$meta_dir" ]; then \
+			target_dir="$$meta_dir"; \
+		fi; \
+	fi; \
+	target_dir="$${target_dir:-target}"; \
+	os="$$(uname -s | tr '[:upper:]' '[:lower:]')"; \
+	arch="$$(uname -m)"; \
+	case "$$arch" in x86_64|amd64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; esac; \
+	$(SCRIPTS)/package-gshell.sh --os "$$os" --arch "$$arch" --bin-dir "$$target_dir/release" --out-dir dist
 
 orca: ## Wire gshell wrappers into Orca IDE settings (run with Orca closed)
 	@$(SCRIPTS)/setup-orca.sh

@@ -5,7 +5,11 @@
 
 use crate::crypto::{constant_time_eq, hmac_sha256_hex};
 use crate::flags::FeatureFlags;
+use crate::peer_cred::{ensure_user_scoped_dir, verify_uds_peer_same_user};
 use crate::policy::PolicyManifest;
+use crate::secure_channel::{
+    server_handshake, ChannelPurpose, HandshakeError, SecureReader, SecureWriter,
+};
 use crate::telemetry::{unix_time_ns, unix_time_secs, TelemetryHandle};
 use crate::tls_sni::{extract_tls_client_hello_sni, is_non_global_ip};
 use serde::{Deserialize, Serialize};
@@ -127,44 +131,44 @@ impl Drop for EgressProxyHandle {
     }
 }
 
-/// Abstract bidirectional stream trait unifying `TcpStream` and `UnixStream`.
-trait ProxyStream: Read + Write + Send + 'static {
+/// Abstract raw stream trait unifying `TcpStream` and `UnixStream` before AEAD wrapping.
+trait ProxyRawStream: Read + Write + Send + Sized + 'static {
     /// Clones the underlying OS socket handle for full-duplex pumping.
-    fn try_clone_stream(&self) -> io::Result<Box<dyn ProxyStream>>;
+    fn try_clone_raw(&self) -> io::Result<Self>;
     /// Configures the read timeout on the socket.
-    fn set_read_timeout_opt(&self, dur: Option<Duration>) -> io::Result<()>;
+    fn set_read_timeout_raw(&self, dur: Option<Duration>) -> io::Result<()>;
     /// Configures the write timeout on the socket.
-    fn set_write_timeout_opt(&self, dur: Option<Duration>) -> io::Result<()>;
+    fn set_write_timeout_raw(&self, dur: Option<Duration>) -> io::Result<()>;
     /// Shuts down one or both halves of the socket.
-    fn shutdown_how(&self, how: Shutdown) -> io::Result<()>;
+    fn shutdown_raw(&self, how: Shutdown) -> io::Result<()>;
 }
 
-impl ProxyStream for TcpStream {
-    fn try_clone_stream(&self) -> io::Result<Box<dyn ProxyStream>> {
-        Ok(Box::new(self.try_clone()?))
+impl ProxyRawStream for TcpStream {
+    fn try_clone_raw(&self) -> io::Result<Self> {
+        self.try_clone()
     }
-    fn set_read_timeout_opt(&self, dur: Option<Duration>) -> io::Result<()> {
+    fn set_read_timeout_raw(&self, dur: Option<Duration>) -> io::Result<()> {
         self.set_read_timeout(dur)
     }
-    fn set_write_timeout_opt(&self, dur: Option<Duration>) -> io::Result<()> {
+    fn set_write_timeout_raw(&self, dur: Option<Duration>) -> io::Result<()> {
         self.set_write_timeout(dur)
     }
-    fn shutdown_how(&self, how: Shutdown) -> io::Result<()> {
+    fn shutdown_raw(&self, how: Shutdown) -> io::Result<()> {
         self.shutdown(how)
     }
 }
 
-impl ProxyStream for UnixStream {
-    fn try_clone_stream(&self) -> io::Result<Box<dyn ProxyStream>> {
-        Ok(Box::new(self.try_clone()?))
+impl ProxyRawStream for UnixStream {
+    fn try_clone_raw(&self) -> io::Result<Self> {
+        self.try_clone()
     }
-    fn set_read_timeout_opt(&self, dur: Option<Duration>) -> io::Result<()> {
+    fn set_read_timeout_raw(&self, dur: Option<Duration>) -> io::Result<()> {
         self.set_read_timeout(dur)
     }
-    fn set_write_timeout_opt(&self, dur: Option<Duration>) -> io::Result<()> {
+    fn set_write_timeout_raw(&self, dur: Option<Duration>) -> io::Result<()> {
         self.set_write_timeout(dur)
     }
-    fn shutdown_how(&self, how: Shutdown) -> io::Result<()> {
+    fn shutdown_raw(&self, how: Shutdown) -> io::Result<()> {
         self.shutdown(how)
     }
 }
@@ -191,22 +195,17 @@ pub(crate) fn clear_test_dns_override(host: &str) {
     }
 }
 
-/// Starts a Unix domain socket egress proxy at `uds_path` with mode `0600`.
+/// Starts a Unix domain socket egress proxy at `uds_path` inside a `0700` user dir.
 ///
-/// Removes any stale socket file at `uds_path`, binds the listener, and spawns
-/// a worker loop forwarding accepted connections through the 7-step verifier.
+/// Enforces kernel peer UID matching (`SO_PEERCRED`/`getpeereid`), mutual
+/// `GSHELL_ENC_V1` authentication, and ChaCha20-Poly1305 encryption on every stream.
 pub fn start_uds_proxy(
     uds_path: &Path,
     cfg: ProxySessionConfig,
     shared_audit: Option<Arc<Mutex<Vec<AuditEvent>>>>,
 ) -> Result<EgressProxyHandle, String> {
     if let Some(parent) = uds_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "failed to create UDS parent directory {}: {e}",
-                parent.display()
-            )
-        })?;
+        ensure_user_scoped_dir(parent)?;
     }
     if uds_path.exists() {
         fs::remove_file(uds_path).map_err(|e| {
@@ -238,10 +237,31 @@ pub fn start_uds_proxy(
             }
             match incoming {
                 Ok(stream) => {
+                    if let Err(err) = verify_uds_peer_same_user(&stream) {
+                        tracing::warn!(sandbox_id = %cfg.sandbox_id, error = %err, "rejected egress UDS peer UID mismatch");
+                        record_audit_and_telemetry(
+                            &audit_loop,
+                            AuditEvent {
+                                ts_secs: unix_time_secs(),
+                                sandbox_id: cfg.sandbox_id.clone(),
+                                target_host: String::new(),
+                                target_port: 0,
+                                sni: None,
+                                resolved_ip: None,
+                                binary_path: None,
+                                allowed: false,
+                                matched_rule: None,
+                                reason: "peer_uid_mismatch".to_string(),
+                            },
+                            unix_time_ns(),
+                            0.0,
+                        );
+                        continue;
+                    }
                     let cfg_conn = cfg.clone();
                     let audit_conn = Arc::clone(&audit_loop);
                     std::thread::spawn(move || {
-                        handle_connection(Box::new(stream), &cfg_conn, &audit_conn);
+                        handle_raw_connection(stream, &cfg_conn, &audit_conn);
                     });
                 }
                 Err(err) => {
@@ -264,8 +284,8 @@ pub fn start_uds_proxy(
 
 /// Starts a TCP egress proxy bound to `bind_addr`.
 ///
-/// Used on macOS `sentrydarwin` (`127.0.0.1:<port>`) or explicit TCP listeners
-/// and returns an [`EgressProxyHandle`] carrying the actual bound address.
+/// Used on macOS `sentrydarwin` (`127.0.0.1:<port>`) or explicit TCP listeners;
+/// requires mutual `GSHELL_ENC_V1` authentication and ChaCha20-Poly1305 encryption.
 pub fn start_tcp_proxy(
     bind_addr: SocketAddr,
     cfg: ProxySessionConfig,
@@ -292,7 +312,7 @@ pub fn start_tcp_proxy(
                     let cfg_conn = cfg.clone();
                     let audit_conn = Arc::clone(&audit_loop);
                     std::thread::spawn(move || {
-                        handle_connection(Box::new(stream), &cfg_conn, &audit_conn);
+                        handle_raw_connection(stream, &cfg_conn, &audit_conn);
                     });
                 }
                 Err(err) => {
@@ -349,11 +369,13 @@ fn is_ip_literal(host: &str) -> bool {
 }
 
 /// Reads the HTTP `CONNECT` request header block up to 16 KiB and returns trailing bytes.
-fn read_connect_header(
-    stream: &mut dyn ProxyStream,
+fn read_connect_header<S: ProxyRawStream>(
+    stream: &mut SecureReader<S>,
 ) -> Result<(String, BTreeMap<String, String>, Vec<u8>), (u16, String)> {
     const MAX_HEADER_BYTES: usize = 16 * 1024;
-    let _ = stream.set_read_timeout_opt(Some(Duration::from_secs(10)));
+    let _ = stream
+        .inner_mut()
+        .set_read_timeout_raw(Some(Duration::from_secs(10)));
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
 
@@ -438,11 +460,13 @@ fn resolve_target_ips(host: &str, port: u16, gateway_ip: IpAddr) -> Result<Vec<I
 }
 
 /// Reads a complete TLS record (handling fragmented headers) with a 5s timeout.
-fn read_initial_tls_record(
-    stream: &mut dyn ProxyStream,
+fn read_initial_tls_record<S: ProxyRawStream>(
+    stream: &mut SecureReader<S>,
     mut initial: Vec<u8>,
 ) -> Result<Vec<u8>, String> {
-    let _ = stream.set_read_timeout_opt(Some(Duration::from_secs(5)));
+    let _ = stream
+        .inner_mut()
+        .set_read_timeout_raw(Some(Duration::from_secs(5)));
     let mut chunk = [0u8; 2048];
     while initial.len() < 5 {
         let n = stream
@@ -526,8 +550,13 @@ fn record_audit_and_telemetry(
     }
 }
 
-/// Writes an HTTP error response and shuts down the client stream.
-fn write_http_error(stream: &mut dyn ProxyStream, code: u16, status_text: &str, reason: &str) {
+/// Writes an HTTP error response over an encrypted proxy writer and closes cleanly.
+fn write_http_error<S: ProxyRawStream>(
+    writer: &mut SecureWriter<S>,
+    code: u16,
+    status_text: &str,
+    reason: &str,
+) {
     let extra = if code == 407 {
         "Proxy-Authenticate: GShell-HMAC\r\n"
     } else {
@@ -536,22 +565,90 @@ fn write_http_error(stream: &mut dyn ProxyStream, code: u16, status_text: &str, 
     let resp = format!(
         "HTTP/1.1 {code} {status_text}\r\n{extra}X-GShell-Reason: {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
-    let _ = stream.write_all(resp.as_bytes());
-    let _ = stream.flush();
-    let _ = stream.shutdown_how(Shutdown::Both);
+    let _ = writer.write_all(resp.as_bytes());
+    let _ = writer.finish();
+    let _ = writer.inner_mut().shutdown_raw(Shutdown::Both);
 }
 
-/// Executes the 7-step CONNECT verification and bidirectional tunnel pump.
-fn handle_connection(
-    mut client: Box<dyn ProxyStream>,
+/// Completes the mandatory `GSHELL_ENC_V1` handshake before executing CONNECT policy checks.
+///
+/// Rejects plaintext callers with raw HTTP `407` (`encryption_required`) and drops
+/// failed authentication handshakes while recording explicit audit events.
+fn handle_raw_connection<S: ProxyRawStream>(
+    stream: S,
     cfg: &ProxySessionConfig,
     audit_log: &Mutex<Vec<AuditEvent>>,
 ) {
     let started = Instant::now();
     let start_ns = unix_time_ns();
+    let _ = stream.set_read_timeout_raw(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout_raw(Some(Duration::from_secs(10)));
+
+    let Ok(mut raw_err) = stream.try_clone_raw() else {
+        return;
+    };
+    let Ok(writer_raw) = stream.try_clone_raw() else {
+        return;
+    };
+
+    let (mut client_reader, mut client_writer) = match server_handshake(
+        stream,
+        writer_raw,
+        &cfg.hmac_secret,
+        ChannelPurpose::Egress,
+    ) {
+        Ok(pair) => pair,
+        Err(HandshakeError::InvalidMagic(_)) => {
+            let raw_407 = b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: GShell-AEAD-v1\r\nX-GShell-Reason: encryption_required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = raw_err.write_all(raw_407);
+            let _ = raw_err.flush();
+            let _ = raw_err.shutdown_raw(Shutdown::Both);
+            record_audit_and_telemetry(
+                audit_log,
+                AuditEvent {
+                    ts_secs: unix_time_secs(),
+                    sandbox_id: cfg.sandbox_id.clone(),
+                    target_host: String::new(),
+                    target_port: 0,
+                    sni: None,
+                    resolved_ip: None,
+                    binary_path: None,
+                    allowed: false,
+                    matched_rule: None,
+                    reason: "egress_channel_unencrypted".to_string(),
+                },
+                start_ns,
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
+            return;
+        }
+        Err(_) => {
+            let _ = raw_err.shutdown_raw(Shutdown::Both);
+            record_audit_and_telemetry(
+                audit_log,
+                AuditEvent {
+                    ts_secs: unix_time_secs(),
+                    sandbox_id: cfg.sandbox_id.clone(),
+                    target_host: String::new(),
+                    target_port: 0,
+                    sni: None,
+                    resolved_ip: None,
+                    binary_path: None,
+                    allowed: false,
+                    matched_rule: None,
+                    reason: "egress_channel_auth_failed".to_string(),
+                },
+                start_ns,
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
+            return;
+        }
+    };
+
+    drop(raw_err);
 
     // Step 1: Parse HTTP CONNECT request line and headers (<= 16 KiB, 10s timeout).
-    let (target, headers, leftover) = match read_connect_header(&mut *client) {
+    let (target, headers, leftover) = match read_connect_header(&mut client_reader) {
         Ok(parsed) => parsed,
         Err((code, reason)) => {
             let status_text = if code == 405 {
@@ -561,7 +658,7 @@ fn handle_connection(
             } else {
                 "Bad Request"
             };
-            write_http_error(&mut *client, code, status_text, &reason);
+            write_http_error(&mut client_writer, code, status_text, &reason);
             record_audit_and_telemetry(
                 audit_log,
                 AuditEvent {
@@ -584,7 +681,12 @@ fn handle_connection(
     };
 
     let Some((host, port)) = parse_connect_target(&target) else {
-        write_http_error(&mut *client, 400, "Bad Request", "invalid_connect_target");
+        write_http_error(
+            &mut client_writer,
+            400,
+            "Bad Request",
+            "invalid_connect_target",
+        );
         record_audit_and_telemetry(
             audit_log,
             AuditEvent {
@@ -641,7 +743,7 @@ fn handle_connection(
 
         if hdr_sandbox != cfg.sandbox_id || !ts_valid || !sig_valid {
             write_http_error(
-                &mut *client,
+                &mut client_writer,
                 407,
                 "Proxy Authentication Required",
                 "hmac_auth_failed",
@@ -674,7 +776,7 @@ fn handle_connection(
         .policy
         .check_egress(&host, port, binary_opt, enforce_binary);
     if !decision.allowed {
-        write_http_error(&mut *client, 403, "Forbidden", &decision.reason);
+        write_http_error(&mut client_writer, 403, "Forbidden", &decision.reason);
         record_audit_and_telemetry(
             audit_log,
             AuditEvent {
@@ -699,7 +801,7 @@ fn handle_connection(
     let candidate_ips = match resolve_target_ips(&host, port, cfg.host_gateway_ip) {
         Ok(ips) => ips,
         Err(reason) => {
-            write_http_error(&mut *client, 502, "Bad Gateway", &reason);
+            write_http_error(&mut client_writer, 502, "Bad Gateway", &reason);
             record_audit_and_telemetry(
                 audit_log,
                 AuditEvent {
@@ -723,7 +825,12 @@ fn handle_connection(
 
     for &ip in &candidate_ips {
         if is_non_global_ip(ip) && !decision.allow_private {
-            write_http_error(&mut *client, 403, "Forbidden", "ssrf_private_ip_blocked");
+            write_http_error(
+                &mut client_writer,
+                403,
+                "Forbidden",
+                "ssrf_private_ip_blocked",
+            );
             record_audit_and_telemetry(
                 audit_log,
                 AuditEvent {
@@ -749,10 +856,10 @@ fn handle_connection(
     let validated_addr = SocketAddr::new(chosen_ip, port);
 
     // Step 5: Acknowledge CONNECT tunnel establishment before inspecting TLS ClientHello.
-    if client
+    if client_writer
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .is_err()
-        || client.flush().is_err()
+        || client_writer.flush().is_err()
     {
         return;
     }
@@ -765,10 +872,11 @@ fn handle_connection(
         && !is_ip_literal(&host)
         && !is_host_gateway(&host)
     {
-        let tls_buf = match read_initial_tls_record(&mut *client, leftover) {
+        let tls_buf = match read_initial_tls_record(&mut client_reader, leftover) {
             Ok(b) => b,
             Err(_) => {
-                let _ = client.shutdown_how(Shutdown::Both);
+                let _ = client_writer.finish();
+                let _ = client_writer.inner_mut().shutdown_raw(Shutdown::Both);
                 record_audit_and_telemetry(
                     audit_log,
                     AuditEvent {
@@ -798,7 +906,8 @@ fn handle_connection(
             .map(|s| s.trim_end_matches('.').eq_ignore_ascii_case(&norm_host))
             .unwrap_or(false);
         if !sni_ok {
-            let _ = client.shutdown_how(Shutdown::Both);
+            let _ = client_writer.finish();
+            let _ = client_writer.inner_mut().shutdown_raw(Shutdown::Both);
             record_audit_and_telemetry(
                 audit_log,
                 AuditEvent {
@@ -827,7 +936,8 @@ fn handle_connection(
     let mut upstream = match TcpStream::connect_timeout(&validated_addr, Duration::from_secs(10)) {
         Ok(s) => s,
         Err(err) => {
-            let _ = client.shutdown_how(Shutdown::Both);
+            let _ = client_writer.finish();
+            let _ = client_writer.inner_mut().shutdown_raw(Shutdown::Both);
             record_audit_and_telemetry(
                 audit_log,
                 AuditEvent {
@@ -850,12 +960,13 @@ fn handle_connection(
     };
 
     if !initial_bytes.is_empty() && upstream.write_all(&initial_bytes).is_err() {
-        let _ = client.shutdown_how(Shutdown::Both);
+        let _ = client_writer.finish();
+        let _ = client_writer.inner_mut().shutdown_raw(Shutdown::Both);
         return;
     }
 
-    let _ = client.set_read_timeout_opt(None);
-    let _ = client.set_write_timeout_opt(None);
+    let _ = client_reader.inner_mut().set_read_timeout_raw(None);
+    let _ = client_writer.inner_mut().set_write_timeout_raw(None);
 
     record_audit_and_telemetry(
         audit_log,
@@ -875,9 +986,6 @@ fn handle_connection(
         started.elapsed().as_secs_f64() * 1000.0,
     );
 
-    let Ok(mut client_reader) = client.try_clone_stream() else {
-        return;
-    };
     let Ok(mut upstream_writer) = upstream.try_clone() else {
         return;
     };
@@ -887,8 +995,9 @@ fn handle_connection(
         let _ = upstream_writer.shutdown(Shutdown::Write);
     });
 
-    let _ = io::copy(&mut upstream, &mut client);
-    let _ = client.shutdown_how(Shutdown::Write);
+    let _ = io::copy(&mut upstream, &mut client_writer);
+    let _ = client_writer.finish();
+    let _ = client_writer.inner_mut().shutdown_raw(Shutdown::Write);
     let _ = c2u.join();
 }
 
@@ -981,10 +1090,51 @@ network_policies:
         let mode = fs::metadata(&uds).expect("stat").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
-        // 1. Bad HMAC -> 407.
+        // 0. Plaintext CONNECT (even with valid HMAC) must be rejected with 407 encryption_required.
         {
-            let mut c = UnixStream::connect(&uds).expect("connect bad hmac");
-            c.write_all(
+            let mut c = UnixStream::connect(&uds).expect("connect plaintext");
+            let req = make_hmac_connect(
+                "sb-uds-1",
+                &secret,
+                "host.gshell.internal",
+                echo_port,
+                "/usr/bin/curl",
+                unix_time_secs(),
+            );
+            c.write_all(req.as_bytes()).expect("write plaintext");
+            let head = read_http_head(&mut c);
+            assert!(head.starts_with("HTTP/1.1 407"), "got {head}");
+            assert!(head.contains("encryption_required"), "got {head}");
+        }
+
+        // 0b. Handshake with wrong secret must fail.
+        {
+            let c = UnixStream::connect(&uds).expect("connect wrong secret");
+            let cw = c.try_clone().expect("clone");
+            let res = crate::secure_channel::client_handshake(
+                c,
+                cw,
+                "wrong-secret",
+                ChannelPurpose::Egress,
+            );
+            assert!(res.is_err());
+        }
+        // Wait for the server thread to record the failed handshake audit event before subtest 1.
+        for _ in 0..50 {
+            if proxy.audit_events().len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // 1. Bad HMAC inside encrypted channel -> 407.
+        {
+            let c = UnixStream::connect(&uds).expect("connect bad hmac");
+            let cw = c.try_clone().expect("clone");
+            let (mut crd, mut cwr) =
+                crate::secure_channel::client_handshake(c, cw, &secret, ChannelPurpose::Egress)
+                    .expect("hs");
+            cwr.write_all(
                 format!(
                     "CONNECT host.gshell.internal:{echo_port} HTTP/1.1\r\nX-GShell-Sandbox: sb-uds-1\r\nX-GShell-Binary: /usr/bin/curl\r\nX-GShell-Timestamp: {}\r\nX-GShell-Signature: 0000\r\n\r\n",
                     unix_time_secs()
@@ -992,13 +1142,18 @@ network_policies:
                 .as_bytes(),
             )
             .expect("write");
-            let head = read_http_head(&mut c);
+            cwr.flush().expect("flush");
+            let head = read_http_head(&mut crd);
             assert!(head.starts_with("HTTP/1.1 407"), "got {head}");
         }
 
         // 2. SSRF private IP with allow_private=false -> 403.
         {
-            let mut c = UnixStream::connect(&uds).expect("connect ssrf");
+            let c = UnixStream::connect(&uds).expect("connect ssrf");
+            let cw = c.try_clone().expect("clone");
+            let (mut crd, mut cwr) =
+                crate::secure_channel::client_handshake(c, cw, &secret, ChannelPurpose::Egress)
+                    .expect("hs");
             let req = make_hmac_connect(
                 "sb-uds-1",
                 &secret,
@@ -1007,15 +1162,20 @@ network_policies:
                 "/usr/bin/curl",
                 unix_time_secs(),
             );
-            c.write_all(req.as_bytes()).expect("write");
-            let head = read_http_head(&mut c);
+            cwr.write_all(req.as_bytes()).expect("write");
+            cwr.flush().expect("flush");
+            let head = read_http_head(&mut crd);
             assert!(head.starts_with("HTTP/1.1 403"), "got {head}");
             assert!(head.contains("ssrf_private_ip_blocked"));
         }
 
-        // 3. Valid HMAC + host.gshell.internal alias -> 200 and tunnel echo.
+        // 3. Valid encrypted channel + HMAC + host.gshell.internal alias -> 200 and tunnel echo.
         {
-            let mut c = UnixStream::connect(&uds).expect("connect gw");
+            let c = UnixStream::connect(&uds).expect("connect gw");
+            let cw = c.try_clone().expect("clone");
+            let (mut crd, mut cwr) =
+                crate::secure_channel::client_handshake(c, cw, &secret, ChannelPurpose::Egress)
+                    .expect("hs");
             let req = make_hmac_connect(
                 "sb-uds-1",
                 &secret,
@@ -1024,20 +1184,25 @@ network_policies:
                 "/bin/curl",
                 unix_time_secs(),
             );
-            c.write_all(req.as_bytes()).expect("write");
-            let head = read_http_head(&mut c);
+            cwr.write_all(req.as_bytes()).expect("write");
+            cwr.flush().expect("flush");
+            let head = read_http_head(&mut crd);
             assert!(head.starts_with("HTTP/1.1 200"), "got {head}");
-            c.write_all(b"ping-gw").expect("send payload");
+            cwr.write_all(b"ping-gw").expect("send payload");
+            cwr.flush().expect("flush payload");
             let mut reply = [0u8; 7];
-            c.read_exact(&mut reply).expect("read reply");
+            crd.read_exact(&mut reply).expect("read reply");
             assert_eq!(&reply, b"ping-gw");
+            let _ = cwr.finish();
         }
 
         let events = proxy.audit_events();
-        assert_eq!(events.len(), 3);
-        assert_eq!(events[0].reason, "hmac_auth_failed");
-        assert_eq!(events[1].reason, "ssrf_private_ip_blocked");
-        assert!(events[2].allowed);
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0].reason, "egress_channel_unencrypted");
+        assert_eq!(events[1].reason, "egress_channel_auth_failed");
+        assert_eq!(events[2].reason, "hmac_auth_failed");
+        assert_eq!(events[3].reason, "ssrf_private_ip_blocked");
+        assert!(events[4].allowed);
 
         proxy.shutdown();
         fs::remove_dir_all(&tmp).expect("cleanup");
@@ -1045,13 +1210,10 @@ network_policies:
 
     #[test]
     fn test_tcp_proxy_tls_sni_match_and_mismatch() {
-        // Test full TLS SNI inspection over TCP proxy on port 443 via test DNS override
+        // Test full TLS SNI inspection over encrypted TCP proxy on port 443 via test DNS override
         // bound to a local mock server (allow_private: true on rule so loopback passes SSRF).
         let srv_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock tls");
         let srv_port = srv_listener.local_addr().expect("addr").port();
-        // Wait: port 443 triggers SNI inspection in step 6, while test server listens on srv_port?
-        // In step 7, proxy dials (chosen_ip, port). On unprivileged Linux we cannot bind :443,
-        // so mismatched SNI is proven to drop BEFORE dialing upstream even on port 443!
         drop(srv_listener);
         let _ = srv_port;
 
@@ -1069,11 +1231,12 @@ network_policies:
     binaries:
       - path: /usr/bin/curl
 "#;
+        let secret = "sni-channel-secret-0123456789abcdef".to_string();
         let policy = Arc::new(PolicyManifest::from_yaml_str(policy_yaml).expect("parse"));
         let cfg = ProxySessionConfig {
             sandbox_id: "sb-sni-1".to_string(),
             policy,
-            hmac_secret: String::new(),
+            hmac_secret: secret.clone(),
             require_hmac: false,
             flags: FeatureFlags::default(),
             host_gateway_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -1087,22 +1250,29 @@ network_policies:
         let addr = proxy.local_tcp_addr().expect("addr");
 
         // Send fragmented TLS ClientHello with mismatched SNI ("evil.example.org").
-        let mut c = TcpStream::connect(addr).expect("connect tcp proxy");
-        c.write_all(
+        let c = TcpStream::connect(addr).expect("connect tcp proxy");
+        let cw = c.try_clone().expect("clone");
+        let (mut crd, mut cwr) =
+            crate::secure_channel::client_handshake(c, cw, &secret, ChannelPurpose::Egress)
+                .expect("hs");
+        cwr.write_all(
             format!("CONNECT {domain}:443 HTTP/1.1\r\nHost: {domain}:443\r\nX-GShell-Binary: /usr/bin/curl\r\n\r\n")
                 .as_bytes(),
         )
         .expect("write connect");
-        let head = read_http_head(&mut c);
+        cwr.flush().expect("flush");
+        let head = read_http_head(&mut crd);
         assert!(head.starts_with("HTTP/1.1 200"), "got {head}");
 
         let bad_ch = build_test_client_hello(Some("evil.example.org"));
         // Fragment record header to verify fragmented TLS header handling.
-        c.write_all(&bad_ch[..3]).expect("write frag 1");
+        cwr.write_all(&bad_ch[..3]).expect("write frag 1");
+        cwr.flush().expect("flush frag 1");
         std::thread::sleep(Duration::from_millis(20));
-        c.write_all(&bad_ch[3..]).expect("write frag 2");
+        cwr.write_all(&bad_ch[3..]).expect("write frag 2");
+        cwr.flush().expect("flush frag 2");
         let mut eof_buf = [0u8; 16];
-        let n = c.read(&mut eof_buf).unwrap_or(0);
+        let n = crd.read(&mut eof_buf).unwrap_or(0);
         assert_eq!(n, 0, "proxy must drop tunnel on SNI mismatch");
 
         // Give worker thread a moment to push AuditEvent.

@@ -11,9 +11,17 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 
-GSHELL_BIN="${GSHELL_BIN:-$ROOT/target/release/gshell}"
-GSHELLD_BIN="${GSHELLD_BIN:-$ROOT/target/release/gshelld}"
-GSHELL_GUEST_BIN="${GSHELL_GUEST_BIN:-$ROOT/target/release/gshell-guest}"
+TARGET_DIR="${CARGO_TARGET_DIR:-}"
+if [ -z "$TARGET_DIR" ] && command -v cargo >/dev/null 2>&1; then
+  if meta_dir="$(cargo metadata --manifest-path "$ROOT/Cargo.toml" --format-version=1 --no-deps 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin).get("target_directory", ""))' 2>/dev/null)" && [ -n "$meta_dir" ]; then
+    TARGET_DIR="$meta_dir"
+  fi
+fi
+TARGET_DIR="${TARGET_DIR:-$ROOT/target}"
+
+GSHELL_BIN="${GSHELL_BIN:-$TARGET_DIR/release/gshell}"
+GSHELLD_BIN="${GSHELLD_BIN:-$TARGET_DIR/release/gshelld}"
+GSHELL_GUEST_BIN="${GSHELL_GUEST_BIN:-$TARGET_DIR/release/gshell-guest}"
 
 for bin in "$GSHELL_BIN" "$GSHELLD_BIN" "$GSHELL_GUEST_BIN"; do
   if [ ! -x "$bin" ]; then
@@ -63,6 +71,7 @@ trap cleanup EXIT
 
 export GSHELL_CONTROL_SOCK="$CTRL_SOCK"
 export GSHELL_STATE_DIR="$STATE_DIR"
+export GSHELL_ORG_CONFIG_DIR="$TMP/empty-org-cfg"
 export XDG_RUNTIME_DIR="$RUN_DIR"
 export XDG_STATE_HOME="$STATE_DIR"
 
@@ -205,27 +214,94 @@ ECHO_PORT="$(cat "$ECHO_PORT_FILE")"
 export OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:${OTLP_PORT}"
 echo "OTLP collector listening on 127.0.0.1:${OTLP_PORT}; echo server on 127.0.0.1:${ECHO_PORT}"
 
-# 3. Policy lint on gshell and openshell policies.
+# 3. Policy lint on gshell (minimal + PenguinTech overlay) and openshell policies.
 "$GSHELL_BIN" policy lint "$ROOT/config/gshell/agent-policy.yaml"
+"$GSHELL_BIN" policy lint "$ROOT/config/gshell/agent-policy.yaml" --overlay "$ROOT/config/gshell/profiles/penguintech/agent-policy.yaml"
 "$GSHELL_BIN" policy lint "$ROOT/../openshell/config/openshell/agent-policy.yaml"
 
-# 4. Tools manifest verify + list.
+# 4. Tools manifest verify + list (minimal + PenguinTech overlay).
 "$GSHELL_BIN" tools verify --manifest "$ROOT/config/gshell/tools.yaml"
+"$GSHELL_BIN" tools verify --manifest "$ROOT/config/gshell/tools.yaml" --overlay "$ROOT/config/gshell/profiles/penguintech/tools.yaml"
 "$GSHELL_BIN" tools list --manifest "$ROOT/config/gshell/tools.yaml" >/dev/null
 
-# 5. Dry-run runtime spec verification.
-DRY_RUN_JSON="$("$GSHELL_BIN" run --dry-run --policy "$ROOT/config/gshell/agent-policy.yaml" -- /bin/true)"
-python3 - "$DRY_RUN_JSON" <<'PY'
+# 5. Dry-run runtime spec verification (per-agent isolation, multi-mount RO/RW, hardening, Landlock/Seatbelt).
+mkdir -p "$TMP/agents/claude"
+DRY_RUN_JSON="$("$GSHELL_BIN" run --dry-run \
+  --policy "$ROOT/config/gshell/agent-policy.yaml" \
+  --agent claude \
+  --agents-dir "$TMP/agents" \
+  --mount "$TMP:/mnt/extra-ro:ro" \
+  --mount "$TMP:/mnt/extra-rw:rw" \
+  --agent-dot "$TMP:/root/.claude" \
+  -- /bin/true)"
+python3 - "$DRY_RUN_JSON" "$TMP" <<'PY'
 import json
 import sys
 
 data = json.loads(sys.argv[1])
+tmp_dir = sys.argv[2]
+if data.get("agent") != "claude":
+    raise SystemExit(f"expected agent=claude in dry-run JSON, got: {data.get('agent')!r}")
+claude_stage = f"{tmp_dir}/agents/claude"
 if sys.platform == "darwin":
-    if "sentrydarwin_args" not in data:
+    args = data.get("sentrydarwin_args")
+    if not isinstance(args, list):
         raise SystemExit(f"missing sentrydarwin_args in dry-run JSON: {list(data.keys())}")
+    if f"{tmp_dir}:/mnt/extra-ro:ro" not in args or f"{tmp_dir}:/mnt/extra-rw:rw" not in args:
+        raise SystemExit(f"missing expected RO/RW --mount entries in sentrydarwin_args: {args}")
+    if not any(a.endswith(":/opt/gshell-agent:ro") for a in args):
+        raise SystemExit(f"missing /opt/gshell-agent:ro mount in sentrydarwin_args: {args}")
+    sb = data.get("seatbelt_profile", "")
+    if "(deny file-write*)" not in sb or "(deny file-read-data" not in sb:
+        raise SystemExit(f"missing Seatbelt filesystem confinement rules: {sb!r}")
+    if claude_stage not in sb:
+        raise SystemExit(f"expected active agent stage dir allowed in Seatbelt: {sb!r}")
+    for other in ("codex", "agy", "opencode"):
+        if f"{tmp_dir}/agents/{other}" in sb:
+            raise SystemExit(f"unselected agent {other} leaked into Seatbelt: {sb!r}")
 else:
-    if "runsc_args" not in data:
+    runsc_args = data.get("runsc_args")
+    if not isinstance(runsc_args, list):
         raise SystemExit(f"missing runsc_args in dry-run JSON: {list(data.keys())}")
+    if "--directfs=false" not in runsc_args:
+        raise SystemExit(f"expected --directfs=false default in runsc_args: {runsc_args}")
+    oci = data.get("oci_config_json", {})
+    linux = oci.get("linux", {})
+    ro_paths = linux.get("readonlyPaths", [])
+    masked_paths = linux.get("maskedPaths", [])
+    if "/usr" not in ro_paths:
+        raise SystemExit(f"expected /usr in linux.readonlyPaths, got: {ro_paths}")
+    if not masked_paths:
+        raise SystemExit("expected non-empty linux.maskedPaths")
+    for denied in ("/usr/local/bin/codex", "/usr/local/bin/agy", "/usr/local/bin/opencode"):
+        if denied not in masked_paths:
+            raise SystemExit(f"expected unselected agent path {denied} in linux.maskedPaths: {masked_paths}")
+    mounts = oci.get("mounts", [])
+    ro_entry = next((m for m in mounts if m.get("destination") == "/mnt/extra-ro"), None)
+    rw_entry = next((m for m in mounts if m.get("destination") == "/mnt/extra-rw"), None)
+    agent_entry = next((m for m in mounts if m.get("destination") == "/opt/gshell-agent"), None)
+    if not ro_entry or "ro" not in ro_entry.get("options", []):
+        raise SystemExit(f"expected /mnt/extra-ro mounted ro, got: {ro_entry}")
+    if not rw_entry or "rw" not in rw_entry.get("options", []):
+        raise SystemExit(f"expected /mnt/extra-rw mounted rw, got: {rw_entry}")
+    if not agent_entry or "ro" not in agent_entry.get("options", []):
+        raise SystemExit(f"expected /opt/gshell-agent mounted ro, got: {agent_entry}")
+    env_list = oci.get("process", {}).get("env", [])
+    if "GSHELL_AGENT=claude" not in env_list:
+        raise SystemExit(f"expected GSHELL_AGENT=claude in env: {env_list}")
+    if not any(e.startswith("PATH=/opt/gshell-agent/bin:") for e in env_list):
+        raise SystemExit(f"expected /opt/gshell-agent/bin: prepended to PATH in env: {env_list}")
+    ll = data.get("landlock_plan", {})
+    if ll.get("mode") != "best_effort":
+        raise SystemExit(f"expected landlock_plan.mode=best_effort, got: {ll}")
+    rules = ll.get("rules", [])
+    if not any(r.get("read_only") is True for r in rules) or not any(r.get("read_only") is False for r in rules):
+        raise SystemExit(f"expected both RO and RW rules in landlock_plan: {rules}")
+    if not any(r.get("path", "").endswith("/agents/claude") and r.get("read_only") is True for r in rules):
+        raise SystemExit(f"expected RO Landlock rule for claude stage dir: {rules}")
+    for other in ("codex", "agy", "opencode"):
+        if any(f"/agents/{other}" in r.get("path", "") for r in rules):
+            raise SystemExit(f"unselected agent {other} leaked into landlock_plan: {rules}")
 PY
 echo "dry-run spec verified"
 
@@ -289,7 +365,49 @@ import sys
 json.loads(sys.argv[1])
 PY
 
-# 7. Write ephemeral smoke policy and register sandbox via JSON-RPC over control UDS.
+# 7. Verify user-scoped 0700/0600 socket & key perms + reject plaintext/forged control IPC.
+python3 - "$RUN_DIR" "$CTRL_SOCK" "${CTRL_SOCK}.key" <<'PY'
+import hashlib
+import hmac
+import os
+import socket
+import stat
+import sys
+
+run_dir, sock_path, key_path = sys.argv[1], sys.argv[2], sys.argv[3]
+assert (stat.S_IMODE(os.stat(run_dir).st_mode) & 0o077) == 0, "run_dir must be 0700"
+assert stat.S_IMODE(os.stat(sock_path).st_mode) == 0o600, "gshelld.sock must be 0600"
+assert stat.S_IMODE(os.stat(key_path).st_mode) == 0o600, "gshelld.sock.key must be 0600"
+
+# Plaintext ping must be rejected without returning pong.
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(3.0)
+    s.connect(sock_path)
+    try:
+        s.sendall(b'{"type":"ping"}\n')
+        reply = s.recv(4096)
+    except (ConnectionResetError, BrokenPipeError):
+        reply = b""
+    assert b"pong" not in reply.lower(), f"plaintext ping was accepted: {reply!r}"
+
+# Forged GSH1 ClientHello (wrong HMAC proof) must be rejected.
+nonce = b"\x11" * 32
+domain = b"gshell-control-ipc-v1"
+wrong_psk = hashlib.sha256(b"wrong-token").digest()
+proof = hmac.new(wrong_psk, domain + b"|client-hello|\x01" + nonce, hashlib.sha256).digest()
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(3.0)
+    s.connect(sock_path)
+    try:
+        s.sendall(b"GSH1\x01\x00\x00\x00" + nonce + proof)
+        resp = s.recv(64)
+    except (ConnectionResetError, BrokenPipeError):
+        resp = b""
+    assert not resp.startswith(b"GSH1"), f"forged control handshake succeeded: {resp!r}"
+print("PASS: control socket enforces 0700/0600 perms and rejects plaintext/forged IPC")
+PY
+
+# 8. Write ephemeral smoke policy and register sandbox via encrypted gshell CLI.
 cat > "$SMOKE_POLICY" <<EOF
 version: 1
 
@@ -323,46 +441,42 @@ EOF
 
 "$GSHELL_BIN" policy lint "$SMOKE_POLICY"
 
-REG_JSON="$(python3 - "$CTRL_SOCK" "$SMOKE_POLICY" "$TMP" <<'PY'
+SECRET_FILE="$TMP/sandbox.secret"
+# shellcheck disable=SC2086
+REG_JSON="$("$GSHELL_BIN" $GSHELL_SOCK_ARGS sandbox register --policy "$SMOKE_POLICY" --workdir "$TMP" --agent claude --name smoke --secret-file "$SECRET_FILE" --json)"
+
+# Confirm ps --json records the scoped agent name.
+# shellcheck disable=SC2086
+PS_AFTER_REG="$("$GSHELL_BIN" $GSHELL_SOCK_ARGS ps --json)"
+python3 - "$PS_AFTER_REG" "$REG_JSON" <<'PY'
 import json
-import socket
 import sys
 
-sock_path, policy_path, workdir = sys.argv[1], sys.argv[2], sys.argv[3]
-
-req = {
-    "type": "register_sandbox",
-    "sandbox_id": None,
-    "name": "smoke",
-    "workdir": workdir,
-    "policy_path": policy_path,
-    "listen_tcp": None,
-    "require_hmac": True,
-}
-with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-    s.settimeout(5.0)
-    s.connect(sock_path)
-    s.sendall((json.dumps(req) + "\n").encode("utf-8"))
-    buf = b""
-    while b"\n" not in buf:
-        chunk = s.recv(65536)
-        if not chunk:
-            break
-        buf += chunk
-if not buf:
-    raise SystemExit("empty response from gshelld for register_sandbox")
-resp = json.loads(buf.decode("utf-8").splitlines()[0])
-if resp.get("type") != "sandbox_registered":
-    raise SystemExit(f"unexpected response from gshelld: {resp}")
-if not (resp.get("sandbox_id") and resp.get("egress_uds") and resp.get("hmac_secret")):
-    raise SystemExit(f"incomplete sandbox_registered payload: {resp}")
-print(json.dumps(resp))
+records = json.loads(sys.argv[1])
+reg_id = json.loads(sys.argv[2])["sandbox_id"]
+match = next((r for r in records if r.get("sandbox_id") == reg_id), None)
+if not match or match.get("agent") != "claude":
+    raise SystemExit(f"expected ps --json record for {reg_id} to have agent='claude', got: {match}")
+print("PASS: ps --json reports scoped agent='claude'")
 PY
-)"
 
 SANDBOX_ID="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["sandbox_id"])' "$REG_JSON")"
 EGRESS_UDS="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["egress_uds"])' "$REG_JSON")"
-HMAC_SECRET="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["hmac_secret"])' "$REG_JSON")"
+HMAC_SECRET="$(python3 - "$SECRET_FILE" "$EGRESS_UDS" <<'PY'
+import os
+import stat
+import sys
+
+secret_file, egress_uds = sys.argv[1], sys.argv[2]
+assert stat.S_IMODE(os.stat(secret_file).st_mode) == 0o600, "secret file must be 0600"
+assert stat.S_IMODE(os.stat(egress_uds).st_mode) == 0o600, "egress.sock must be 0600"
+with open(secret_file, "r", encoding="utf-8") as fh:
+    val = fh.read().strip()
+if not val:
+    raise SystemExit("empty sandbox secret file")
+print(val)
+PY
+)"
 
 if [ -z "$SANDBOX_ID" ] || [ -z "$EGRESS_UDS" ] || [ -z "$HMAC_SECRET" ]; then
   echo "FAIL: sandbox registration returned empty fields" >&2
@@ -420,25 +534,33 @@ if [ "$bridge_ready" -ne 1 ]; then
   exit 1
 fi
 
-# 9. Exercise end-to-end CONNECT tests (allow echo, deny unlisted, block SSRF, 407 invalid HMAC).
-python3 - "$BRIDGE_PORT" "$ECHO_PORT" "$EGRESS_UDS" <<'PY'
+# 9. Exercise end-to-end encrypted CONNECT tests + plaintext/wrong-PSK rejections.
+python3 - "$BRIDGE_PORT" "$ECHO_PORT" "$EGRESS_UDS" "$SANDBOX_ID" "$HMAC_SECRET" <<'PY'
+import hashlib
+import hmac
 import socket
 import sys
+import time
 
 bridge_port = int(sys.argv[1])
 echo_port = int(sys.argv[2])
 egress_uds = sys.argv[3]
+sandbox_id = sys.argv[4]
+secret = sys.argv[5]
 
 def read_http_head(sock: socket.socket) -> str:
     buf = b""
     while b"\r\n\r\n" not in buf:
-        chunk = sock.recv(4096)
+        try:
+            chunk = sock.recv(4096)
+        except ConnectionResetError:
+            break
         if not chunk:
             break
         buf += chunk
     return buf.decode("utf-8", errors="replace")
 
-# 1) Allowed host.gshell.internal:<echo_port> through gshell-guest bridge -> 200 + echo round-trip.
+# 1) Allowed host.gshell.internal:<echo_port> through gshell-guest encrypted bridge -> 200 + echo round-trip.
 with socket.create_connection(("127.0.0.1", bridge_port), timeout=5.0) as s:
     req = f"CONNECT host.gshell.internal:{echo_port} HTTP/1.1\r\nHost: host.gshell.internal:{echo_port}\r\n\r\n"
     s.sendall(req.encode("ascii"))
@@ -451,7 +573,7 @@ with socket.create_connection(("127.0.0.1", bridge_port), timeout=5.0) as s:
     received = s.recv(len(payload))
     if received != payload:
         raise SystemExit(f"echo mismatch: expected {payload!r}, got {received!r}")
-print("PASS: allowed CONNECT host.gshell.internal echo round-trip succeeded")
+print("PASS: allowed CONNECT host.gshell.internal encrypted echo round-trip succeeded")
 
 # 2) Disallowed host evil.example.org:443 through gshell-guest bridge -> 403.
 with socket.create_connection(("127.0.0.1", bridge_port), timeout=5.0) as s:
@@ -473,7 +595,7 @@ with socket.create_connection(("127.0.0.1", bridge_port), timeout=5.0) as s:
         raise SystemExit(f"expected 403 on SSRF metadata CONNECT, got: {head!r}")
 print("PASS: SSRF metadata IP 169.254.169.254:403 rejected")
 
-# 4) Direct connection to egress_uds with invalid X-GShell-Signature -> 407.
+# 4) Plaintext CONNECT with invalid signature on egress_uds -> 407 encryption_required.
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
     s.settimeout(5.0)
     s.connect(egress_uds)
@@ -485,9 +607,49 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
     s.sendall(req.encode("ascii"))
     head = read_http_head(s)
     status_line = head.splitlines()[0] if head else ""
-    if " 407 " not in status_line:
-        raise SystemExit(f"expected 407 on invalid HMAC signature, got: {head!r}")
-print("PASS: invalid X-GShell-Signature on egress_uds rejected with 407")
+    if " 407 " not in status_line or "encryption_required" not in head:
+        raise SystemExit(f"expected 407 encryption_required on plaintext CONNECT, got: {head!r}")
+print("PASS: plaintext CONNECT with invalid signature rejected with 407 encryption_required")
+
+# 5) Plaintext CONNECT even with valid HMAC-SHA256 signature on egress_uds -> still 407 encryption_required.
+ts = int(time.time())
+bin_path = "/usr/bin/curl"
+canonical = f"{sandbox_id}\nhost.gshell.internal:{echo_port}\n{bin_path}\n{ts}".encode("utf-8")
+sig = hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(5.0)
+    s.connect(egress_uds)
+    req = (
+        f"CONNECT host.gshell.internal:{echo_port} HTTP/1.1\r\n"
+        f"Host: host.gshell.internal:{echo_port}\r\n"
+        f"X-GShell-Sandbox: {sandbox_id}\r\n"
+        f"X-GShell-Binary: {bin_path}\r\n"
+        f"X-GShell-Timestamp: {ts}\r\n"
+        f"X-GShell-Signature: {sig}\r\n\r\n"
+    )
+    s.sendall(req.encode("ascii"))
+    head = read_http_head(s)
+    status_line = head.splitlines()[0] if head else ""
+    if " 407 " not in status_line or "encryption_required" not in head:
+        raise SystemExit(f"expected 407 encryption_required on valid-HMAC plaintext CONNECT, got: {head!r}")
+print("PASS: plaintext CONNECT with valid HMAC still rejected with 407 encryption_required")
+
+# 6) GSH1 egress handshake with wrong secret -> rejected without GSH1 reply.
+nonce = b"\x22" * 32
+domain = b"gshell-egress-tunnel-v1"
+wrong_psk = hashlib.sha256(b"wrong-egress-secret").digest()
+proof = hmac.new(wrong_psk, domain + b"|client-hello|\x02" + nonce, hashlib.sha256).digest()
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(5.0)
+    s.connect(egress_uds)
+    try:
+        s.sendall(b"GSH1\x02\x00\x00\x00" + nonce + proof)
+        resp = s.recv(64)
+    except (ConnectionResetError, BrokenPipeError):
+        resp = b""
+    if resp.startswith(b"GSH1"):
+        raise SystemExit(f"wrong-PSK egress handshake unexpectedly succeeded: {resp!r}")
+print("PASS: wrong-PSK GSH1 egress handshake rejected")
 PY
 
 # 10. Check audit logs contain both allowed and denied events.
@@ -525,13 +687,19 @@ if examined < 1:
 print(f"PASS: gshell clean --all verified (examined={examined})")
 PY
 
-# 12. Stop gshelld via CLI to flush OTLP telemetry, then verify counts.
+# 12. Stop gshelld via CLI to flush OTLP telemetry and remove socket + key, then verify counts.
 # shellcheck disable=SC2086
 "$GSHELL_BIN" $GSHELL_SOCK_ARGS daemon stop
 if ! wait "$GSHELLD_PID" 2>/dev/null; then
   :
 fi
 GSHELLD_PID=""
+
+if [ -e "$CTRL_SOCK" ] || [ -e "${CTRL_SOCK}.key" ]; then
+  echo "FAIL: expected control socket and key file to be removed on shutdown" >&2
+  exit 1
+fi
+echo "PASS: control socket and .key file cleaned up on shutdown"
 
 python3 - "$OTLP_PORT" <<'PY'
 import sys

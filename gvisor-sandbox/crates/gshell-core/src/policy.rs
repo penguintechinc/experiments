@@ -3,11 +3,11 @@
 //! Deserializes `agent-policy.yaml` via the built-in YAML parser and enforces
 //! host/port rules, wildcard matching, binary identity allowlists, and runtime limits.
 
+use crate::agent::AgentKind;
 use crate::yaml::{parse_yaml, to_yaml};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
 
 /// Top-level OpenShell v1 policy manifest configuring sandbox isolation and egress.
 ///
@@ -36,6 +36,9 @@ pub struct PolicyManifest {
     /// Named egress allowlist rules keyed by rule identifier.
     #[serde(default)]
     pub network_policies: BTreeMap<String, NetworkRule>,
+    /// Named host-side credential vault routes keyed by provider identifier.
+    #[serde(default)]
+    pub credentials: BTreeMap<String, CredentialRule>,
 }
 
 impl Default for PolicyManifest {
@@ -51,6 +54,7 @@ impl Default for PolicyManifest {
             gvisor: GvisorConfig::default(),
             env: EnvPolicy::default(),
             network_policies: BTreeMap::new(),
+            credentials: BTreeMap::new(),
         }
     }
 }
@@ -114,7 +118,10 @@ pub struct GvisorConfig {
     #[serde(default = "default_overlay")]
     pub overlay: String,
     /// Enables `runsc --directfs` / `sentrydarwin --directfs` fast I/O path.
-    #[serde(default = "default_true")]
+    ///
+    /// Defaults to `false` for security-first Gofer isolation; opt in explicitly
+    /// when maximum filesystem throughput is needed.
+    #[serde(default)]
     pub directfs: bool,
     /// Permits unprivileged user-namespace mapping inside rootless sandboxes.
     #[serde(default = "default_true")]
@@ -130,13 +137,14 @@ pub struct GvisorConfig {
 impl Default for GvisorConfig {
     /// Constructs default gVisor configuration with all security checks enabled.
     ///
-    /// Defaults to `"systrap"` on Linux, `"hvf"` on macOS, and `"memory"` overlay.
+    /// Defaults to `"systrap"` on Linux, `"hvf"` on macOS, `"memory"` overlay,
+    /// and `directfs: false` (Gofer-mediated host filesystem I/O).
     fn default() -> Self {
         Self {
             linux_platform: default_linux_platform(),
             macos_platform: default_macos_platform(),
             overlay: default_overlay(),
-            directfs: true,
+            directfs: false,
             allow_userns: true,
             enforce_tls_sni: true,
             enforce_binary_identity: true,
@@ -158,9 +166,28 @@ pub struct EnvPolicy {
     pub set: BTreeMap<String, String>,
 }
 
+/// Declarative host-to-guest bind mount declared under `filesystem_policy.mounts`.
+///
+/// Allows policies to expose multiple host paths in either read-only or read-write
+/// mode alongside the active workspace and agent dot-directory.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyMount {
+    /// Host path (absolute or `~/...` relative to caller `$HOME`).
+    pub host: String,
+    /// Normalized absolute destination path inside the guest sandbox.
+    pub guest: String,
+    /// Whether the mount is exposed read-only (`true`) or read-write (`false`, default).
+    #[serde(default)]
+    pub read_only: bool,
+    /// When `true`, skip with a warning if `host` does not exist; default `false` fails loud.
+    #[serde(default)]
+    pub optional: bool,
+}
+
 /// Guest filesystem mount and masking rules.
 ///
-/// Controls workdir mounting alongside read-only, read-write, and denied paths.
+/// Controls workdir mounting, declarative multi-host-path binds, read-only root
+/// enforcement, git-hook masking, and denied paths.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FilesystemPolicy {
     /// Whether the caller's working directory is bind-mounted into the sandbox.
@@ -172,21 +199,33 @@ pub struct FilesystemPolicy {
     /// Absolute paths exposed read-write inside the guest.
     #[serde(default)]
     pub read_write: Vec<String>,
-    /// Absolute paths masked with an empty read-only `0000` tmpfs in the guest.
+    /// Absolute paths masked with an empty read-only `0000` tmpfs or `/dev/null` bind.
     #[serde(default)]
     pub deny: Vec<String>,
+    /// Declarative multi-host-path mounts exposed read-only or read-write.
+    #[serde(default)]
+    pub mounts: Vec<PolicyMount>,
+    /// When `true` (or when `gvisor.overlay == "none"`), sets OCI `root.readonly: true`.
+    #[serde(default)]
+    pub read_only_root: bool,
+    /// When `true` (default), masks `.git/hooks` and `.git-common/hooks` inside `/workspace`.
+    #[serde(default = "default_true")]
+    pub protect_git_hooks: bool,
 }
 
 impl Default for FilesystemPolicy {
-    /// Constructs a default filesystem policy with `include_workdir: true`.
+    /// Constructs a default filesystem policy with `include_workdir` and git-hook protection on.
     ///
-    /// Leaves path lists empty until populated by a manifest.
+    /// Leaves path and declarative mount lists empty until populated by a manifest.
     fn default() -> Self {
         Self {
             include_workdir: true,
             read_only: Vec::new(),
             read_write: Vec::new(),
             deny: Vec::new(),
+            mounts: Vec::new(),
+            read_only_root: false,
+            protect_git_hooks: true,
         }
     }
 }
@@ -230,6 +269,38 @@ pub struct EndpointRule {
 pub struct BinaryRule {
     /// Normalized absolute executable path inside the guest rootfs.
     pub path: String,
+}
+
+/// Host-side credential vault route binding a keychain secret to an L7 proxy path.
+///
+/// Active providers receive an opaque placeholder (`gshell-vault:<provider>`) and
+/// local proxy base URL in the guest while `gshelld` injects the real header upstream.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CredentialRule {
+    /// Account name in the host OS keychain or `keys.env` fallback file.
+    pub secret_key: String,
+    /// Upstream base URL (`https://...`, or `http://...` only when `allow_private` is `true`).
+    pub upstream_url: String,
+    /// HTTP header name injected upstream (for example `"Authorization"` or `"x-api-key"`).
+    pub inject_header: String,
+    /// Optional prefix prepended to the real secret value (for example `"Bearer "`).
+    #[serde(default)]
+    pub inject_prefix: String,
+    /// Optional guest environment variable set to the opaque vault placeholder.
+    #[serde(default)]
+    pub env_var: Option<String>,
+    /// Optional guest environment variable set to the local proxy `/vault/<provider>` base URL.
+    #[serde(default)]
+    pub base_url_env: Option<String>,
+    /// Optional normalized path suffix appended to the injected local proxy base URL.
+    #[serde(default)]
+    pub base_url_suffix: String,
+    /// Explicitly permits `http://` upstreams and non-global resolved IPs when `true`.
+    #[serde(default)]
+    pub allow_private: bool,
+    /// Optional allowlist of guest executable paths permitted to invoke this vault route.
+    #[serde(default)]
+    pub binaries: Vec<BinaryRule>,
 }
 
 /// Outcome of evaluating a proxy `CONNECT` target against a [`PolicyManifest`].
@@ -289,7 +360,9 @@ fn default_overlay() -> String {
 }
 
 /// Validates that a path is absolute, normalized, and free of `..` traversal.
-fn is_normalized_absolute_path(path: &str) -> bool {
+///
+/// Shared across policy validation, CLI mount parsing, and runtime compilation.
+pub fn is_normalized_absolute_path(path: &str) -> bool {
     if path.is_empty() || !path.starts_with('/') || path.contains("//") {
         return false;
     }
@@ -297,6 +370,129 @@ fn is_normalized_absolute_path(path: &str) -> bool {
         return false;
     }
     path.split('/').all(|seg| seg != ".." && seg != ".")
+}
+
+/// Validates a credential vault provider identifier (`[A-Za-z0-9_-]+`).
+pub(crate) fn is_valid_provider_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Validates a host keychain / `keys.env` secret key identifier (`[A-Za-z0-9_.-]+`).
+pub(crate) fn is_valid_secret_key_name(key: &str) -> bool {
+    !key.is_empty()
+        && key != "."
+        && key != ".."
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
+}
+
+/// Validates an HTTP header field name against RFC 9110 token characters.
+fn is_http_token(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Validates a POSIX environment variable identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+fn is_valid_env_var_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Parses an upstream base URL into `(scheme, host, port, base_path)`.
+///
+/// Rejects embedded credentials, queries, fragments, whitespace, and invalid ports.
+pub(crate) fn parse_upstream_url(raw: &str) -> Result<(String, String, u16, String), String> {
+    if raw.is_empty() || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("upstream_url must be non-empty without control/whitespace chars".to_string());
+    }
+    if raw.contains('?') || raw.contains('#') {
+        return Err("upstream_url must not contain query or fragment components".to_string());
+    }
+    let (scheme, rest) = if let Some(r) = raw.strip_prefix("https://") {
+        ("https".to_string(), r)
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        ("http".to_string(), r)
+    } else {
+        return Err("upstream_url must start with https:// or http://".to_string());
+    };
+    let (authority, path_part) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return Err("upstream_url must include a non-empty host".to_string());
+    }
+    if authority.contains('@') {
+        return Err("upstream_url must not embed userinfo credentials".to_string());
+    }
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let (host, port) = if let Some(ipv6_rest) = authority.strip_prefix('[') {
+        let (addr, after) = ipv6_rest
+            .split_once(']')
+            .ok_or_else(|| "invalid IPv6 literal in upstream_url".to_string())?;
+        if addr.is_empty() {
+            return Err("upstream_url IPv6 host must be non-empty".to_string());
+        }
+        let port = if after.is_empty() {
+            default_port
+        } else if let Some(p) = after.strip_prefix(':') {
+            p.parse::<u16>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| "invalid port in upstream_url".to_string())?
+        } else {
+            return Err("invalid authority suffix in upstream_url".to_string());
+        };
+        (addr.to_string(), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return Err("invalid host/port in upstream_url".to_string());
+        }
+        let port = p
+            .parse::<u16>()
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| "invalid port in upstream_url".to_string())?;
+        (h.to_string(), port)
+    } else {
+        (authority.to_string(), default_port)
+    };
+    let base_path = if path_part == "/" {
+        String::new()
+    } else {
+        path_part.trim_end_matches('/').to_string()
+    };
+    if !base_path.is_empty() && !is_normalized_absolute_path(&base_path) {
+        return Err("upstream_url base path must be normalized without '..'".to_string());
+    }
+    Ok((scheme, host, port, base_path))
 }
 
 /// Validates an endpoint host pattern including `*.domain.tld` wildcard rules.
@@ -370,6 +566,41 @@ fn canonicalize_usr_merge(path: &str) -> String {
     }
 }
 
+/// Filters binary allowlist entries to exclude other agents and add staged paths.
+fn filter_binaries_for_agent(bins: &[BinaryRule], agent: AgentKind) -> Vec<BinaryRule> {
+    if bins.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut saw_agent = false;
+    for b in bins {
+        match AgentKind::owner_of_binary_path(&b.path) {
+            None => {
+                if seen.insert(b.path.clone()) {
+                    out.push(b.clone());
+                }
+            }
+            Some(owner) if owner == agent => {
+                saw_agent = true;
+                if seen.insert(b.path.clone()) {
+                    out.push(b.clone());
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    if saw_agent {
+        for staged in agent.staged_binary_paths() {
+            let s = (*staged).to_string();
+            if seen.insert(s.clone()) {
+                out.push(BinaryRule { path: s });
+            }
+        }
+    }
+    out
+}
+
 /// Checks whether the caller binary satisfies the rule's binary allowlist.
 fn binary_matches(
     rule_binaries: &[BinaryRule],
@@ -400,13 +631,24 @@ impl PolicyManifest {
         serde_json::from_value(value).map_err(|e| format!("invalid policy schema: {e}"))
     }
 
-    /// Reads and parses a [`PolicyManifest`] from a YAML file on disk.
+    /// Reads and parses a [`PolicyManifest`] from a YAML file without extra overlays.
     ///
-    /// Fails loudly if the file cannot be read or contains invalid YAML/schema.
+    /// Resolves any `extends:` chains declared inside `path` and fails loudly if
+    /// the file cannot be read or contains invalid YAML/schema.
     pub fn from_yaml_file(path: &Path) -> Result<Self, String> {
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read policy file {}: {e}", path.display()))?;
-        Self::from_yaml_str(&raw)
+        Self::load_with_overlays(path, &[])
+    }
+
+    /// Reads `path` and merges `overlays` in order using [`crate::layering::merge_policy_values`].
+    ///
+    /// Each file may declare `extends:` parent chains.
+    pub fn load_with_overlays(path: &Path, overlays: &[PathBuf]) -> Result<Self, String> {
+        let value = crate::layering::load_layered_yaml(
+            path,
+            overlays,
+            crate::layering::merge_policy_values,
+        )?;
+        serde_json::from_value(value).map_err(|e| format!("invalid policy schema: {e}"))
     }
 
     /// Serializes this [`PolicyManifest`] into a canonical YAML string.
@@ -449,6 +691,50 @@ impl PolicyManifest {
                         "{label} path '{p}' must be a normalized absolute path without '..'"
                     ));
                 }
+            }
+        }
+
+        let mut seen_mount_guests: BTreeSet<String> = BTreeSet::new();
+        for (idx, m) in self.filesystem_policy.mounts.iter().enumerate() {
+            let host_has_ctrl = m.host.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n');
+            let host_has_prefix =
+                m.host.starts_with('/') || m.host == "~" || m.host.starts_with("~/");
+            let host_has_parent = Path::new(&m.host)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir));
+            if m.host.is_empty() || host_has_ctrl || !host_has_prefix || host_has_parent {
+                errors.push(format!(
+                    "filesystem_policy.mounts[{idx}].host '{}' must be an absolute or '~/...' path without '..' or control characters",
+                    m.host
+                ));
+            }
+            if !is_normalized_absolute_path(&m.guest) || m.guest == "/" {
+                errors.push(format!(
+                    "filesystem_policy.mounts[{idx}].guest '{}' must be a normalized absolute path other than '/'",
+                    m.guest
+                ));
+            } else if !seen_mount_guests.insert(m.guest.clone()) {
+                errors.push(format!(
+                    "filesystem_policy.mounts[{idx}].guest '{}' duplicates an earlier mount destination",
+                    m.guest
+                ));
+            }
+        }
+
+        if let Some(ref ll) = self.landlock {
+            if !matches!(
+                ll.compatibility.as_str(),
+                "" | "best_effort"
+                    | "hard_requirement"
+                    | "enforced"
+                    | "strict"
+                    | "disabled"
+                    | "off"
+            ) {
+                errors.push(format!(
+                    "invalid landlock.compatibility '{}' (expected best_effort, hard_requirement, enforced, strict, disabled, or off)",
+                    ll.compatibility
+                ));
             }
         }
 
@@ -517,11 +803,141 @@ impl PolicyManifest {
             }
         }
 
+        for (provider, rule) in &self.credentials {
+            if !is_valid_provider_name(provider) {
+                errors.push(format!(
+                    "credentials.{provider}: provider name must match [A-Za-z0-9_-]+"
+                ));
+            }
+            if !is_valid_secret_key_name(&rule.secret_key) {
+                errors.push(format!(
+                    "credentials.{provider}.secret_key '{}' must match [A-Za-z0-9_.-]+",
+                    rule.secret_key
+                ));
+            }
+            match parse_upstream_url(&rule.upstream_url) {
+                Ok((scheme, _, _, _)) => {
+                    if scheme == "http" && !rule.allow_private {
+                        errors.push(format!(
+                            "credentials.{provider}.upstream_url must use https:// unless allow_private is true"
+                        ));
+                    }
+                }
+                Err(msg) => {
+                    errors.push(format!("credentials.{provider}.upstream_url: {msg}"));
+                }
+            }
+            if !is_http_token(&rule.inject_header) {
+                errors.push(format!(
+                    "credentials.{provider}.inject_header '{}' must be a valid HTTP header token",
+                    rule.inject_header
+                ));
+            }
+            if rule
+                .inject_prefix
+                .bytes()
+                .any(|b| b == b'\r' || b == b'\n' || b == 0)
+            {
+                errors.push(format!(
+                    "credentials.{provider}.inject_prefix must not contain CR, LF, or NUL bytes"
+                ));
+            }
+            if let Some(ref ev) = rule.env_var {
+                if !is_valid_env_var_name(ev) {
+                    errors.push(format!(
+                        "credentials.{provider}.env_var '{ev}' must be a valid env var name"
+                    ));
+                }
+            }
+            if let Some(ref bev) = rule.base_url_env {
+                if !is_valid_env_var_name(bev) {
+                    errors.push(format!(
+                        "credentials.{provider}.base_url_env '{bev}' must be a valid env var name"
+                    ));
+                }
+            }
+            if !rule.base_url_suffix.is_empty()
+                && (!is_normalized_absolute_path(&rule.base_url_suffix)
+                    || rule.base_url_suffix.bytes().any(|b| b <= 0x20 || b == 0x7f))
+            {
+                errors.push(format!(
+                    "credentials.{provider}.base_url_suffix '{}' must be a normalized absolute path",
+                    rule.base_url_suffix
+                ));
+            }
+            for (idx, bin) in rule.binaries.iter().enumerate() {
+                if !is_normalized_absolute_path(&bin.path) {
+                    errors.push(format!(
+                        "credentials.{provider}.binaries[{idx}] path '{}' must be a normalized absolute path without '..'",
+                        bin.path
+                    ));
+                }
+            }
+        }
+
         if errors.is_empty() {
             Ok(warnings)
         } else {
             Err(errors)
         }
+    }
+
+    /// Returns a copy of this policy narrowed to a single active coding agent.
+    ///
+    /// Keeps only rule keys, `model_providers` hosts, and credential providers
+    /// permitted for `agent`, removes other agents' binary paths, and appends
+    /// `agent.staged_binary_paths()` when an allowlist already references `agent`.
+    pub fn scoped_for_agent(&self, agent: AgentKind) -> Self {
+        let mut scoped = self.clone();
+
+        let mut net_rules = BTreeMap::new();
+        for (key, rule) in &self.network_policies {
+            if !agent.allows_network_rule_key(key) {
+                continue;
+            }
+            let mut filtered = rule.clone();
+            if key == "model_providers" {
+                filtered
+                    .endpoints
+                    .retain(|ep| agent.allows_model_provider_host(&ep.host));
+            }
+            filtered.binaries = filter_binaries_for_agent(&rule.binaries, agent);
+            net_rules.insert(key.clone(), filtered);
+        }
+        scoped.network_policies = net_rules;
+
+        let mut cred_rules = BTreeMap::new();
+        for (provider, rule) in &self.credentials {
+            if !agent.allows_credential_provider(provider) {
+                continue;
+            }
+            let mut filtered = rule.clone();
+            filtered.binaries = filter_binaries_for_agent(&rule.binaries, agent);
+            cred_rules.insert(provider.clone(), filtered);
+        }
+        scoped.credentials = cred_rules;
+
+        scoped
+    }
+
+    /// Evaluates whether a guest binary may use the named credential vault provider.
+    ///
+    /// Returns the matching [`CredentialRule`] or a machine-readable denial reason
+    /// (`"vault_unknown_provider"` or `"vault_binary_denied"`).
+    pub fn check_credential_access(
+        &self,
+        provider: &str,
+        binary_path: Option<&str>,
+        enforce_binary: bool,
+    ) -> Result<&CredentialRule, String> {
+        let rule = self
+            .credentials
+            .get(provider)
+            .ok_or_else(|| "vault_unknown_provider".to_string())?;
+        if !binary_matches(&rule.binaries, binary_path, enforce_binary) {
+            return Err("vault_binary_denied".to_string());
+        }
+        Ok(rule)
     }
 
     /// Evaluates whether an outbound TCP `CONNECT` request is allowed by policy.
@@ -599,6 +1015,10 @@ mod tests {
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
         assert_eq!(manifest.version, 1);
         assert!(manifest.filesystem_policy.include_workdir);
+        assert!(manifest.filesystem_policy.mounts.is_empty());
+        assert!(manifest.filesystem_policy.protect_git_hooks);
+        assert!(!manifest.filesystem_policy.read_only_root);
+        assert!(!manifest.gvisor.directfs);
         assert!(manifest.network_policies.contains_key("model_providers"));
         assert!(manifest.network_policies.contains_key("github"));
 
@@ -745,9 +1165,12 @@ network_policies:
     fn test_parse_and_validate_repo_gshell_agent_policy() {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/gshell/agent-policy.yaml");
-        let manifest = PolicyManifest::from_yaml_file(&path).expect("parse gshell policy");
-        let warnings = manifest.validate().expect("validate gshell policy");
+        let manifest = PolicyManifest::from_yaml_file(&path).expect("parse minimal gshell policy");
+        let warnings = manifest.validate().expect("validate minimal gshell policy");
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert!(!manifest.network_policies.contains_key("penguintech_cloud"));
+        assert!(!manifest.network_policies.contains_key("aa_edge"));
+        assert!(manifest.filesystem_policy.mounts.is_empty());
 
         let searx = manifest.check_egress(
             "host.openshell.internal",
@@ -757,5 +1180,255 @@ network_policies:
         );
         assert!(searx.allowed);
         assert!(searx.allow_private);
+
+        assert!(manifest.credentials.contains_key("anthropic"));
+        assert!(manifest.credentials.contains_key("openai"));
+        assert!(manifest.credentials.contains_key("gemini"));
+        assert!(manifest.credentials.contains_key("github"));
+        assert!(manifest.credentials["github"].env_var.is_none());
+        assert!(manifest
+            .check_credential_access("anthropic", Some("/usr/bin/curl"), true)
+            .is_ok());
+        assert_eq!(
+            manifest
+                .check_credential_access("anthropic", Some("/usr/bin/nc"), true)
+                .expect_err("nc must be denied"),
+            "vault_binary_denied"
+        );
+        assert_eq!(
+            manifest
+                .check_credential_access("missing", Some("/usr/bin/curl"), true)
+                .expect_err("unknown must be denied"),
+            "vault_unknown_provider"
+        );
+
+        let profile_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config/gshell/profiles/penguintech/agent-policy.yaml");
+        let layered =
+            PolicyManifest::load_with_overlays(&path, &[profile_path]).expect("parse layered");
+        let layered_warnings = layered.validate().expect("validate layered policy");
+        assert!(
+            layered_warnings.is_empty(),
+            "unexpected layered warnings: {layered_warnings:?}"
+        );
+        assert!(layered.network_policies.contains_key("penguintech_cloud"));
+        assert!(layered.network_policies.contains_key("aa_edge"));
+        assert!(layered
+            .filesystem_policy
+            .mounts
+            .iter()
+            .any(|m| m.host == "~/.agents" && m.guest == "/sandbox/.agents" && m.read_only));
+    }
+
+    #[test]
+    fn test_credential_rule_validation_errors() {
+        let raw = r#"
+version: 1
+network_policies:
+  ok:
+    endpoints:
+      - host: api.example.com
+        port: 443
+credentials:
+  "bad/name":
+    secret_key: "../bad"
+    upstream_url: http://api.example.com
+    inject_header: "Bad Header"
+    inject_prefix: "Bearer\r\nEvil: 1"
+    env_var: "1INVALID"
+    base_url_env: "bad-env"
+    base_url_suffix: "../v1"
+    binaries:
+      - path: relative/bin
+"#;
+        let p = PolicyManifest::from_yaml_str(raw).expect("parse");
+        let errs = p.validate().expect_err("should fail validation");
+        assert!(errs.iter().any(|e| e.contains("provider name")));
+        assert!(errs.iter().any(|e| e.contains("secret_key")));
+        assert!(errs.iter().any(|e| e.contains("https://")));
+        assert!(errs.iter().any(|e| e.contains("inject_header")));
+        assert!(errs.iter().any(|e| e.contains("inject_prefix")));
+        assert!(errs.iter().any(|e| e.contains("env_var")));
+        assert!(errs.iter().any(|e| e.contains("base_url_env")));
+        assert!(errs.iter().any(|e| e.contains("base_url_suffix")));
+        assert!(errs.iter().any(|e| e.contains("relative/bin")));
+    }
+
+    #[test]
+    fn test_policy_mounts_roundtrip_and_validation() {
+        let raw = r#"
+version: 1
+filesystem_policy:
+  include_workdir: true
+  read_only_root: true
+  protect_git_hooks: true
+  mounts:
+    - host: ~/.agents
+      guest: /sandbox/.agents
+      read_only: true
+      optional: true
+    - host: /srv/shared data
+      guest: /mnt/shared
+      read_only: false
+landlock:
+  compatibility: hard_requirement
+network_policies:
+  ok:
+    endpoints:
+      - host: api.example.com
+        port: 443
+"#;
+        let parsed = PolicyManifest::from_yaml_str(raw).expect("parse mounts policy");
+        let warnings = parsed.validate().expect("validate mounts policy");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert!(parsed.filesystem_policy.read_only_root);
+        assert!(parsed.filesystem_policy.protect_git_hooks);
+        assert!(!parsed.gvisor.directfs);
+        assert_eq!(parsed.filesystem_policy.mounts.len(), 2);
+        assert!(parsed.filesystem_policy.mounts[0].read_only);
+        assert!(parsed.filesystem_policy.mounts[0].optional);
+        assert!(!parsed.filesystem_policy.mounts[1].read_only);
+        assert!(!parsed.filesystem_policy.mounts[1].optional);
+
+        let yaml = parsed.to_yaml_string().expect("serialize");
+        let reparsed = PolicyManifest::from_yaml_str(&yaml).expect("reparse");
+        assert_eq!(parsed, reparsed);
+
+        let bad_raw = r#"
+version: 1
+filesystem_policy:
+  mounts:
+    - host: relative/dir
+      guest: /mnt/ok
+    - host: ~/../escape
+      guest: /
+    - host: /tmp/a
+      guest: /mnt/dup
+    - host: /tmp/b
+      guest: /mnt/dup
+landlock:
+  compatibility: unknown_mode
+"#;
+        let bad = PolicyManifest::from_yaml_str(bad_raw).expect("parse bad mounts");
+        let errs = bad.validate().expect_err("must fail validation");
+        assert!(errs.iter().any(|e| e.contains("relative/dir")));
+        assert!(errs.iter().any(|e| e.contains("~/../escape")));
+        assert!(errs.iter().any(|e| e.contains("other than '/'")));
+        assert!(errs.iter().any(|e| e.contains("duplicates")));
+        assert!(errs.iter().any(|e| e.contains("unknown_mode")));
+    }
+
+    #[test]
+    fn test_scoped_for_agent_repo_policy() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/gshell/agent-policy.yaml");
+        let profile_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config/gshell/profiles/penguintech/agent-policy.yaml");
+        let manifest = PolicyManifest::load_with_overlays(&path, &[profile_path])
+            .expect("parse layered gshell policy");
+
+        let claude = manifest.scoped_for_agent(AgentKind::Claude);
+        assert!(claude.network_policies.contains_key("claude_auth"));
+        assert!(!claude.network_policies.contains_key("codex_openai"));
+        assert!(!claude.network_policies.contains_key("gemini_google"));
+        assert!(claude.credentials.contains_key("anthropic"));
+        assert!(claude.credentials.contains_key("github"));
+        assert!(!claude.credentials.contains_key("openai"));
+        assert!(!claude.credentials.contains_key("gemini"));
+        assert!(
+            claude
+                .check_egress(
+                    "api.anthropic.com",
+                    443,
+                    Some("/opt/gshell-agent/bin/claude"),
+                    true
+                )
+                .allowed
+        );
+        assert!(
+            !claude
+                .check_egress(
+                    "api.openai.com",
+                    443,
+                    Some("/opt/gshell-agent/bin/claude"),
+                    true
+                )
+                .allowed
+        );
+        assert!(
+            !claude
+                .check_egress(
+                    "generativelanguage.googleapis.com",
+                    443,
+                    Some("/opt/gshell-agent/bin/claude"),
+                    true
+                )
+                .allowed
+        );
+        assert!(
+            !claude
+                .check_egress("api.github.com", 443, Some("/usr/local/bin/codex"), true)
+                .allowed
+        );
+        assert!(
+            !claude
+                .check_egress(
+                    "api.github.com",
+                    443,
+                    Some("/opt/gshell-agent/bin/codex"),
+                    true
+                )
+                .allowed
+        );
+
+        let codex = manifest.scoped_for_agent(AgentKind::Codex);
+        assert!(codex.network_policies.contains_key("codex_openai"));
+        assert!(!codex.network_policies.contains_key("claude_auth"));
+        assert!(!codex.network_policies.contains_key("gemini_google"));
+        assert!(codex.credentials.contains_key("openai"));
+        assert!(!codex.credentials.contains_key("anthropic"));
+        assert!(!codex.credentials.contains_key("gemini"));
+
+        let agy = manifest.scoped_for_agent(AgentKind::Agy);
+        assert!(agy.network_policies.contains_key("gemini_google"));
+        assert!(!agy.network_policies.contains_key("claude_auth"));
+        assert!(!agy.network_policies.contains_key("codex_openai"));
+        assert!(agy.credentials.contains_key("gemini"));
+        assert!(!agy.credentials.contains_key("anthropic"));
+        assert!(!agy.credentials.contains_key("openai"));
+
+        let opencode = manifest.scoped_for_agent(AgentKind::Opencode);
+        assert!(!opencode.network_policies.contains_key("claude_auth"));
+        assert!(!opencode.network_policies.contains_key("codex_openai"));
+        assert!(!opencode.network_policies.contains_key("gemini_google"));
+        assert!(opencode.network_policies.contains_key("model_providers"));
+        assert!(opencode.credentials.contains_key("anthropic"));
+        assert!(opencode.credentials.contains_key("openai"));
+        assert!(opencode.credentials.contains_key("gemini"));
+        assert!(
+            opencode
+                .check_egress(
+                    "api.openai.com",
+                    443,
+                    Some("/opt/gshell-agent/bin/opencode"),
+                    true
+                )
+                .allowed
+        );
+        assert!(
+            !opencode
+                .check_egress("api.github.com", 443, Some("/usr/local/bin/claude"), true)
+                .allowed
+        );
+        assert!(
+            !opencode
+                .check_egress("api.github.com", 443, Some("/usr/local/bin/codex"), true)
+                .allowed
+        );
+        assert!(
+            !opencode
+                .check_egress("api.github.com", 443, Some("/usr/local/bin/agy"), true)
+                .allowed
+        );
     }
 }

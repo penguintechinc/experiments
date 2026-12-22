@@ -12,8 +12,12 @@ listen_addr = "127.0.0.1:17670"
 egress_proxy_addr = "127.0.0.1:17671"
 
 [gshell.daemon.auth]
-# Trusted loopback-only local development; use OIDC or mTLS for shared daemons.
-allow_unauthenticated_users = true
+# Control IPC and egress sockets are user-scoped (0700/0600 + SO_PEERCRED/getpeereid),
+# mutually authenticated with 256-bit tokens, and ChaCha20-Poly1305 encrypted.
+allow_unauthenticated_users = false
+require_peer_uid_match = true
+require_auth_token = true
+encrypt_ipc = true
 
 [gshell.drivers.gvisor]
 vcpus = 4
@@ -23,7 +27,7 @@ nofile = 65536
 linux_platform = "systrap"
 macos_platform = "hvf"
 overlay = "memory"
-directfs = true
+directfs = false
 allow_userns = true
 enable_bind_mounts = true
 allow_driver_config = true

@@ -235,6 +235,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_real_loopback_peer_attribution_linux() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");

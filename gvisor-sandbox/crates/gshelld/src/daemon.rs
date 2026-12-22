@@ -4,17 +4,24 @@
 //! bounded audit logs, background reaping, and clean signal-driven shutdown.
 
 use crate::reaper;
+use gshell_core::agent::AgentKind;
 use gshell_core::crypto::generate_capability_token;
 use gshell_core::flags::FeatureFlags;
-use gshell_core::ipc::{send_daemon_request, DaemonRequest, DaemonResponse, SandboxRecord};
+use gshell_core::ipc::{
+    default_control_key_path, send_daemon_request, DaemonRequest, DaemonResponse, SandboxRecord,
+};
+use gshell_core::peer_cred::{
+    ensure_user_scoped_dir, verify_uds_peer_same_user, write_secret_file_0600,
+};
 use gshell_core::policy::PolicyManifest;
 use gshell_core::proxy::{
     start_tcp_proxy, start_uds_proxy, AuditEvent, EgressProxyHandle, ProxySessionConfig,
 };
+use gshell_core::secure_channel::{server_handshake, ChannelPurpose, SecureWriter};
 use gshell_core::telemetry::{unix_time_secs, TelemetryHandle};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -43,7 +50,7 @@ extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
 /// or un-flushed OpenTelemetry spans.
 fn install_signal_handlers() {
     unsafe {
-        let handler = handle_shutdown_signal as libc::sighandler_t;
+        let handler = handle_shutdown_signal as *const () as libc::sighandler_t;
         libc::signal(libc::SIGINT, handler);
         libc::signal(libc::SIGTERM, handler);
     }
@@ -84,6 +91,7 @@ pub struct ManagedSandbox {
 /// telemetry handle.
 struct DaemonState {
     config: DaemonConfig,
+    control_token: String,
     sandboxes: BTreeMap<String, ManagedSandbox>,
     audit_events: Arc<Mutex<Vec<AuditEvent>>>,
     telemetry: TelemetryHandle,
@@ -170,33 +178,31 @@ fn redact_secret(secret: &str) -> String {
     format!("{prefix}****{suffix}")
 }
 
-/// Ensures `dir` exists on disk and enforces restrictive `mode` permissions.
+/// Checks for a live daemon on `socket_path` and removes stale socket/key files.
 ///
-/// Fails loudly if creation or `chmod` fails so sockets never inherit unsafe modes.
-fn ensure_secure_dir(dir: &Path, mode: u32) -> Result<(), String> {
-    fs::create_dir_all(dir)
-        .map_err(|e| format!("failed to create directory {}: {e}", dir.display()))?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(mode))
-        .map_err(|e| format!("failed to set mode {:o} on {}: {e}", mode, dir.display()))?;
-    Ok(())
-}
-
-/// Checks for a live daemon on `socket_path` and removes stale socket files.
-///
-/// Fails loudly if another `gshelld` instance responds to `Ping` on the same socket.
-fn prepare_control_socket(socket_path: &Path) -> Result<(), String> {
+/// Refuses to unlink a socket that accepts connections; cleans up only
+/// `ConnectionRefused` stale sockets left by a terminated daemon.
+fn prepare_control_socket(socket_path: &Path, key_path: &Path) -> Result<(), String> {
     if let Some(parent) = socket_path.parent() {
-        ensure_secure_dir(parent, 0o700)?;
+        ensure_user_scoped_dir(parent)?;
     }
     if socket_path.exists() {
-        match send_daemon_request(socket_path, &DaemonRequest::Ping) {
-            Ok(DaemonResponse::Pong { pid, .. }) => {
-                return Err(format!(
-                    "gshelld is already running on {} (pid {pid})",
-                    socket_path.display()
-                ));
-            }
-            _ => {
+        match UnixStream::connect(socket_path) {
+            Ok(_) => match send_daemon_request(socket_path, &DaemonRequest::Ping) {
+                Ok(DaemonResponse::Pong { pid, .. }) => {
+                    return Err(format!(
+                        "gshelld is already running on {} (pid {pid})",
+                        socket_path.display()
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "another process is listening on {} and failed authentication",
+                        socket_path.display()
+                    ));
+                }
+            },
+            Err(err) if err.kind() == ErrorKind::ConnectionRefused => {
                 tracing::warn!(
                     socket = %socket_path.display(),
                     "removing stale control socket left by dead gshelld"
@@ -207,6 +213,15 @@ fn prepare_control_socket(socket_path: &Path) -> Result<(), String> {
                         socket_path.display()
                     )
                 })?;
+                if key_path.exists() {
+                    let _ = fs::remove_file(key_path);
+                }
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed inspecting existing control socket {}: {err}",
+                    socket_path.display()
+                ));
             }
         }
     }
@@ -215,21 +230,34 @@ fn prepare_control_socket(socket_path: &Path) -> Result<(), String> {
 
 /// Runs the `gshelld` daemon until `Shutdown`, `SIGINT`, or `SIGTERM`.
 ///
-/// Initializes state directories, binds the `0600` control UDS, launches the
-/// background reaper thread, processes IPC requests, and flushes OTLP on exit.
+/// Initializes user-scoped `0700` state directories, writes the `0600` control
+/// auth key before binding the `0600` control UDS, enforces kernel peer UID +
+/// `GSHELL_ENC_V1` mutual auth/encryption, and cleans up socket and key on exit.
 pub fn run_daemon(config: DaemonConfig, telemetry: TelemetryHandle) -> Result<(), String> {
     install_signal_handlers();
-    ensure_secure_dir(&config.state_dir, 0o700)?;
-    ensure_secure_dir(&config.state_dir.join("sandboxes"), 0o700)?;
-    prepare_control_socket(&config.socket_path)?;
+    ensure_user_scoped_dir(&config.state_dir)?;
+    ensure_user_scoped_dir(&config.state_dir.join("sandboxes"))?;
+
+    let control_key_path = default_control_key_path(&config.socket_path);
+    prepare_control_socket(&config.socket_path, &control_key_path)?;
+
+    let control_token = match std::env::var("GSHELL_CONTROL_TOKEN") {
+        Ok(val) if !val.trim().is_empty() => val.trim().to_string(),
+        _ => generate_capability_token()
+            .map_err(|e| format!("failed to generate control auth token: {e}"))?,
+    };
+    write_secret_file_0600(&control_key_path, &control_token)?;
 
     let listener = UnixListener::bind(&config.socket_path).map_err(|e| {
+        let _ = fs::remove_file(&control_key_path);
         format!(
             "failed to bind control socket {}: {e}",
             config.socket_path.display()
         )
     })?;
     fs::set_permissions(&config.socket_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        let _ = fs::remove_file(&config.socket_path);
+        let _ = fs::remove_file(&control_key_path);
         format!(
             "failed to chmod control socket {}: {e}",
             config.socket_path.display()
@@ -242,6 +270,7 @@ pub fn run_daemon(config: DaemonConfig, telemetry: TelemetryHandle) -> Result<()
     let shutdown_requested = Arc::new(AtomicBool::new(false));
     let state = Arc::new(Mutex::new(DaemonState {
         config: config.clone(),
+        control_token,
         sandboxes: BTreeMap::new(),
         audit_events: Arc::new(Mutex::new(Vec::new())),
         telemetry: telemetry.clone(),
@@ -316,14 +345,18 @@ pub fn run_daemon(config: DaemonConfig, telemetry: TelemetryHandle) -> Result<()
     if config.socket_path.exists() {
         let _ = fs::remove_file(&config.socket_path);
     }
+    if control_key_path.exists() {
+        let _ = fs::remove_file(&control_key_path);
+    }
     telemetry.flush_otlp();
     tracing::info!("gshelld shutdown complete");
     Ok(())
 }
 
-/// Reads one JSON [`DaemonRequest`] from `stream`, dispatches it, and writes [`DaemonResponse`].
+/// Verifies peer UID, completes the `GSHELL_ENC_V1` handshake, and serves one IPC request.
 ///
-/// Enforces bounded line reads and flushes/shuts down the write half cleanly.
+/// Rejects foreign UIDs, unencrypted plaintext callers, and wrong tokens before
+/// parsing any request JSON, and writes encrypted responses with authenticated EOF.
 fn handle_ipc_connection(
     stream: UnixStream,
     state: &Arc<Mutex<DaemonState>>,
@@ -332,14 +365,39 @@ fn handle_ipc_connection(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
-    let mut writer = stream
+    let peer = verify_uds_peer_same_user(&stream).map_err(|err| {
+        tracing::warn!(error = %err, "rejected control IPC peer UID mismatch");
+        err
+    })?;
+
+    let control_token = match state.lock() {
+        Ok(g) => g.control_token.clone(),
+        Err(_) => return Err("daemon state lock poisoned".to_string()),
+    };
+
+    let writer_sock = stream
         .try_clone()
         .map_err(|e| format!("failed cloning control stream: {e}"))?;
-    let mut reader = BufReader::new(stream);
+    let (secure_reader, mut secure_writer) =
+        server_handshake(stream, writer_sock, &control_token, ChannelPurpose::Control).map_err(
+            |err| {
+                tracing::warn!(
+                    peer_uid = peer.uid,
+                    peer_pid = ?peer.pid,
+                    error = %err,
+                    "rejected unauthenticated control IPC handshake"
+                );
+                format!("control IPC handshake failed: {err}")
+            },
+        )?;
+
+    let mut reader = BufReader::new(secure_reader);
     let mut line = String::new();
     let n = reader
+        .by_ref()
+        .take((MAX_IPC_LINE_BYTES + 1) as u64)
         .read_line(&mut line)
-        .map_err(|e| format!("failed reading IPC request: {e}"))?;
+        .map_err(|e| format!("failed reading encrypted IPC request: {e}"))?;
     if n == 0 {
         return Err("empty IPC request".to_string());
     }
@@ -347,7 +405,7 @@ fn handle_ipc_connection(
         let err_resp = DaemonResponse::Error {
             message: "IPC request exceeded 1 MiB limit".to_string(),
         };
-        let _ = write_ipc_response(&mut writer, &err_resp);
+        let _ = write_ipc_response(&mut secure_writer, &err_resp);
         return Err("IPC request too large".to_string());
     }
 
@@ -357,28 +415,31 @@ fn handle_ipc_connection(
             let err_resp = DaemonResponse::Error {
                 message: format!("invalid IPC request JSON: {err}"),
             };
-            let _ = write_ipc_response(&mut writer, &err_resp);
+            let _ = write_ipc_response(&mut secure_writer, &err_resp);
             return Err(format!("invalid IPC request JSON: {err}"));
         }
     };
 
     let resp = dispatch_request(req, state);
-    write_ipc_response(&mut writer, &resp)?;
-    let _ = writer.shutdown(Shutdown::Write);
+    write_ipc_response(&mut secure_writer, &resp)?;
+    let _ = secure_writer.inner_mut().shutdown(Shutdown::Write);
     Ok(())
 }
 
-/// Serializes `resp` as a newline-terminated JSON line onto `writer`.
+/// Serializes `resp` as a newline-terminated encrypted JSON frame with authenticated EOF.
 ///
-/// Ensures clients reading either a single line or until EOF receive complete JSON.
-fn write_ipc_response(writer: &mut UnixStream, resp: &DaemonResponse) -> Result<(), String> {
+/// Ensures clients verify the complete response before acting on daemon state.
+fn write_ipc_response(
+    writer: &mut SecureWriter<UnixStream>,
+    resp: &DaemonResponse,
+) -> Result<(), String> {
     let encoded =
         serde_json::to_string(resp).map_err(|e| format!("failed serializing IPC response: {e}"))?;
     writer
         .write_all(encoded.as_bytes())
         .and_then(|_| writer.write_all(b"\n"))
-        .and_then(|_| writer.flush())
-        .map_err(|e| format!("failed writing IPC response: {e}"))
+        .and_then(|_| writer.finish())
+        .map_err(|e| format!("failed writing encrypted IPC response: {e}"))
 }
 
 /// Executes one [`DaemonRequest`] against the synchronized [`DaemonState`].
@@ -409,6 +470,8 @@ fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -> Daem
             policy_path,
             listen_tcp,
             require_hmac,
+            agent,
+            policy_overlays,
         } => register_sandbox(
             &mut guard,
             sandbox_id,
@@ -417,6 +480,8 @@ fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -> Daem
             policy_path,
             listen_tcp,
             require_hmac,
+            agent,
+            policy_overlays,
         ),
         DaemonRequest::UpdateSandboxPid { sandbox_id, pid } => {
             let Some(entry) = guard.sandboxes.get_mut(&sandbox_id) else {
@@ -552,6 +617,7 @@ fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -> Daem
 ///
 /// Allocates a CSPRNG `gs-<12-hex>` ID if omitted and a 256-bit `hmac_secret`,
 /// then persists the redacted `SandboxRecord`.
+#[allow(clippy::too_many_arguments)]
 fn register_sandbox(
     guard: &mut DaemonState,
     requested_id: Option<String>,
@@ -560,9 +626,12 @@ fn register_sandbox(
     policy_path: String,
     listen_tcp: Option<String>,
     require_hmac: bool,
+    agent: Option<AgentKind>,
+    policy_overlays: Vec<String>,
 ) -> DaemonResponse {
     let policy_file = Path::new(&policy_path);
-    let policy = match PolicyManifest::from_yaml_file(policy_file) {
+    let overlay_paths: Vec<PathBuf> = policy_overlays.iter().map(PathBuf::from).collect();
+    let policy = match PolicyManifest::load_with_overlays(policy_file, &overlay_paths) {
         Ok(p) => p,
         Err(err) => {
             return DaemonResponse::Error {
@@ -575,6 +644,10 @@ fn register_sandbox(
             message: format!("invalid policy {policy_path}: {}", errs.join("; ")),
         };
     }
+    let effective_policy = match agent {
+        Some(a) => policy.scoped_for_agent(a),
+        None => policy,
+    };
 
     let sandbox_id = match requested_id.filter(|s| !s.trim().is_empty()) {
         Some(id) => {
@@ -608,13 +681,13 @@ fn register_sandbox(
     };
 
     let socket_dir = guard.config.state_dir.join("sandboxes").join(&sandbox_id);
-    if let Err(err) = ensure_secure_dir(&socket_dir, 0o700) {
+    if let Err(err) = ensure_user_scoped_dir(&socket_dir) {
         return DaemonResponse::Error { message: err };
     }
 
     let proxy_cfg = ProxySessionConfig {
         sandbox_id: sandbox_id.clone(),
-        policy: Arc::new(policy),
+        policy: Arc::new(effective_policy),
         hmac_secret: hmac_secret.clone(),
         require_hmac,
         flags: guard.flags.clone(),
@@ -678,6 +751,7 @@ fn register_sandbox(
         created_at_secs: now,
         last_activity_secs: now,
         status: "running".to_string(),
+        agent: agent.map(|a| a.as_str().to_string()),
     };
 
     guard.sandboxes.insert(

@@ -265,15 +265,393 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Generates a 256-bit CSPRNG byte array from `/dev/urandom`.
+///
+/// Used for per-connection handshake nonces and capability token derivation.
+pub fn random_bytes_32() -> io::Result<[u8; 32]> {
+    let mut file = File::open("/dev/urandom")?;
+    let mut buf = [0u8; 32];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
 /// Generates a 256-bit CSPRNG capability token from `/dev/urandom`.
 ///
 /// Returns 64 lowercase hexadecimal characters suitable for per-sandbox HMAC
 /// authentication between `gshell-guest` and `gshelld`.
 pub fn generate_capability_token() -> io::Result<String> {
-    let mut file = File::open("/dev/urandom")?;
-    let mut buf = [0u8; 32];
-    file.read_exact(&mut buf)?;
-    Ok(hex_encode(&buf))
+    Ok(hex_encode(&random_bytes_32()?))
+}
+
+/// Decodes a 64-character hexadecimal string into a 32-byte key buffer.
+///
+/// Returns `None` if the input length is not 64 or contains non-hex characters.
+pub fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+/// Parses one ASCII hex digit into its 4-bit numeric value.
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Normalizes a shared secret string into a 32-byte pre-shared key.
+///
+/// Decodes 64-char hex capability tokens directly; hashes arbitrary passphrases
+/// with SHA-256 so all keys entering HKDF/HMAC have uniform 256-bit width.
+pub fn derive_psk_bytes(secret: &str) -> [u8; 32] {
+    hex_decode_32(secret).unwrap_or_else(|| sha256(secret.as_bytes()))
+}
+
+/// Computes RFC 5869 `HKDF-Extract(salt, ikm)` using HMAC-SHA256.
+///
+/// Substitutes a 32-byte zero salt when `salt` is empty per Section 2.2.
+pub fn hkdf_sha256_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
+    let zero_salt = [0u8; 32];
+    let key = if salt.is_empty() { &zero_salt } else { salt };
+    hmac_sha256(key, ikm)
+}
+
+/// Computes RFC 5869 `HKDF-Expand(prk, info, out_len)` using HMAC-SHA256.
+///
+/// Rejects output lengths exceeding `255 * 32` bytes per Section 2.3.
+pub fn hkdf_sha256_expand(prk: &[u8; 32], info: &[u8], out_len: usize) -> Result<Vec<u8>, String> {
+    const HASH_LEN: usize = 32;
+    if out_len > 255 * HASH_LEN {
+        return Err(format!("HKDF output length {out_len} exceeds 8160 bytes"));
+    }
+    let blocks = (out_len + HASH_LEN - 1) / HASH_LEN;
+    let mut okm = Vec::with_capacity(blocks * HASH_LEN);
+    let mut prev: Vec<u8> = Vec::new();
+    for counter in 1..=blocks {
+        let mut msg = Vec::with_capacity(prev.len() + info.len() + 1);
+        msg.extend_from_slice(&prev);
+        msg.extend_from_slice(info);
+        msg.push(counter as u8);
+        let t = hmac_sha256(prk, &msg);
+        okm.extend_from_slice(&t);
+        prev = t.to_vec();
+    }
+    okm.truncate(out_len);
+    Ok(okm)
+}
+
+/// Performs one RFC 8439 ChaCha20 quarter round on `state[a, b, c, d]`.
+fn quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    state[a] = state[a].wrapping_add(state[b]);
+    state[d] ^= state[a];
+    state[d] = state[d].rotate_left(16);
+
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] ^= state[c];
+    state[b] = state[b].rotate_left(12);
+
+    state[a] = state[a].wrapping_add(state[b]);
+    state[d] ^= state[a];
+    state[d] = state[d].rotate_left(8);
+
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] ^= state[c];
+    state[b] = state[b].rotate_left(7);
+}
+
+/// Generates one 64-byte RFC 8439 Section 2.3 ChaCha20 keystream block.
+///
+/// Combines the 256-bit key, 32-bit block counter, and 96-bit nonce through
+/// 20 rounds (10 column/diagonal double-rounds).
+pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+    let mut initial = [0u32; 16];
+    initial[0] = 0x6170_7865;
+    initial[1] = 0x3320_646e;
+    initial[2] = 0x7962_2d32;
+    initial[3] = 0x6b20_6574;
+    for i in 0..8 {
+        initial[4 + i] =
+            u32::from_le_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
+    }
+    initial[12] = counter;
+    for i in 0..3 {
+        initial[13 + i] = u32::from_le_bytes([
+            nonce[i * 4],
+            nonce[i * 4 + 1],
+            nonce[i * 4 + 2],
+            nonce[i * 4 + 3],
+        ]);
+    }
+
+    let mut working = initial;
+    for _ in 0..10 {
+        quarter_round(&mut working, 0, 4, 8, 12);
+        quarter_round(&mut working, 1, 5, 9, 13);
+        quarter_round(&mut working, 2, 6, 10, 14);
+        quarter_round(&mut working, 3, 7, 11, 15);
+        quarter_round(&mut working, 0, 5, 10, 15);
+        quarter_round(&mut working, 1, 6, 11, 12);
+        quarter_round(&mut working, 2, 7, 8, 13);
+        quarter_round(&mut working, 3, 4, 9, 14);
+    }
+
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        let word = working[i].wrapping_add(initial[i]);
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+/// Applies the RFC 8439 Section 2.4 ChaCha20 stream cipher in place.
+///
+/// XORs `data` with consecutive 64-byte blocks starting at `initial_counter`.
+pub fn chacha20_xor(key: &[u8; 32], initial_counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
+    let mut counter = initial_counter;
+    for chunk in data.chunks_mut(64) {
+        let stream = chacha20_block(key, counter, nonce);
+        for (dst, &ks) in chunk.iter_mut().zip(stream.iter()) {
+            *dst ^= ks;
+        }
+        counter = counter.wrapping_add(1);
+    }
+}
+
+/// Computes an RFC 8439 Section 2.5 Poly1305 authenticator tag in constant time.
+///
+/// Uses a 5x 26-bit limb radix representation modulo `2^130 - 5` with no
+/// secret-dependent branches.
+pub fn poly1305_mac(otk: &[u8; 32], msg: &[u8]) -> [u8; 16] {
+    let mut r_bytes = [0u8; 16];
+    r_bytes.copy_from_slice(&otk[0..16]);
+    r_bytes[3] &= 15;
+    r_bytes[7] &= 15;
+    r_bytes[11] &= 15;
+    r_bytes[15] &= 15;
+    r_bytes[4] &= 252;
+    r_bytes[8] &= 252;
+    r_bytes[12] &= 252;
+
+    let r0 =
+        (u32::from_le_bytes([r_bytes[0], r_bytes[1], r_bytes[2], r_bytes[3]]) & 0x3ff_ffff) as u128;
+    let r1 = ((u32::from_le_bytes([r_bytes[3], r_bytes[4], r_bytes[5], r_bytes[6]]) >> 2)
+        & 0x3ff_ffff) as u128;
+    let r2 = ((u32::from_le_bytes([r_bytes[6], r_bytes[7], r_bytes[8], r_bytes[9]]) >> 4)
+        & 0x3ff_ffff) as u128;
+    let r3 = ((u32::from_le_bytes([r_bytes[9], r_bytes[10], r_bytes[11], r_bytes[12]]) >> 6)
+        & 0x3ff_ffff) as u128;
+    let r4 = ((u32::from_le_bytes([r_bytes[12], r_bytes[13], r_bytes[14], r_bytes[15]]) >> 8)
+        & 0x3ff_ffff) as u128;
+
+    let s1 = r1 * 5;
+    let s2 = r2 * 5;
+    let s3 = r3 * 5;
+    let s4 = r4 * 5;
+
+    let mut h0: u64 = 0;
+    let mut h1: u64 = 0;
+    let mut h2: u64 = 0;
+    let mut h3: u64 = 0;
+    let mut h4: u64 = 0;
+
+    for chunk in msg.chunks(16) {
+        let mut block = [0u8; 16];
+        block[..chunk.len()].copy_from_slice(chunk);
+        let hibit: u32 = if chunk.len() == 16 {
+            1 << 24
+        } else {
+            block[chunk.len()] = 1;
+            0
+        };
+
+        h0 += (u32::from_le_bytes([block[0], block[1], block[2], block[3]]) & 0x3ff_ffff) as u64;
+        h1 += ((u32::from_le_bytes([block[3], block[4], block[5], block[6]]) >> 2) & 0x3ff_ffff)
+            as u64;
+        h2 += ((u32::from_le_bytes([block[6], block[7], block[8], block[9]]) >> 4) & 0x3ff_ffff)
+            as u64;
+        h3 += ((u32::from_le_bytes([block[9], block[10], block[11], block[12]]) >> 6) & 0x3ff_ffff)
+            as u64;
+        h4 += ((u32::from_le_bytes([block[12], block[13], block[14], block[15]]) >> 8) | hibit)
+            as u64;
+
+        let d0 = (h0 as u128) * r0
+            + (h1 as u128) * s4
+            + (h2 as u128) * s3
+            + (h3 as u128) * s2
+            + (h4 as u128) * s1;
+        let mut d1 = (h0 as u128) * r1
+            + (h1 as u128) * r0
+            + (h2 as u128) * s4
+            + (h3 as u128) * s3
+            + (h4 as u128) * s2;
+        let mut d2 = (h0 as u128) * r2
+            + (h1 as u128) * r1
+            + (h2 as u128) * r0
+            + (h3 as u128) * s4
+            + (h4 as u128) * s3;
+        let mut d3 = (h0 as u128) * r3
+            + (h1 as u128) * r2
+            + (h2 as u128) * r1
+            + (h3 as u128) * r0
+            + (h4 as u128) * s4;
+        let mut d4 = (h0 as u128) * r4
+            + (h1 as u128) * r3
+            + (h2 as u128) * r2
+            + (h3 as u128) * r1
+            + (h4 as u128) * r0;
+
+        let mut c = (d0 >> 26) as u64;
+        h0 = (d0 & 0x3ff_ffff) as u64;
+        d1 += c as u128;
+        c = (d1 >> 26) as u64;
+        h1 = (d1 & 0x3ff_ffff) as u64;
+        d2 += c as u128;
+        c = (d2 >> 26) as u64;
+        h2 = (d2 & 0x3ff_ffff) as u64;
+        d3 += c as u128;
+        c = (d3 >> 26) as u64;
+        h3 = (d3 & 0x3ff_ffff) as u64;
+        d4 += c as u128;
+        c = (d4 >> 26) as u64;
+        h4 = (d4 & 0x3ff_ffff) as u64;
+        h0 += c * 5;
+        c = h0 >> 26;
+        h0 &= 0x3ff_ffff;
+        h1 += c;
+    }
+
+    let mut c = h1 >> 26;
+    h1 &= 0x3ff_ffff;
+    h2 += c;
+    c = h2 >> 26;
+    h2 &= 0x3ff_ffff;
+    h3 += c;
+    c = h3 >> 26;
+    h3 &= 0x3ff_ffff;
+    h4 += c;
+    c = h4 >> 26;
+    h4 &= 0x3ff_ffff;
+    h0 += c * 5;
+    c = h0 >> 26;
+    h0 &= 0x3ff_ffff;
+    h1 += c;
+
+    let mut g0 = h0.wrapping_add(5);
+    c = g0 >> 26;
+    g0 &= 0x3ff_ffff;
+    let mut g1 = h1.wrapping_add(c);
+    c = g1 >> 26;
+    g1 &= 0x3ff_ffff;
+    let mut g2 = h2.wrapping_add(c);
+    c = g2 >> 26;
+    g2 &= 0x3ff_ffff;
+    let mut g3 = h3.wrapping_add(c);
+    c = g3 >> 26;
+    g3 &= 0x3ff_ffff;
+    let mut g4 = h4.wrapping_add(c).wrapping_sub(1 << 26);
+
+    let mut mask = (g4 >> 63).wrapping_sub(1);
+    g0 &= mask;
+    g1 &= mask;
+    g2 &= mask;
+    g3 &= mask;
+    g4 &= mask;
+    mask = !mask;
+    h0 = (h0 & mask) | g0;
+    h1 = (h1 & mask) | g1;
+    h2 = (h2 & mask) | g2;
+    h3 = (h3 & mask) | g3;
+    h4 = (h4 & mask) | g4;
+
+    let w0 = (h0 | (h1 << 26)) & 0xffff_ffff;
+    let w1 = ((h1 >> 6) | (h2 << 20)) & 0xffff_ffff;
+    let w2 = ((h2 >> 12) | (h3 << 14)) & 0xffff_ffff;
+    let w3 = ((h3 >> 18) | (h4 << 8)) & 0xffff_ffff;
+
+    let s0 = u32::from_le_bytes([otk[16], otk[17], otk[18], otk[19]]) as u64;
+    let s1_w = u32::from_le_bytes([otk[20], otk[21], otk[22], otk[23]]) as u64;
+    let s2_w = u32::from_le_bytes([otk[24], otk[25], otk[26], otk[27]]) as u64;
+    let s3_w = u32::from_le_bytes([otk[28], otk[29], otk[30], otk[31]]) as u64;
+
+    let mut out = [0u8; 16];
+    let mut f = w0 + s0;
+    out[0..4].copy_from_slice(&(f as u32).to_le_bytes());
+    f = (f >> 32) + w1 + s1_w;
+    out[4..8].copy_from_slice(&(f as u32).to_le_bytes());
+    f = (f >> 32) + w2 + s2_w;
+    out[8..12].copy_from_slice(&(f as u32).to_le_bytes());
+    f = (f >> 32) + w3 + s3_w;
+    out[12..16].copy_from_slice(&(f as u32).to_le_bytes());
+    out
+}
+
+/// Computes the RFC 8439 Section 2.8 Poly1305 input buffer for AEAD framing.
+fn poly1305_aead_tag(otk: &[u8; 32], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
+    let aad_pad = (16 - (aad.len() % 16)) % 16;
+    let ct_pad = (16 - (ciphertext.len() % 16)) % 16;
+    let mut mac_input = Vec::with_capacity(aad.len() + aad_pad + ciphertext.len() + ct_pad + 16);
+    mac_input.extend_from_slice(aad);
+    mac_input.resize(mac_input.len() + aad_pad, 0);
+    mac_input.extend_from_slice(ciphertext);
+    mac_input.resize(mac_input.len() + ct_pad, 0);
+    mac_input.extend_from_slice(&(aad.len() as u64).to_le_bytes());
+    mac_input.extend_from_slice(&(ciphertext.len() as u64).to_le_bytes());
+    poly1305_mac(otk, &mac_input)
+}
+
+/// Encrypts and authenticates `plaintext` using RFC 8439 `AEAD_CHACHA20_POLY1305`.
+///
+/// Derives the one-time Poly1305 key from counter `0`, encrypts with counter `1`,
+/// and returns `(ciphertext, tag)`.
+pub fn chacha20_poly1305_seal(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> (Vec<u8>, [u8; 16]) {
+    let otk_block = chacha20_block(key, 0, nonce);
+    let mut otk = [0u8; 32];
+    otk.copy_from_slice(&otk_block[..32]);
+
+    let mut ciphertext = plaintext.to_vec();
+    chacha20_xor(key, 1, nonce, &mut ciphertext);
+    let tag = poly1305_aead_tag(&otk, aad, &ciphertext);
+    (ciphertext, tag)
+}
+
+/// Authenticates and decrypts `ciphertext` using RFC 8439 `AEAD_CHACHA20_POLY1305`.
+///
+/// Verifies the Poly1305 tag in constant time before decrypting so unauthenticated
+/// plaintext is never released.
+pub fn chacha20_poly1305_open(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ciphertext: &[u8],
+    tag: &[u8; 16],
+) -> Result<Vec<u8>, String> {
+    let otk_block = chacha20_block(key, 0, nonce);
+    let mut otk = [0u8; 32];
+    otk.copy_from_slice(&otk_block[..32]);
+
+    let expected = poly1305_aead_tag(&otk, aad, ciphertext);
+    if !constant_time_eq(&expected, tag) {
+        return Err("AEAD authentication tag mismatch".to_string());
+    }
+    let mut plaintext = ciphertext.to_vec();
+    chacha20_xor(key, 1, nonce, &mut plaintext);
+    Ok(plaintext)
 }
 
 #[cfg(test)]
@@ -363,5 +741,100 @@ mod tests {
             digest,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    fn decode_hex_vec(hex: &str) -> Vec<u8> {
+        let b = hex.as_bytes();
+        let mut out = Vec::with_capacity(b.len() / 2);
+        for i in (0..b.len()).step_by(2) {
+            let hi = hex_nibble(b[i]).expect("hi");
+            let lo = hex_nibble(b[i + 1]).expect("lo");
+            out.push((hi << 4) | lo);
+        }
+        out
+    }
+
+    #[test]
+    fn test_hkdf_sha256_rfc5869_vector() {
+        let ikm = [0x0bu8; 22];
+        let salt = decode_hex_vec("000102030405060708090a0b0c");
+        let info = decode_hex_vec("f0f1f2f3f4f5f6f7f8f9");
+        let prk = hkdf_sha256_extract(&salt, &ikm);
+        assert_eq!(
+            hex_encode(&prk),
+            "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+        );
+        let okm = hkdf_sha256_expand(&prk, &info, 42).expect("expand");
+        assert_eq!(
+            hex_encode(&okm),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        );
+        assert!(hkdf_sha256_expand(&prk, &info, 255 * 32 + 1).is_err());
+    }
+
+    #[test]
+    fn test_chacha20_poly1305_rfc8439_vectors_and_tamper() {
+        // RFC 8439 Section 2.3.2 block function vector.
+        let key_vec =
+            decode_hex_vec("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&key_vec);
+        let nonce_vec = decode_hex_vec("000000090000004a00000000");
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&nonce_vec);
+        let block = chacha20_block(&key, 1, &nonce);
+        assert_eq!(hex_encode(&block[..16]), "10f1e7e4d13b5915500fdd1fa32071c4");
+        assert_eq!(hex_encode(&block[56..64]), "cbd083e8a2503c4e");
+
+        // RFC 8439 Section 2.4.2 encryption vector (Sunscreen).
+        let nonce2_vec = decode_hex_vec("000000000000004a00000000");
+        let mut nonce2 = [0u8; 12];
+        nonce2.copy_from_slice(&nonce2_vec);
+        let pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let mut ct2 = pt.to_vec();
+        chacha20_xor(&key, 1, &nonce2, &mut ct2);
+        assert_eq!(hex_encode(&ct2[..16]), "6e2e359a2568f98041ba0728dd0d6981");
+
+        // RFC 8439 Section 2.5.2 Poly1305 vector.
+        let poly_key_vec =
+            decode_hex_vec("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b");
+        let mut poly_key = [0u8; 32];
+        poly_key.copy_from_slice(&poly_key_vec);
+        let mac = poly1305_mac(&poly_key, b"Cryptographic Forum Research Group");
+        assert_eq!(hex_encode(&mac), "a8061dc1305136c6c22b8baf0c0127a9");
+
+        // RFC 8439 Section 2.8.2 AEAD vector.
+        let aead_key_vec =
+            decode_hex_vec("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+        let mut aead_key = [0u8; 32];
+        aead_key.copy_from_slice(&aead_key_vec);
+        let aead_nonce_vec = decode_hex_vec("070000004041424344454647");
+        let mut aead_nonce = [0u8; 12];
+        aead_nonce.copy_from_slice(&aead_nonce_vec);
+        let aad = decode_hex_vec("50515253c0c1c2c3c4c5c6c7");
+        let (ct, tag) = chacha20_poly1305_seal(&aead_key, &aead_nonce, &aad, pt);
+        assert_eq!(hex_encode(&tag), "1ae10b594f09e26a7e902ecbd0600691");
+        let opened = chacha20_poly1305_open(&aead_key, &aead_nonce, &aad, &ct, &tag)
+            .expect("open valid AEAD");
+        assert_eq!(opened.as_slice(), pt.as_slice());
+
+        // Tampering with ciphertext, tag, or AAD must fail loudly.
+        let mut bad_ct = ct.clone();
+        bad_ct[0] ^= 0x01;
+        assert!(chacha20_poly1305_open(&aead_key, &aead_nonce, &aad, &bad_ct, &tag).is_err());
+        let mut bad_tag = tag;
+        bad_tag[15] ^= 0x80;
+        assert!(chacha20_poly1305_open(&aead_key, &aead_nonce, &aad, &ct, &bad_tag).is_err());
+        let mut bad_aad = aad.clone();
+        bad_aad[0] ^= 0xff;
+        assert!(chacha20_poly1305_open(&aead_key, &aead_nonce, &bad_aad, &ct, &tag).is_err());
+    }
+
+    #[test]
+    fn test_derive_psk_bytes() {
+        let tok = generate_capability_token().expect("tok");
+        let raw = hex_decode_32(&tok).expect("decode 64-hex");
+        assert_eq!(derive_psk_bytes(&tok), raw);
+        assert_eq!(derive_psk_bytes("passphrase"), sha256(b"passphrase"));
     }
 }
