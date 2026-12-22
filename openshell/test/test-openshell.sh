@@ -91,11 +91,17 @@ fi
 # 9. Default policy & keychain helper installation (and no-overwrite guarantee).
 REPO_ROOT="$(cd "$HERE/.." && pwd)"
 install_default_config "$REPO_ROOT" "$TMP/cfg" "$TMP/bin_cfg" 0 0 >/dev/null 2>&1
-if [ -f "$TMP/cfg/agent-policy.yaml" ] && [ -f "$TMP/cfg/gateway.toml" ] && [ -x "$TMP/bin_cfg/openshell-keychain-env" ] \
-  && [ -x "$TMP/bin_cfg/openshell-wrap-claude" ] && [ -x "$TMP/bin_cfg/openshell-wrap-codex" ] && [ -x "$TMP/bin_cfg/openshell-wrap-agy" ]; then
+if [ -f "$TMP/cfg/agent-policy.yaml" ] && [ -f "$TMP/cfg/gateway.toml" ] && [ -f "$TMP/cfg/buildkitd.toml" ] \
+  && [ -x "$TMP/bin_cfg/openshell-keychain-env" ] && [ -x "$TMP/bin_cfg/openshell-buildkitd" ] \
+  && [ -x "$TMP/bin_cfg/openshell-wrap-claude" ] && [ -x "$TMP/bin_cfg/openshell-wrap-codex" ] && [ -x "$TMP/bin_cfg/openshell-wrap-agy" ] && [ -x "$TMP/bin_cfg/openshell-wrap-opencode" ] \
+  && grep -q -- '--env "HOME=/sandbox"' "$TMP/bin_cfg/openshell-wrap-claude" \
+  && grep -q -- '--env "HOME=/sandbox"' "$TMP/bin_cfg/openshell-wrap-codex" \
+  && grep -q -- '--env "HOME=/sandbox"' "$TMP/bin_cfg/openshell-wrap-agy" \
+  && grep -q -- '--env "HOME=/sandbox"' "$TMP/bin_cfg/openshell-wrap-opencode" \
+  && grep -qF -- '--env "SANDBOX_WORKDIR=${_pwd}"' "$TMP/bin_cfg/openshell-wrap-agy"; then
   pass
 else
-  fail "default configs, keychain helper, or agent wrappers not installed"
+  fail "default configs, keychain helper, buildkit launcher, or agent wrappers not installed"
 fi
 if grep -q '\*.penguintech.cloud' "$TMP/cfg/agent-policy.yaml" \
   && grep -q 'filesystem_policy:' "$TMP/cfg/agent-policy.yaml" \
@@ -108,13 +114,55 @@ else
   fail "agent-policy.yaml missing required defaults"
 fi
 
-# Existing policy must not be overwritten when force=0.
+if awk '/^  kubernetes:/{f=1} /^  [a-z_]+:/ && !/^  kubernetes:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '\*.k8s.ondigitalocean.com' \
+  && awk '/^  kubernetes:/{f=1} /^  [a-z_]+:/ && !/^  kubernetes:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '192\.168\.8\.41' \
+  && awk '/^  kubernetes:/{f=1} /^  [a-z_]+:/ && !/^  kubernetes:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '/usr/local/bin/kubectl' \
+  && awk '/^  kubernetes:/{f=1} /^  [a-z_]+:/ && !/^  kubernetes:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '/usr/local/bin/helm' \
+  && awk '/^  digitalocean:/{f=1} /^  [a-z_]+:/ && !/^  digitalocean:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q 'api.digitalocean.com' \
+  && awk '/^  digitalocean:/{f=1} /^  [a-z_]+:/ && !/^  digitalocean:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '/usr/local/bin/doctl' \
+  && awk '/^  github:/{f=1} /^  [a-z_]+:/ && !/^  github:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q 'ghcr.io' \
+  && awk '/^  github:/{f=1} /^  [a-z_]+:/ && !/^  github:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '/usr/local/bin/helm'; then
+  pass
+else
+  fail "agent-policy.yaml missing kubernetes, digitalocean, or github helm policy entries"
+fi
+
+# Existing policy and buildkitd.toml must not be overwritten when force=0.
 echo "# custom-user-edit" >> "$TMP/cfg/agent-policy.yaml"
+echo "# custom-bk-edit" >> "$TMP/cfg/buildkitd.toml"
 install_default_config "$REPO_ROOT" "$TMP/cfg" "$TMP/bin_cfg" 0 0 >/dev/null 2>&1
 if grep -q '# custom-user-edit' "$TMP/cfg/agent-policy.yaml"; then
   pass
 else
   fail "existing agent-policy.yaml was overwritten without --force-config"
+fi
+if grep -q '# custom-bk-edit' "$TMP/cfg/buildkitd.toml"; then
+  pass
+else
+  fail "existing buildkitd.toml was overwritten without --force-config"
+fi
+
+if awk '/^  buildkit:/{f=1} /^  [a-z_]+:/ && !/^  buildkit:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q 'host.openshell.internal' \
+  && awk '/^  buildkit:/{f=1} /^  [a-z_]+:/ && !/^  buildkit:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '1234' \
+  && awk '/^  buildkit:/{f=1} /^  [a-z_]+:/ && !/^  buildkit:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '/usr/local/bin/buildctl' \
+  && awk '/^  buildkit:/{f=1} /^  [a-z_]+:/ && !/^  buildkit:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '/usr/local/libexec/buildctl' \
+  && awk '/^  buildkit:/{f=1} /^  [a-z_]+:/ && !/^  buildkit:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '/usr/local/bin/docker-buildx' \
+  && awk '/^  buildkit:/{f=1} /^  [a-z_]+:/ && !/^  buildkit:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '/usr/local/lib/docker/cli-plugins/docker-buildx' \
+  && awk '/^  github:/{f=1} /^  [a-z_]+:/ && !/^  github:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '/usr/local/bin/docker-buildx' \
+  && awk '/^  github:/{f=1} /^  [a-z_]+:/ && !/^  github:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '/usr/local/libexec/buildctl'; then
+  pass
+else
+  fail "agent-policy.yaml missing buildkit or github buildx/buildctl policy entries"
+fi
+
+if grep -q '^- /home$' <(sed 's/^[[:space:]]*//' "$TMP/cfg/agent-policy.yaml") \
+  && grep -q '^- /etc/agentic-assistant$' <(sed 's/^[[:space:]]*//' "$TMP/cfg/agent-policy.yaml") \
+  && awk '/^  aa_edge:/{f=1} /^  [a-z_]+:/ && !/^  aa_edge:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q 'host.openshell.internal' \
+  && awk '/^  aa_edge:/{f=1} /^  [a-z_]+:/ && !/^  aa_edge:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '3848' \
+  && awk '/^  aa_edge:/{f=1} /^  [a-z_]+:/ && !/^  aa_edge:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '/usr/local/bin/aia'; then
+  pass
+else
+  fail "agent-policy.yaml missing /home, /etc/agentic-assistant, or aa_edge policy entries"
 fi
 
 # 10. Keychain helper injects secret into child env without leaking value to stderr.
@@ -171,6 +219,508 @@ if [ -f "$TMP/systemd/openshell-gateway.service" ] && [ -f "$TMP/launchd/io.peng
 else
   fail "systemd unit or launchd plist not generated"
 fi
+if [ -f "$TMP/systemd/openshell-buildkitd.service" ] \
+  && grep -q '^Delegate=yes$' "$TMP/systemd/openshell-buildkitd.service" \
+  && grep -q 'openshell-buildkitd' "$TMP/systemd/openshell-buildkitd.service"; then
+  pass
+else
+  fail "openshell-buildkitd.service missing or invalid"
+fi
+
+# 12. Keychain helper default KEYS_CSV and generated keys.env include DIGITALOCEAN_ACCESS_TOKEN.
+if grep -q 'KEYS_CSV=.*DIGITALOCEAN_ACCESS_TOKEN' "$KEYCHAIN_SCRIPT" \
+  && grep -q 'DIGITALOCEAN_ACCESS_TOKEN' "$TMP/cfg/keys.env"; then
+  pass
+else
+  fail "DIGITALOCEAN_ACCESS_TOKEN missing from openshell-keychain-env.sh default or keys.env"
+fi
+
+# 13-15. Wrapper kubeconfig sync (fallback + scoped override + symlink) and DIGITALOCEAN_ACCESS_TOKEN --env-from.
+mkdir -p "$TMP/fakehome/.gemini" "$TMP/fakehome/.kube" "$TMP/fakehome/.config/openshell" "$TMP/wrapcfg" "$TMP/wrapbin"
+printf 'host-kube-fallback\n' > "$TMP/fakehome/.kube/config"
+cat > "$TMP/fakebin/openshell-cap" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" > "$OPENSHELL_CAP_ARGS"
+printf '%s' "${DIGITALOCEAN_ACCESS_TOKEN:-}" > "$OPENSHELL_CAP_DO"
+EOF
+chmod +x "$TMP/fakebin/openshell-cap"
+install_default_config "$REPO_ROOT" "$TMP/wrapcfg" "$TMP/wrapbin" 0 0 >/dev/null 2>&1
+
+# 13. Fallback ~/.kube/config -> ~/.gemini/kube/config (0600) + KUBECONFIG + /sandbox/.kube/config symlink.
+HOME="$TMP/fakehome" XDG_CONFIG_HOME="$TMP/fakehome/.config" XDG_DATA_HOME="$TMP/fakehome/.local/share" \
+  OPENSHELL_CONFIG_DIR="$TMP/fakehome/.config/openshell" OPENSHELL_KEYCHAIN_SERVICE="test-unused-svc" \
+  OPENSHELL_KEYS_FILE="$TMP/fakehome/.config/openshell/keys.env" \
+  OPENSHELL_BIN="$TMP/fakebin/openshell-cap" OPENSHELL_CAP_ARGS="$TMP/wrap_args_fb.txt" OPENSHELL_CAP_DO="$TMP/wrap_do_fb.txt" \
+  GH_TOKEN="" GITHUB_TOKEN="" DIGITALOCEAN_ACCESS_TOKEN="" \
+  bash "$TMP/wrapbin/openshell-wrap-agy" >/dev/null 2>&1
+if [ -f "$TMP/fakehome/.gemini/kube/config" ] \
+  && [ "$(stat -c '%a' "$TMP/fakehome/.gemini/kube/config" 2>/dev/null || stat -f '%Lp' "$TMP/fakehome/.gemini/kube/config")" = "600" ] \
+  && grep -qx "host-kube-fallback" "$TMP/fakehome/.gemini/kube/config" \
+  && grep -qx "KUBECONFIG=/sandbox/.kube/config" "$TMP/wrap_args_fb.txt" \
+  && grep -qF 'ln -sfn "/sandbox/.gemini/kube/config" /sandbox/.kube/config' "$TMP/wrap_args_fb.txt"; then
+  pass
+else
+  fail "wrapper kubeconfig fallback sync, mode 0600, KUBECONFIG env, or symlink command failed"
+fi
+
+# 14. Scoped ~/.config/openshell/kubeconfig takes precedence over ~/.kube/config.
+printf 'scoped-openshell-kube\n' > "$TMP/fakehome/.config/openshell/kubeconfig"
+HOME="$TMP/fakehome" XDG_CONFIG_HOME="$TMP/fakehome/.config" XDG_DATA_HOME="$TMP/fakehome/.local/share" \
+  OPENSHELL_CONFIG_DIR="$TMP/fakehome/.config/openshell" OPENSHELL_KEYCHAIN_SERVICE="test-unused-svc" \
+  OPENSHELL_KEYS_FILE="$TMP/fakehome/.config/openshell/keys.env" \
+  OPENSHELL_BIN="$TMP/fakebin/openshell-cap" OPENSHELL_CAP_ARGS="$TMP/wrap_args_sc.txt" OPENSHELL_CAP_DO="$TMP/wrap_do_sc.txt" \
+  GH_TOKEN="" GITHUB_TOKEN="" DIGITALOCEAN_ACCESS_TOKEN="" \
+  bash "$TMP/wrapbin/openshell-wrap-agy" >/dev/null 2>&1
+if [ -f "$TMP/fakehome/.gemini/kube/config" ] \
+  && [ "$(stat -c '%a' "$TMP/fakehome/.gemini/kube/config" 2>/dev/null || stat -f '%Lp' "$TMP/fakehome/.gemini/kube/config")" = "600" ] \
+  && grep -qx "scoped-openshell-kube" "$TMP/fakehome/.gemini/kube/config"; then
+  pass
+else
+  fail "wrapper scoped kubeconfig override did not take precedence"
+fi
+
+# 15. DIGITALOCEAN_ACCESS_TOKEN injected via --env-from without appearing in argv/stdout/stderr.
+HOME="$TMP/fakehome" XDG_CONFIG_HOME="$TMP/fakehome/.config" XDG_DATA_HOME="$TMP/fakehome/.local/share" \
+  OPENSHELL_CONFIG_DIR="$TMP/fakehome/.config/openshell" OPENSHELL_KEYCHAIN_SERVICE="test-unused-svc" \
+  OPENSHELL_KEYS_FILE="$TMP/fakehome/.config/openshell/keys.env" \
+  OPENSHELL_BIN="$TMP/fakebin/openshell-cap" OPENSHELL_CAP_ARGS="$TMP/wrap_args_do.txt" OPENSHELL_CAP_DO="$TMP/wrap_do_do.txt" \
+  GH_TOKEN="" GITHUB_TOKEN="" DIGITALOCEAN_ACCESS_TOKEN="dop_v1_test_secret_token" \
+  bash "$TMP/wrapbin/openshell-wrap-agy" >"$TMP/wrap_do_out.txt" 2>"$TMP/wrap_do_err.txt"
+if grep -qx -- "--env-from" "$TMP/wrap_args_do.txt" \
+  && grep -qx "DIGITALOCEAN_ACCESS_TOKEN" "$TMP/wrap_args_do.txt" \
+  && [ "$(cat "$TMP/wrap_do_do.txt")" = "dop_v1_test_secret_token" ] \
+  && ! grep -q "dop_v1_test_secret_token" "$TMP/wrap_args_do.txt" "$TMP/wrap_do_out.txt" "$TMP/wrap_do_err.txt"; then
+  pass
+else
+  fail "wrapper DIGITALOCEAN_ACCESS_TOKEN --env-from injection failed or leaked token"
+fi
+
+# 16. BuildKit mTLS PKI generation, verification, permissions, and idempotency.
+BK_TLS="$TMP/bk-tls"
+OPENSHELL_BUILDKIT_TLS_DIR="$BK_TLS" setup_buildkit_tls 0 >/dev/null 2>&1
+if [ -f "$BK_TLS/ca.pem" ] && [ -f "$BK_TLS/ca-key.pem" ] \
+  && [ -f "$BK_TLS/server-cert.pem" ] && [ -f "$BK_TLS/server-key.pem" ] \
+  && [ -f "$BK_TLS/client/ca.pem" ] && [ -f "$BK_TLS/client/cert.pem" ] && [ -f "$BK_TLS/client/key.pem" ] \
+  && openssl verify -CAfile "$BK_TLS/ca.pem" "$BK_TLS/server-cert.pem" "$BK_TLS/client/cert.pem" >/dev/null 2>&1 \
+  && openssl x509 -in "$BK_TLS/server-cert.pem" -noout -ext subjectAltName | grep -q 'DNS:host.openshell.internal' \
+  && [ "$(stat -c '%a' "$BK_TLS/ca-key.pem" 2>/dev/null || stat -f '%Lp' "$BK_TLS/ca-key.pem")" = "600" ] \
+  && [ "$(stat -c '%a' "$BK_TLS/server-key.pem" 2>/dev/null || stat -f '%Lp' "$BK_TLS/server-key.pem")" = "600" ] \
+  && [ "$(stat -c '%a' "$BK_TLS/client/key.pem" 2>/dev/null || stat -f '%Lp' "$BK_TLS/client/key.pem")" = "600" ]; then
+  pass
+else
+  fail "setup_buildkit_tls failed cert generation, SAN, verify, or key permissions check"
+fi
+bk_cert_before="$(sha256sum "$BK_TLS/server-cert.pem" | cut -d' ' -f1)"
+OPENSHELL_BUILDKIT_TLS_DIR="$BK_TLS" setup_buildkit_tls 0 >/dev/null 2>&1
+bk_cert_after="$(sha256sum "$BK_TLS/server-cert.pem" | cut -d' ' -f1)"
+if [ "$bk_cert_before" = "$bk_cert_after" ]; then
+  pass
+else
+  fail "setup_buildkit_tls overwrote existing PKI"
+fi
+
+# 17. Wrapper BuildKit client cert sync (no CA/server keys), buildx config, env, symlinks, <=3 mounts.
+HOME="$TMP/fakehome" XDG_CONFIG_HOME="$TMP/fakehome/.config" XDG_DATA_HOME="$TMP/fakehome/.local/share" \
+  OPENSHELL_CONFIG_DIR="$TMP/fakehome/.config/openshell" OPENSHELL_KEYCHAIN_SERVICE="test-unused-svc" \
+  OPENSHELL_KEYS_FILE="$TMP/fakehome/.config/openshell/keys.env" \
+  OPENSHELL_BUILDKIT_TLS_DIR="$BK_TLS" \
+  OPENSHELL_BIN="$TMP/fakebin/openshell-cap" OPENSHELL_CAP_ARGS="$TMP/wrap_args_bk.txt" OPENSHELL_CAP_DO="$TMP/wrap_do_bk.txt" \
+  GH_TOKEN="" GITHUB_TOKEN="" DIGITALOCEAN_ACCESS_TOKEN="" \
+  bash "$TMP/wrapbin/openshell-wrap-agy" >/dev/null 2>&1
+bk_drv_json="$(awk 'prev=="--driver-config-json"{print; exit} {prev=$0}' "$TMP/wrap_args_bk.txt")"
+bk_mount_count="$(printf '%s' "$bk_drv_json" | grep -o '"type":"bind"' | wc -l | tr -d ' ')"
+if [ -f "$TMP/fakehome/.gemini/buildkit/ca.pem" ] \
+  && [ -f "$TMP/fakehome/.gemini/buildkit/cert.pem" ] \
+  && [ -f "$TMP/fakehome/.gemini/buildkit/key.pem" ] \
+  && [ "$(stat -c '%a' "$TMP/fakehome/.gemini/buildkit/key.pem" 2>/dev/null || stat -f '%Lp' "$TMP/fakehome/.gemini/buildkit/key.pem")" = "600" ] \
+  && [ ! -e "$TMP/fakehome/.gemini/buildkit/ca-key.pem" ] \
+  && [ ! -e "$TMP/fakehome/.gemini/buildkit/server-key.pem" ] \
+  && [ -f "$TMP/fakehome/.gemini/docker/buildx/current" ] \
+  && grep -q '"Name":"openshell-remote"' "$TMP/fakehome/.gemini/docker/buildx/current" \
+  && grep -q 'tcp://host.openshell.internal:1234' "$TMP/fakehome/.gemini/docker/buildx/instances/openshell-remote" \
+  && grep -q '/sandbox/.buildkit/ca.pem' "$TMP/fakehome/.gemini/docker/buildx/instances/openshell-remote" \
+  && grep -q '/sandbox/.buildkit/cert.pem' "$TMP/fakehome/.gemini/docker/buildx/instances/openshell-remote" \
+  && grep -q '/sandbox/.buildkit/key.pem' "$TMP/fakehome/.gemini/docker/buildx/instances/openshell-remote" \
+  && grep -qx "BUILDKIT_HOST=tcp://host.openshell.internal:1234" "$TMP/wrap_args_bk.txt" \
+  && grep -qx "DOCKER_CONFIG=/sandbox/.docker" "$TMP/wrap_args_bk.txt" \
+  && grep -qx "BUILDX_BUILDER=openshell-remote" "$TMP/wrap_args_bk.txt" \
+  && grep -qF 'ln -sfn "/sandbox/.gemini/buildkit/ca.pem" /sandbox/.buildkit/ca.pem' "$TMP/wrap_args_bk.txt" \
+  && grep -qF 'ln -sfn "/sandbox/.gemini/docker/buildx/instances/openshell-remote" /sandbox/.docker/buildx/instances/openshell-remote' "$TMP/wrap_args_bk.txt" \
+  && [ "$bk_mount_count" -le 3 ]; then
+  pass
+else
+  fail "wrapper BuildKit sync, env, symlinks, CA/server key exclusion, or <=3 mount limit failed"
+fi
+
+# 18. Custom OPENSHELL_BUILDKIT_PORT propagates to BUILDKIT_HOST and buildx instance.
+HOME="$TMP/fakehome" XDG_CONFIG_HOME="$TMP/fakehome/.config" XDG_DATA_HOME="$TMP/fakehome/.local/share" \
+  OPENSHELL_CONFIG_DIR="$TMP/fakehome/.config/openshell" OPENSHELL_KEYCHAIN_SERVICE="test-unused-svc" \
+  OPENSHELL_KEYS_FILE="$TMP/fakehome/.config/openshell/keys.env" \
+  OPENSHELL_BUILDKIT_TLS_DIR="$BK_TLS" OPENSHELL_BUILDKIT_PORT="2345" \
+  OPENSHELL_BIN="$TMP/fakebin/openshell-cap" OPENSHELL_CAP_ARGS="$TMP/wrap_args_bk_port.txt" OPENSHELL_CAP_DO="$TMP/wrap_do_bk_port.txt" \
+  GH_TOKEN="" GITHUB_TOKEN="" DIGITALOCEAN_ACCESS_TOKEN="" \
+  bash "$TMP/wrapbin/openshell-wrap-agy" >/dev/null 2>&1
+if grep -qx "BUILDKIT_HOST=tcp://host.openshell.internal:2345" "$TMP/wrap_args_bk_port.txt" \
+  && grep -q 'tcp://host.openshell.internal:2345' "$TMP/fakehome/.gemini/docker/buildx/instances/openshell-remote"; then
+  pass
+else
+  fail "OPENSHELL_BUILDKIT_PORT=2345 did not propagate to BUILDKIT_HOST and buildx config"
+fi
+
+# 19. OPENSHELL_BUILDKIT=none disables BuildKit env vars.
+HOME="$TMP/fakehome" XDG_CONFIG_HOME="$TMP/fakehome/.config" XDG_DATA_HOME="$TMP/fakehome/.local/share" \
+  OPENSHELL_CONFIG_DIR="$TMP/fakehome/.config/openshell" OPENSHELL_KEYCHAIN_SERVICE="test-unused-svc" \
+  OPENSHELL_KEYS_FILE="$TMP/fakehome/.config/openshell/keys.env" \
+  OPENSHELL_BUILDKIT_TLS_DIR="$BK_TLS" OPENSHELL_BUILDKIT="none" \
+  OPENSHELL_BIN="$TMP/fakebin/openshell-cap" OPENSHELL_CAP_ARGS="$TMP/wrap_args_bk_off.txt" OPENSHELL_CAP_DO="$TMP/wrap_do_bk_off.txt" \
+  GH_TOKEN="" GITHUB_TOKEN="" DIGITALOCEAN_ACCESS_TOKEN="" \
+  bash "$TMP/wrapbin/openshell-wrap-agy" >/dev/null 2>&1
+if ! grep -q '^BUILDKIT_HOST=' "$TMP/wrap_args_bk_off.txt" \
+  && ! grep -q '^DOCKER_CONFIG=' "$TMP/wrap_args_bk_off.txt" \
+  && ! grep -q '^BUILDX_BUILDER=' "$TMP/wrap_args_bk_off.txt"; then
+  pass
+else
+  fail "OPENSHELL_BUILDKIT=none did not omit BUILDKIT_HOST, DOCKER_CONFIG, and BUILDX_BUILDER"
+fi
+
+# 20. openshell-buildkitd.sh argument forwarding, missing TLS failure, and missing slirp4netns/pasta failure.
+BKD_SCRIPT="$REPO_ROOT/scripts/openshell-buildkitd.sh"
+mkdir -p "$TMP/bk_stubs" "$TMP/bk_nonet" "$TMP/bk_cfg" "$TMP/bk_state"
+cp "$REPO_ROOT/config/openshell/buildkitd.toml" "$TMP/bk_cfg/buildkitd.toml"
+cat > "$TMP/bk_stubs/rootlesskit" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" > "$BK_CAP_ARGS"
+EOF
+printf '#!/bin/sh\nexit 0\n' > "$TMP/bk_stubs/slirp4netns"
+printf '#!/bin/sh\nexit 0\n' > "$TMP/bk_stubs/buildkitd"
+chmod +x "$TMP/bk_stubs/rootlesskit" "$TMP/bk_stubs/slirp4netns" "$TMP/bk_stubs/buildkitd"
+if PATH="$TMP/bk_stubs:$PATH" BK_CAP_ARGS="$TMP/bkd_args.txt" \
+  OPENSHELL_CONFIG_DIR="$TMP/bk_cfg" OPENSHELL_BUILDKIT_TLS_DIR="$BK_TLS" \
+  OPENSHELL_BUILDKIT_STATE_DIR="$TMP/bk_state" OPENSHELL_BUILDKIT_LIBEXEC_DIR="$TMP/bk_empty_libexec" \
+  bash "$BKD_SCRIPT" >/dev/null 2>&1 \
+  && grep -qx -- '--net=slirp4netns' "$TMP/bkd_args.txt" \
+  && grep -qx -- '--copy-up=/etc' "$TMP/bkd_args.txt" \
+  && grep -qx -- '--disable-host-loopback' "$TMP/bkd_args.txt" \
+  && grep -qx -- '--port-driver=builtin' "$TMP/bkd_args.txt" \
+  && grep -qx '127.0.0.1:1234:1234/tcp4' "$TMP/bkd_args.txt" \
+  && grep -qx -- '--rootless' "$TMP/bkd_args.txt" \
+  && grep -qx 'tcp://127.0.0.1:1234' "$TMP/bkd_args.txt" \
+  && grep -qx -- '--tlscacert' "$TMP/bkd_args.txt" \
+  && grep -qx -- '--tlscert' "$TMP/bkd_args.txt" \
+  && grep -qx -- '--tlskey' "$TMP/bkd_args.txt"; then
+  pass
+else
+  fail "openshell-buildkitd.sh did not pass expected rootlesskit/buildkitd args"
+fi
+
+if PATH="$TMP/bk_stubs:$PATH" \
+  OPENSHELL_CONFIG_DIR="$TMP/bk_cfg" OPENSHELL_BUILDKIT_TLS_DIR="$TMP/bk_missing_tls" \
+  OPENSHELL_BUILDKIT_STATE_DIR="$TMP/bk_state" OPENSHELL_BUILDKIT_LIBEXEC_DIR="$TMP/bk_empty_libexec" \
+  bash "$BKD_SCRIPT" >"$TMP/bkd_notls.out" 2>&1; then
+  fail "openshell-buildkitd.sh succeeded with missing TLS certs"
+else
+  grep -q "missing required readable file" "$TMP/bkd_notls.out" && pass || fail "missing TLS error not descriptive"
+fi
+
+cp "$TMP/bk_stubs/rootlesskit" "$TMP/bk_stubs/buildkitd" "$TMP/bk_nonet/"
+ln -sfn "$(command -v mkdir)" "$TMP/bk_nonet/mkdir"
+ln -sfn "$(command -v chmod)" "$TMP/bk_nonet/chmod"
+if PATH="$TMP/bk_nonet" \
+  OPENSHELL_CONFIG_DIR="$TMP/bk_cfg" OPENSHELL_BUILDKIT_TLS_DIR="$BK_TLS" \
+  OPENSHELL_BUILDKIT_STATE_DIR="$TMP/bk_state" OPENSHELL_BUILDKIT_LIBEXEC_DIR="$TMP/bk_empty_libexec" \
+  OPENSHELL_BUILDKIT_ALLOW_HOST_NET="" \
+  "$BASH" "$BKD_SCRIPT" >"$TMP/bkd_nonet.out" 2>&1; then
+  fail "openshell-buildkitd.sh succeeded without slirp4netns/pasta"
+else
+  grep -q "neither slirp4netns nor pasta found" "$TMP/bkd_nonet.out" && pass || fail "missing slirp4netns/pasta error not descriptive"
+fi
+
+# 21. setup-buildkit-host.sh --help, --dry-run, bad checksum, and matching checksum extraction.
+BK_SETUP_SCRIPT="$REPO_ROOT/scripts/setup-buildkit-host.sh"
+if bash "$BK_SETUP_SCRIPT" --help >"$TMP/bk_help.txt" 2>&1 && grep -q "setup-buildkit-host.sh" "$TMP/bk_help.txt"; then
+  pass
+else
+  fail "setup-buildkit-host.sh --help failed"
+fi
+
+if OPENSHELL_BUILDKIT_LIBEXEC_DIR="$TMP/bk_dry_libexec" OPENSHELL_BUILDKIT_TLS_DIR="$TMP/bk_dry_tls" \
+  OPENSHELL_CONFIG_DIR="$TMP/bk_dry_cfg" OPENSHELL_INSTALL_DIR="$TMP/bk_dry_bin" \
+  bash -c 'uname() { if [ "$1" = -s ]; then echo Linux; else echo x86_64; fi; }; export -f uname; exec bash "$0" --dry-run' \
+  "$BK_SETUP_SCRIPT" >"$TMP/bk_dry.txt" 2>&1 \
+  && [ ! -e "$TMP/bk_dry_libexec" ] && [ ! -e "$TMP/bk_dry_tls" ] && grep -q '\[dry-run\]' "$TMP/bk_dry.txt"; then
+  pass
+else
+  fail "setup-buildkit-host.sh --dry-run failed or modified dest"
+fi
+
+mkdir -p "$TMP/bk_assets/bin"
+for b in buildkitd buildctl buildkit-runc; do
+  printf '#!/bin/sh\necho %s-fake\n' "$b" > "$TMP/bk_assets/bin/$b"
+  chmod +x "$TMP/bk_assets/bin/$b"
+done
+tar -czf "$TMP/bk_assets/buildkit-v0.35.2.linux-amd64.tar.gz" -C "$TMP/bk_assets" bin
+if OPENSHELL_BUILDKIT_ASSET_DIR="$TMP/bk_assets" OPENSHELL_BUILDKIT_LIBEXEC_DIR="$TMP/bk_bad_libexec" \
+  OPENSHELL_BUILDKIT_TLS_DIR="$TMP/bk_bad_tls" OPENSHELL_CONFIG_DIR="$TMP/bk_bad_cfg" OPENSHELL_INSTALL_DIR="$TMP/bk_bad_bin" \
+  bash -c 'uname() { if [ "$1" = -s ]; then echo Linux; else echo x86_64; fi; }; export -f uname; exec bash "$0" --skip-service' \
+  "$BK_SETUP_SCRIPT" >"$TMP/bk_bad.out" 2>&1; then
+  fail "setup-buildkit-host.sh accepted wrong BuildKit checksum"
+else
+  grep -q "CHECKSUM MISMATCH" "$TMP/bk_bad.out" && [ ! -e "$TMP/bk_bad_libexec/buildkitd" ] && pass || fail "bad BuildKit checksum not rejected cleanly"
+fi
+
+bk_good_sha="$(sha256sum "$TMP/bk_assets/buildkit-v0.35.2.linux-amd64.tar.gz" | cut -d' ' -f1)"
+if (
+  # shellcheck disable=SC1090
+  . "$BK_SETUP_SCRIPT"
+  verify_and_extract_buildkit "$TMP/bk_assets/buildkit-v0.35.2.linux-amd64.tar.gz" "$bk_good_sha" "$TMP/bk_good_libexec" >/dev/null 2>&1
+) && [ -x "$TMP/bk_good_libexec/buildkitd" ] && [ -x "$TMP/bk_good_libexec/buildctl" ] && [ -x "$TMP/bk_good_libexec/buildkit-runc" ]; then
+  pass
+else
+  fail "verify_and_extract_buildkit failed for matching checksum"
+fi
+
+# 22. openshell-wrap-agy rewrites Orca chat session host paths, mounts $PWD at $PWD, and drops unmounted log flags.
+_cur_pwd="$(pwd -P)"
+HOME="$TMP/fakehome" XDG_CONFIG_HOME="$TMP/fakehome/.config" XDG_DATA_HOME="$TMP/fakehome/.local/share" \
+  OPENSHELL_CONFIG_DIR="$TMP/fakehome/.config/openshell" OPENSHELL_KEYCHAIN_SERVICE="test-unused-svc" \
+  OPENSHELL_KEYS_FILE="$TMP/fakehome/.config/openshell/keys.env" \
+  OPENSHELL_BIN="$TMP/fakebin/openshell-cap" OPENSHELL_CAP_ARGS="$TMP/wrap_args_orca_chat.txt" OPENSHELL_CAP_DO="$TMP/wrap_do_orca_chat.txt" \
+  GH_TOKEN="" GITHUB_TOKEN="" DIGITALOCEAN_ACCESS_TOKEN="" \
+  bash "$TMP/wrapbin/openshell-wrap-agy" acp \
+    --gemini-dir "$TMP/fakehome/.gemini" \
+    --app-data-dir "../.config/orca/agy-sessions/deadbeef" \
+    --log-file "/home/example-host/.config/orca/acp.log" \
+    --log_file "/home/example-host/.config/orca/acp2.log" \
+    --log-dir "/home/example-host/.config/orca/logs" \
+    --add-dir "$_cur_pwd" \
+    --add-dir "$TMP/fakehome/.gemini" >/dev/null 2>&1
+if awk 'prev=="--gemini-dir"{print; exit} {prev=$0}' "$TMP/wrap_args_orca_chat.txt" | grep -qx '/sandbox/.gemini' \
+  && awk 'prev=="--app-data-dir"{print; exit} {prev=$0}' "$TMP/wrap_args_orca_chat.txt" | grep -qx 'antigravity-cli' \
+  && awk 'prev=="--add-dir"{print} {prev=$0}' "$TMP/wrap_args_orca_chat.txt" | grep -qxF "$_cur_pwd" \
+  && awk 'prev=="--add-dir"{print} {prev=$0}' "$TMP/wrap_args_orca_chat.txt" | grep -qx '/sandbox/.gemini' \
+  && grep -qx "HOME=/sandbox" "$TMP/wrap_args_orca_chat.txt" \
+  && grep -qxF "SANDBOX_WORKDIR=${_cur_pwd}" "$TMP/wrap_args_orca_chat.txt" \
+  && grep -qF "\"target\":\"${_cur_pwd}\"" "$TMP/wrap_args_orca_chat.txt" \
+  && grep -qF 'ln -sfn "$SANDBOX_WORKDIR" /workspace/project' "$TMP/wrap_args_orca_chat.txt" \
+  && ! grep -q '\.\./\.config/orca' "$TMP/wrap_args_orca_chat.txt" \
+  && ! grep -q 'acp\.log' "$TMP/wrap_args_orca_chat.txt" \
+  && ! grep -q 'acp2\.log' "$TMP/wrap_args_orca_chat.txt" \
+  && ! grep -q -- '--log-file' "$TMP/wrap_args_orca_chat.txt" \
+  && ! grep -q -- '--log_file' "$TMP/wrap_args_orca_chat.txt" \
+  && ! grep -q -- '--log-dir' "$TMP/wrap_args_orca_chat.txt" \
+  && ! awk 'seen_sep{print} $0=="--"{seen_sep=1}' "$TMP/wrap_args_orca_chat.txt" | grep -qF "/home/example-host"; then
+  pass
+else
+  fail "openshell-wrap-agy did not rewrite Orca chat session args, mount \$PWD at \$PWD, or drop unmounted log flags"
+fi
+
+# 23. openshell-wrap-agy handles = syntax, safe relative --app-data-dir, mounted --log-file/--log-dir, and post--- passthrough.
+HOME="$TMP/fakehome" XDG_CONFIG_HOME="$TMP/fakehome/.config" XDG_DATA_HOME="$TMP/fakehome/.local/share" \
+  OPENSHELL_CONFIG_DIR="$TMP/fakehome/.config/openshell" OPENSHELL_KEYCHAIN_SERVICE="test-unused-svc" \
+  OPENSHELL_KEYS_FILE="$TMP/fakehome/.config/openshell/keys.env" \
+  OPENSHELL_BIN="$TMP/fakebin/openshell-cap" OPENSHELL_CAP_ARGS="$TMP/wrap_args_orca_disc.txt" OPENSHELL_CAP_DO="$TMP/wrap_do_orca_disc.txt" \
+  GH_TOKEN="" GITHUB_TOKEN="" DIGITALOCEAN_ACCESS_TOKEN="" \
+  bash "$TMP/wrapbin/openshell-wrap-agy" acp \
+    --gemini-dir="$TMP/fakehome/.config/orca/acp-listing-sessions/antigravity/agy-discovery/run-1/agy-home" \
+    --app-data-dir=antigravity-cli \
+    --log-file="$TMP/fakehome/.gemini/antigravity-cli/log/test.log" \
+    --log-dir="${_cur_pwd}/logs" \
+    -- --gemini-dir /literal/after/sep >/dev/null 2>&1
+if grep -qx -- '--gemini-dir=/sandbox/.gemini' "$TMP/wrap_args_orca_disc.txt" \
+  && grep -qx -- '--app-data-dir=antigravity-cli' "$TMP/wrap_args_orca_disc.txt" \
+  && grep -qx -- '--log-file=/sandbox/.gemini/antigravity-cli/log/test.log' "$TMP/wrap_args_orca_disc.txt" \
+  && grep -qxF -- "--log-dir=${_cur_pwd}/logs" "$TMP/wrap_args_orca_disc.txt" \
+  && grep -qx '/literal/after/sep' "$TMP/wrap_args_orca_disc.txt"; then
+  pass
+else
+  fail "openshell-wrap-agy failed = syntax, mounted --log-file/--log-dir rewrite, or post--- passthrough"
+fi
+
+# 24. openshell-wrap-agy restores missing Orca-migrated conversation DB and brain dir without overwriting existing DB.
+mkdir -p "$TMP/fakehome/.gemini/antigravity-cli/conversations" \
+  "$TMP/fakehome/.config/orca/agy-sessions/slot1/conversations" \
+  "$TMP/fakehome/.config/orca/agy-sessions/slot1/brain/migrated"
+printf 'canonical' > "$TMP/fakehome/.gemini/antigravity-cli/conversations/existing.db"
+printf 'stale' > "$TMP/fakehome/.config/orca/agy-sessions/slot1/conversations/existing.db"
+printf 'from-orca' > "$TMP/fakehome/.config/orca/agy-sessions/slot1/conversations/migrated.db"
+printf 'note' > "$TMP/fakehome/.config/orca/agy-sessions/slot1/brain/migrated/note.txt"
+HOME="$TMP/fakehome" XDG_CONFIG_HOME="$TMP/fakehome/.config" XDG_DATA_HOME="$TMP/fakehome/.local/share" \
+  OPENSHELL_CONFIG_DIR="$TMP/fakehome/.config/openshell" OPENSHELL_KEYCHAIN_SERVICE="test-unused-svc" \
+  OPENSHELL_KEYS_FILE="$TMP/fakehome/.config/openshell/keys.env" \
+  OPENSHELL_BIN="$TMP/fakebin/openshell-cap" OPENSHELL_CAP_ARGS="$TMP/wrap_args_orca_sync.txt" OPENSHELL_CAP_DO="$TMP/wrap_do_orca_sync.txt" \
+  GH_TOKEN="" GITHUB_TOKEN="" DIGITALOCEAN_ACCESS_TOKEN="" \
+  bash "$TMP/wrapbin/openshell-wrap-agy" acp \
+    --gemini-dir "$TMP/fakehome/.gemini" \
+    --app-data-dir "../.config/orca/agy-sessions/slot1" >/dev/null 2>&1
+if [ "$(cat "$TMP/fakehome/.gemini/antigravity-cli/conversations/existing.db")" = "canonical" ] \
+  && [ "$(cat "$TMP/fakehome/.gemini/antigravity-cli/conversations/migrated.db")" = "from-orca" ] \
+  && [ "$(cat "$TMP/fakehome/.gemini/antigravity-cli/brain/migrated/note.txt")" = "note" ]; then
+  pass
+else
+  fail "openshell-wrap-agy failed to restore missing Orca-migrated DB/brain without overwriting canonical DB"
+fi
+
+# 25. Dockerfile aligns sandbox user to UID/GID 1000:1000, installs make, copies edge CA, and policy allows /workspace.
+if grep -qE '^[[:space:]]+make[[:space:]]+\\$' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q 'useradd -o -u 1000 -g 1000' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q 'chown -R 1000:1000 /workspace /sandbox' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q 'COPY etc-agentic-assistant/ /etc/agentic-assistant/' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q '^USER sandbox$' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q '^- /workspace$' <(sed 's/^[[:space:]]*//' "$REPO_ROOT/config/openshell/agent-policy.yaml"); then
+  pass
+else
+  fail "Dockerfile UID/GID 1000 alignment, edge CA copy, or /workspace policy entry missing"
+fi
+
+# 26. build-openshell-image.sh stage_host_bin and stage_edge_ca stage allowed files without private keys.
+IMG_BUILD_SCRIPT="$REPO_ROOT/scripts/build-openshell-image.sh"
+mkdir -p "$TMP/img_path" "$TMP/img_fb" "$TMP/img_out/bin" "$TMP/img_out/etc" "$TMP/img_state/agentic-assistant/tls"
+printf '#!/bin/sh\necho from-path\n' > "$TMP/img_path/demo-path-bin"
+chmod 0755 "$TMP/img_path/demo-path-bin"
+printf '#!/bin/sh\necho from-fb\n' > "$TMP/img_fb/demo-fb-bin"
+chmod 0755 "$TMP/img_fb/demo-fb-bin"
+printf 'PUBLIC-CA\n' > "$TMP/img_state/agentic-assistant/tls/edge-ca.pem"
+printf 'PRIVATE-KEY\n' > "$TMP/img_state/agentic-assistant/tls/edge-key.pem"
+if (
+  # shellcheck disable=SC1090
+  . "$IMG_BUILD_SCRIPT"
+  PATH="$TMP/img_path:$PATH" stage_host_bin demo-path-bin "$TMP/img_out/bin" >/dev/null 2>&1
+  stage_host_bin demo-fb-bin "$TMP/img_out/bin" "$TMP/img_fb/demo-fb-bin" >/dev/null 2>&1
+  stage_host_bin missing-demo-bin "$TMP/img_out/bin" "$TMP/img_fb/nope" >/dev/null 2>&1
+  AA_EDGE_TLS_CA="" XDG_STATE_HOME="$TMP/img_state" stage_edge_ca "$TMP/img_out/etc" >/dev/null 2>&1
+) && [ -x "$TMP/img_out/bin/demo-path-bin" ] \
+  && [ "$(stat -c '%a' "$TMP/img_out/bin/demo-path-bin" 2>/dev/null || stat -f '%Lp' "$TMP/img_out/bin/demo-path-bin")" = "755" ] \
+  && [ -x "$TMP/img_out/bin/demo-fb-bin" ] \
+  && [ ! -e "$TMP/img_out/bin/missing-demo-bin" ] \
+  && [ -f "$TMP/img_out/etc/edge-ca.pem" ] \
+  && [ "$(stat -c '%a' "$TMP/img_out/etc/edge-ca.pem" 2>/dev/null || stat -f '%Lp' "$TMP/img_out/etc/edge-ca.pem")" = "644" ] \
+  && [ ! -e "$TMP/img_out/etc/edge-key.pem" ]; then
+  pass
+else
+  fail "build-openshell-image.sh staging helpers failed or copied private key"
+fi
+
+# 27. build-openshell-image.sh filters macOS Mach-O and wrong-arch ELFs and prefers OPENSHELL_LINUX_BIN_DIR.
+mkdir -p "$TMP/img_mac_path" "$TMP/img_linux_dir" "$TMP/img_arch_out"
+python3 - "$TMP/img_mac_path/mock-bin" "$TMP/img_mac_path/mock-amd64" "$TMP/img_linux_dir/mock-bin" <<'PY'
+import os, sys
+macho_path, amd64_path, arm64_path = sys.argv[1:]
+for path, data in [
+    (macho_path, b"\xcf\xfa\xed\xfe" + b"\x00" * 32),
+    (amd64_path, b"\x7fELF" + b"\x00" * 14 + b"\x3e\x00" + b"\x00" * 16),
+    (arm64_path, b"\x7fELF" + b"\x00" * 14 + b"\xb7\x00" + b"\x00" * 16),
+]:
+    with open(path, "wb") as f:
+        f.write(data)
+    os.chmod(path, 0o755)
+PY
+if (
+  # shellcheck disable=SC1090
+  . "$IMG_BUILD_SCRIPT"
+  OPENSHELL_TARGET_ARCH=arm64 PATH="$TMP/img_mac_path:$PATH" stage_host_bin mock-bin "$TMP/img_arch_out" >/dev/null 2>&1
+  OPENSHELL_TARGET_ARCH=arm64 PATH="$TMP/img_mac_path:$PATH" stage_host_bin mock-amd64 "$TMP/img_arch_out" >/dev/null 2>&1
+  [ ! -e "$TMP/img_arch_out/mock-bin" ] && [ ! -e "$TMP/img_arch_out/mock-amd64" ]
+  OPENSHELL_TARGET_ARCH=arm64 OPENSHELL_LINUX_BIN_DIR="$TMP/img_linux_dir" PATH="$TMP/img_mac_path:$PATH" stage_host_bin mock-bin "$TMP/img_arch_out" >/dev/null 2>&1
+  [ -x "$TMP/img_arch_out/mock-bin" ]
+  is_linux_guest_executable "$TMP/img_arch_out/mock-bin" arm64
+); then
+  pass
+else
+  fail "build-openshell-image.sh failed Mach-O/wrong-arch filtering or OPENSHELL_LINUX_BIN_DIR staging"
+fi
+
+# 28. Apple Containerization CLI (container) is preferred on darwin across image build, BuildKit, and SearXNG.
+mkdir -p "$TMP/darwin_bin" "$TMP/darwin_cfg"
+cat > "$TMP/darwin_bin/container" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "ls" ]; then
+  exit 0
+fi
+printf '%s\n' "$@" > "$CONTAINER_CAP_ARGS"
+EOF
+printf '#!/bin/sh\nexit 1\n' > "$TMP/darwin_bin/docker"
+printf '#!/bin/sh\nexit 1\n' > "$TMP/darwin_bin/curl"
+chmod 0755 "$TMP/darwin_bin/container" "$TMP/darwin_bin/docker" "$TMP/darwin_bin/curl"
+_bk_darwin_out="$TMP/bk_darwin.txt"
+OPENSHELL_BUILDKIT_TLS_DIR="$TMP/bk_darwin_tls" OPENSHELL_CONFIG_DIR="$TMP/darwin_cfg" \
+  OPENSHELL_INSTALL_DIR="$TMP/darwin_install" \
+  bash -c 'uname() { if [ "$1" = -s ]; then echo Darwin; else echo arm64; fi; }; export -f uname; exec bash "$0" --dry-run' \
+  "$BK_SETUP_SCRIPT" >"$_bk_darwin_out" 2>&1
+_bk_container_block="$(awk '/container run -d --name openshell-buildkitd/{f=1} f{print} f && /server-key\.pem/{exit}' "$_bk_darwin_out")"
+if (
+  rt_darwin="$(PATH="$TMP/darwin_bin:$PATH" bash -c 'uname() { if [ "$1" = -s ]; then echo Darwin; else echo arm64; fi; }; export -f uname; . "$1"; detect_runtime' _ "$IMG_BUILD_SCRIPT")"
+  [ "$rt_darwin" = "container" ]
+) && [ -n "$_bk_container_block" ] \
+  && ! printf '%s\n' "$_bk_container_block" | grep -qE -- '--restart|--security-opt' \
+  && grep -q 'docker run -d --name openshell-buildkitd' "$_bk_darwin_out" \
+  && PATH="$TMP/darwin_bin:$PATH" CONTAINER_CAP_ARGS="$TMP/searx_container_args.txt" bash -c \
+    'uname() { if [ "$1" = -s ]; then echo Darwin; else echo arm64; fi; }; export -f uname; . "$1"; setup_searxng "$2" "$3" 0' \
+    _ "$SCRIPT" "$REPO_ROOT" "$TMP/darwin_cfg" >/dev/null 2>&1 \
+  && grep -qx 'run' "$TMP/searx_container_args.txt" \
+  && grep -qx 'penguintech-searxng' "$TMP/searx_container_args.txt" \
+  && ! grep -qx -- '--restart' "$TMP/searx_container_args.txt"; then
+  pass
+else
+  fail "Apple container CLI preference failed for darwin image build, BuildKit instructions, or SearXNG"
+fi
+
+# 29. Bash 3.2 empty-"$@" guard in non-agy wrappers works with 0 args.
+if grep -qF 'if [ "$#" -gt 0 ]; then' "$TMP/wrapbin/openshell-wrap-claude" \
+  && grep -qF 'if [ "$#" -gt 0 ]; then' "$TMP/wrapbin/openshell-wrap-codex" \
+  && grep -qF 'if [ "$#" -gt 0 ]; then' "$TMP/wrapbin/openshell-wrap-opencode" \
+  && HOME="$TMP/fakehome" XDG_CONFIG_HOME="$TMP/fakehome/.config" XDG_DATA_HOME="$TMP/fakehome/.local/share" \
+    OPENSHELL_CONFIG_DIR="$TMP/fakehome/.config/openshell" OPENSHELL_KEYCHAIN_SERVICE="test-unused-svc" \
+    OPENSHELL_KEYS_FILE="$TMP/fakehome/.config/openshell/keys.env" \
+    OPENSHELL_BIN="$TMP/fakebin/openshell-cap" OPENSHELL_CAP_ARGS="$TMP/wrap_args_claude0.txt" OPENSHELL_CAP_DO="$TMP/wrap_do_claude0.txt" \
+    GH_TOKEN="" GITHUB_TOKEN="" DIGITALOCEAN_ACCESS_TOKEN="" \
+    bash "$TMP/wrapbin/openshell-wrap-claude" >/dev/null 2>&1 \
+  && grep -qx "HOME=/sandbox" "$TMP/wrap_args_claude0.txt"; then
+  pass
+else
+  fail "non-agy wrapper missing Bash 3.2 empty-\"\$@\" guard or failed with 0 args"
+fi
+
+# 30. Dockerfile includes security-auditor tools and pinned rustup, and agent-policy.yaml allows scanner/cargo egress.
+if grep -q 'UV_TOOL_DIR=/usr/local/share/uv-tools' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q 'SEMGREP_SEND_METRICS=off' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q 'RUSTUP_HOME=/usr/local/rustup' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q 'RUST_VERSION=1.100.1' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q 'PATH="/usr/local/cargo/bin:${PATH}"' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && ! awk '/^ENV /{f=1} f{print} f && !/\\$/{f=0}' "$REPO_ROOT/config/openshell/Dockerfile" | grep -q 'CARGO_HOME=' \
+  && grep -q 'rustup_sha=' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q -- '--component rustfmt' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q -- '--component clippy' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q '/usr/local/bin/${bin}' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q -- '--env SEMGREP_SEND_METRICS=off' "$TMP/bin_cfg/openshell-wrap-agy" \
+  && grep -q -- '--env RUSTUP_HOME=/usr/local/rustup' "$TMP/bin_cfg/openshell-wrap-agy" \
+  && grep -q '^mem_mib = 4096$' "$REPO_ROOT/config/openshell/gateway.toml" \
+  && grep -q 'bandit==' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q 'checkov==' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q 'mypy==' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q 'pip-audit==' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q 'semgrep==' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q 'yamllint==' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q 'trufflehog_sha=' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q 'osv_scanner_sha=' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q 'zizmor_sha=' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q 'kube_score_sha=' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q 'kubesec_sha=' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q 'cargo_deny_sha=' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && grep -q 'cargo_audit_sha=' "$REPO_ROOT/config/openshell/Dockerfile" \
+  && awk '/^  security_scanners:/{f=1} /^  [a-z_]+:/ && !/^  security_scanners:/{f=0} f' "$REPO_ROOT/config/openshell/agent-policy.yaml" | grep -q 'api.osv.dev' \
+  && awk '/^  security_scanners:/{f=1} /^  [a-z_]+:/ && !/^  security_scanners:/{f=0} f' "$REPO_ROOT/config/openshell/agent-policy.yaml" | grep -q '/usr/local/bin/osv-scanner' \
+  && awk '/^  security_scanners:/{f=1} /^  [a-z_]+:/ && !/^  security_scanners:/{f=0} f' "$REPO_ROOT/config/openshell/agent-policy.yaml" | grep -q '/usr/local/bin/trivy' \
+  && awk '/^  github:/{f=1} /^  [a-z_]+:/ && !/^  github:/{f=0} f' "$REPO_ROOT/config/openshell/agent-policy.yaml" | grep -q '/usr/local/bin/trivy' \
+  && awk '/^  github:/{f=1} /^  [a-z_]+:/ && !/^  github:/{f=0} f' "$REPO_ROOT/config/openshell/agent-policy.yaml" | grep -q '/usr/local/bin/cargo-deny' \
+  && awk '/^  github:/{f=1} /^  [a-z_]+:/ && !/^  github:/{f=0} f' "$REPO_ROOT/config/openshell/agent-policy.yaml" | grep -q '/usr/local/bin/cargo-audit' \
+  && awk '/^  package_registries:/{f=1} /^  [a-z_]+:/ && !/^  package_registries:/{f=0} f' "$REPO_ROOT/config/openshell/agent-policy.yaml" | grep -q 'index.crates.io' \
+  && awk '/^  package_registries:/{f=1} /^  [a-z_]+:/ && !/^  package_registries:/{f=0} f' "$REPO_ROOT/config/openshell/agent-policy.yaml" | grep -q '/usr/local/bin/cargo' \
+  && awk '/^  package_registries:/{f=1} /^  [a-z_]+:/ && !/^  package_registries:/{f=0} f' "$REPO_ROOT/config/openshell/agent-policy.yaml" | grep -q '/usr/local/cargo/bin/cargo' \
+  && awk '/^  package_registries:/{f=1} /^  [a-z_]+:/ && !/^  package_registries:/{f=0} f' "$REPO_ROOT/config/openshell/agent-policy.yaml" | grep -q '/usr/local/rustup/toolchains/1.100.1-x86_64-unknown-linux-gnu/bin/cargo'; then
+  pass
+else
+  fail "Dockerfile security-auditor tools / rustup or agent-policy.yaml scanner/cargo entries missing"
+fi
 
 echo "setup-openshell tests: $PASS passed, $FAIL failed"
-[ "$FAIL" -eq 0 ] && [ "$PASS" -ge 19 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$PASS" -ge 49 ] || exit 1
