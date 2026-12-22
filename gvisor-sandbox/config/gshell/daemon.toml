@@ -1,0 +1,34 @@
+# PenguinTech Default Local gshell Daemon Configuration (Schema v1)
+# Installed to ~/.config/gshell/daemon.toml by setup-gshell.sh.
+# Start with:
+#   gshell-keychain-env -- gshelld --config ~/.config/gshell/daemon.toml
+
+[gshell]
+version = 1
+
+[gshell.daemon]
+compute_driver = "gvisor"
+listen_addr = "127.0.0.1:17670"
+egress_proxy_addr = "127.0.0.1:17671"
+
+[gshell.daemon.auth]
+# Trusted loopback-only local development; use OIDC or mTLS for shared daemons.
+allow_unauthenticated_users = true
+
+[gshell.drivers.gvisor]
+vcpus = 4
+mem_mib = 4096
+pids_max = 1024
+nofile = 65536
+linux_platform = "systrap"
+macos_platform = "hvf"
+overlay = "memory"
+directfs = true
+allow_userns = true
+enable_bind_mounts = true
+allow_driver_config = true
+sandbox_uid = 1000
+sandbox_gid = 1000
+
+[gshell.drivers.gvisor.resource_admission]
+enabled = false

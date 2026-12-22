@@ -1,0 +1,703 @@
+//! Core `gshelld` daemon loop, sandbox registry, proxy lifecycle, and UDS IPC.
+//!
+//! Manages per-sandbox egress proxies, atomic redacted state persistence,
+//! bounded audit logs, background reaping, and clean signal-driven shutdown.
+
+use crate::reaper;
+use gshell_core::crypto::generate_capability_token;
+use gshell_core::flags::FeatureFlags;
+use gshell_core::ipc::{send_daemon_request, DaemonRequest, DaemonResponse, SandboxRecord};
+use gshell_core::policy::PolicyManifest;
+use gshell_core::proxy::{
+    start_tcp_proxy, start_uds_proxy, AuditEvent, EgressProxyHandle, ProxySessionConfig,
+};
+use gshell_core::telemetry::{unix_time_secs, TelemetryHandle};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const MAX_AUDIT_EVENTS: usize = 4096;
+const MAX_IPC_LINE_BYTES: usize = 1024 * 1024;
+
+static SIGNAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// Async-signal-safe signal handler setting `SIGNAL_SHUTDOWN` on `SIGINT`/`SIGTERM`.
+///
+/// Allows the accept loop and background reaper thread to drain proxies and
+/// flush OTLP telemetry cleanly before process exit.
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    SIGNAL_SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+/// Installs `SIGINT` and `SIGTERM` handlers for graceful `gshelld` termination.
+///
+/// Uses `libc::signal` so shutdown requests do not leave stale control sockets
+/// or un-flushed OpenTelemetry spans.
+fn install_signal_handlers() {
+    unsafe {
+        let handler = handle_shutdown_signal as libc::sighandler_t;
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+}
+
+/// Runtime configuration for the `gshelld` daemon process.
+///
+/// Controls socket/state locations, idle reap thresholds, and periodic sweep
+/// intervals.
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    /// Path to the Unix domain control socket (`0600`).
+    pub socket_path: PathBuf,
+    /// Persistent state directory (`0700`) storing `sandboxes.json` and proxy sockets.
+    pub state_dir: PathBuf,
+    /// Maximum idle age in seconds before stale sandbox entries are reaped.
+    pub max_age_secs: u64,
+    /// Interval in seconds between background reaper and OTLP flush ticks.
+    pub reap_interval_secs: u64,
+}
+
+/// In-memory lifecycle state for one registered sandbox.
+///
+/// Pairs the serializable [`SandboxRecord`] with the live [`EgressProxyHandle`]
+/// and its per-sandbox socket directory.
+pub struct ManagedSandbox {
+    /// Serializable metadata persisted to `sandboxes.json`.
+    pub record: SandboxRecord,
+    /// Active egress proxy handle, cleared once stopped or deregistered.
+    pub proxy: Option<EgressProxyHandle>,
+    /// Per-sandbox socket directory under `<state_dir>/sandboxes/<id>`.
+    pub socket_dir: PathBuf,
+}
+
+/// Shared daemon state synchronized across IPC connections and the reaper thread.
+///
+/// Holds the active sandbox map, bounded audit log buffer, feature flags, and
+/// telemetry handle.
+struct DaemonState {
+    config: DaemonConfig,
+    sandboxes: BTreeMap<String, ManagedSandbox>,
+    audit_events: Arc<Mutex<Vec<AuditEvent>>>,
+    telemetry: TelemetryHandle,
+    flags: FeatureFlags,
+    shutdown_requested: Arc<AtomicBool>,
+}
+
+impl DaemonState {
+    /// Counts sandboxes currently marked as running.
+    ///
+    /// Used to update the `gshell_active_sandboxes` gauge and `Pong` responses.
+    fn active_count(&self) -> usize {
+        self.sandboxes
+            .values()
+            .filter(|s| s.record.status == "running")
+            .count()
+    }
+
+    /// Refreshes the active sandbox gauge and writes redacted state atomically.
+    ///
+    /// Writes `<state_dir>/sandboxes.json.tmp.<pid>` with mode `0600` before
+    /// renaming over `sandboxes.json`.
+    fn sync_and_persist(&self) -> Result<(), String> {
+        self.telemetry
+            .set_active_sandboxes(self.active_count() as u64);
+        let records: Vec<&SandboxRecord> = self.sandboxes.values().map(|s| &s.record).collect();
+        let json = serde_json::to_string_pretty(&records)
+            .map_err(|e| format!("failed to serialize sandboxes.json: {e}"))?;
+        let target = self.config.state_dir.join("sandboxes.json");
+        let tmp = self
+            .config
+            .state_dir
+            .join(format!("sandboxes.json.tmp.{}", std::process::id()));
+        fs::write(&tmp, json.as_bytes())
+            .map_err(|e| format!("failed to write temp state {}: {e}", tmp.display()))?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed to chmod {}: {e}", tmp.display()))?;
+        fs::rename(&tmp, &target).map_err(|e| {
+            format!(
+                "failed to rename {} to {}: {e}",
+                tmp.display(),
+                target.display()
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Caps the shared audit ring buffer at `MAX_AUDIT_EVENTS` entries.
+    ///
+    /// Drops the oldest events from the front when the buffer grows past limit.
+    fn trim_audit_buffer(&self) {
+        if let Ok(mut events) = self.audit_events.lock() {
+            if events.len() > MAX_AUDIT_EVENTS {
+                let excess = events.len() - MAX_AUDIT_EVENTS;
+                events.drain(0..excess);
+            }
+        }
+    }
+
+    /// Shuts down all running egress proxies cleanly during daemon exit.
+    ///
+    /// Prevents orphaned listener threads or leftover socket files on shutdown.
+    fn shutdown_all_proxies(&mut self) {
+        for entry in self.sandboxes.values_mut() {
+            if let Some(proxy) = entry.proxy.take() {
+                proxy.shutdown();
+            }
+            if entry.socket_dir.exists() {
+                let _ = fs::remove_dir_all(&entry.socket_dir);
+            }
+        }
+    }
+}
+
+/// Redacts an HMAC secret to its first 4 and last 4 characters for persistence.
+///
+/// Never writes raw signing secrets to `sandboxes.json` or logs.
+fn redact_secret(secret: &str) -> String {
+    if secret.len() < 8 {
+        return "****".to_string();
+    }
+    let prefix = &secret[..4];
+    let suffix = &secret[secret.len() - 4..];
+    format!("{prefix}****{suffix}")
+}
+
+/// Ensures `dir` exists on disk and enforces restrictive `mode` permissions.
+///
+/// Fails loudly if creation or `chmod` fails so sockets never inherit unsafe modes.
+fn ensure_secure_dir(dir: &Path, mode: u32) -> Result<(), String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create directory {}: {e}", dir.display()))?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("failed to set mode {:o} on {}: {e}", mode, dir.display()))?;
+    Ok(())
+}
+
+/// Checks for a live daemon on `socket_path` and removes stale socket files.
+///
+/// Fails loudly if another `gshelld` instance responds to `Ping` on the same socket.
+fn prepare_control_socket(socket_path: &Path) -> Result<(), String> {
+    if let Some(parent) = socket_path.parent() {
+        ensure_secure_dir(parent, 0o700)?;
+    }
+    if socket_path.exists() {
+        match send_daemon_request(socket_path, &DaemonRequest::Ping) {
+            Ok(DaemonResponse::Pong { pid, .. }) => {
+                return Err(format!(
+                    "gshelld is already running on {} (pid {pid})",
+                    socket_path.display()
+                ));
+            }
+            _ => {
+                tracing::warn!(
+                    socket = %socket_path.display(),
+                    "removing stale control socket left by dead gshelld"
+                );
+                fs::remove_file(socket_path).map_err(|e| {
+                    format!(
+                        "failed to remove stale socket {}: {e}",
+                        socket_path.display()
+                    )
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs the `gshelld` daemon until `Shutdown`, `SIGINT`, or `SIGTERM`.
+///
+/// Initializes state directories, binds the `0600` control UDS, launches the
+/// background reaper thread, processes IPC requests, and flushes OTLP on exit.
+pub fn run_daemon(config: DaemonConfig, telemetry: TelemetryHandle) -> Result<(), String> {
+    install_signal_handlers();
+    ensure_secure_dir(&config.state_dir, 0o700)?;
+    ensure_secure_dir(&config.state_dir.join("sandboxes"), 0o700)?;
+    prepare_control_socket(&config.socket_path)?;
+
+    let listener = UnixListener::bind(&config.socket_path).map_err(|e| {
+        format!(
+            "failed to bind control socket {}: {e}",
+            config.socket_path.display()
+        )
+    })?;
+    fs::set_permissions(&config.socket_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        format!(
+            "failed to chmod control socket {}: {e}",
+            config.socket_path.display()
+        )
+    })?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("failed to set control socket nonblocking: {e}"))?;
+
+    let shutdown_requested = Arc::new(AtomicBool::new(false));
+    let state = Arc::new(Mutex::new(DaemonState {
+        config: config.clone(),
+        sandboxes: BTreeMap::new(),
+        audit_events: Arc::new(Mutex::new(Vec::new())),
+        telemetry: telemetry.clone(),
+        flags: FeatureFlags::load(),
+        shutdown_requested: Arc::clone(&shutdown_requested),
+    }));
+
+    tracing::info!(
+        socket = %config.socket_path.display(),
+        state_dir = %config.state_dir.display(),
+        max_age_secs = config.max_age_secs,
+        reap_interval_secs = config.reap_interval_secs,
+        "gshelld listening"
+    );
+
+    let bg_state = Arc::clone(&state);
+    let bg_shutdown = Arc::clone(&shutdown_requested);
+    let bg_interval = Duration::from_secs(config.reap_interval_secs.max(1));
+    let bg_thread = thread::spawn(move || {
+        let mut last_tick = Instant::now();
+        while !bg_shutdown.load(Ordering::SeqCst) && !SIGNAL_SHUTDOWN.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_secs(1));
+            if bg_shutdown.load(Ordering::SeqCst) || SIGNAL_SHUTDOWN.load(Ordering::SeqCst) {
+                break;
+            }
+            if last_tick.elapsed() >= bg_interval {
+                last_tick = Instant::now();
+                if let Ok(mut guard) = bg_state.lock() {
+                    let max_age = guard.config.max_age_secs;
+                    let (_examined, cleaned, _skipped) =
+                        reaper::reap_sandboxes(&mut guard.sandboxes, max_age, false);
+                    guard.trim_audit_buffer();
+                    if cleaned > 0 {
+                        if let Err(err) = guard.sync_and_persist() {
+                            tracing::error!(error = %err, "failed persisting state after reap");
+                        }
+                    }
+                    guard.telemetry.flush_otlp();
+                }
+            }
+        }
+    });
+
+    while !shutdown_requested.load(Ordering::SeqCst) && !SIGNAL_SHUTDOWN.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                let conn_state = Arc::clone(&state);
+                thread::spawn(move || {
+                    if let Err(err) = handle_ipc_connection(stream, &conn_state) {
+                        tracing::warn!(error = %err, "control IPC connection failed");
+                    }
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "control socket accept error");
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    shutdown_requested.store(true, Ordering::SeqCst);
+    let _ = bg_thread.join();
+
+    if let Ok(mut guard) = state.lock() {
+        guard.shutdown_all_proxies();
+        let _ = guard.sync_and_persist();
+        guard.telemetry.flush_otlp();
+    }
+    if config.socket_path.exists() {
+        let _ = fs::remove_file(&config.socket_path);
+    }
+    telemetry.flush_otlp();
+    tracing::info!("gshelld shutdown complete");
+    Ok(())
+}
+
+/// Reads one JSON [`DaemonRequest`] from `stream`, dispatches it, and writes [`DaemonResponse`].
+///
+/// Enforces bounded line reads and flushes/shuts down the write half cleanly.
+fn handle_ipc_connection(
+    stream: UnixStream,
+    state: &Arc<Mutex<DaemonState>>,
+) -> Result<(), String> {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let mut writer = stream
+        .try_clone()
+        .map_err(|e| format!("failed cloning control stream: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| format!("failed reading IPC request: {e}"))?;
+    if n == 0 {
+        return Err("empty IPC request".to_string());
+    }
+    if line.len() > MAX_IPC_LINE_BYTES {
+        let err_resp = DaemonResponse::Error {
+            message: "IPC request exceeded 1 MiB limit".to_string(),
+        };
+        let _ = write_ipc_response(&mut writer, &err_resp);
+        return Err("IPC request too large".to_string());
+    }
+
+    let req: DaemonRequest = match serde_json::from_str(line.trim()) {
+        Ok(r) => r,
+        Err(err) => {
+            let err_resp = DaemonResponse::Error {
+                message: format!("invalid IPC request JSON: {err}"),
+            };
+            let _ = write_ipc_response(&mut writer, &err_resp);
+            return Err(format!("invalid IPC request JSON: {err}"));
+        }
+    };
+
+    let resp = dispatch_request(req, state);
+    write_ipc_response(&mut writer, &resp)?;
+    let _ = writer.shutdown(Shutdown::Write);
+    Ok(())
+}
+
+/// Serializes `resp` as a newline-terminated JSON line onto `writer`.
+///
+/// Ensures clients reading either a single line or until EOF receive complete JSON.
+fn write_ipc_response(writer: &mut UnixStream, resp: &DaemonResponse) -> Result<(), String> {
+    let encoded =
+        serde_json::to_string(resp).map_err(|e| format!("failed serializing IPC response: {e}"))?;
+    writer
+        .write_all(encoded.as_bytes())
+        .and_then(|_| writer.write_all(b"\n"))
+        .and_then(|_| writer.flush())
+        .map_err(|e| format!("failed writing IPC response: {e}"))
+}
+
+/// Executes one [`DaemonRequest`] against the synchronized [`DaemonState`].
+///
+/// Never panics on invalid sandbox IDs or invalid policy files; returns
+/// structured [`DaemonResponse::Error`] payloads instead.
+fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -> DaemonResponse {
+    let mut guard = match state.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return DaemonResponse::Error {
+                message: "daemon state lock poisoned".to_string(),
+            }
+        }
+    };
+    guard.trim_audit_buffer();
+
+    match req {
+        DaemonRequest::Ping => DaemonResponse::Pong {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            pid: std::process::id(),
+            active_sandboxes: guard.active_count(),
+        },
+        DaemonRequest::RegisterSandbox {
+            sandbox_id,
+            name,
+            workdir,
+            policy_path,
+            listen_tcp,
+            require_hmac,
+        } => register_sandbox(
+            &mut guard,
+            sandbox_id,
+            name,
+            workdir,
+            policy_path,
+            listen_tcp,
+            require_hmac,
+        ),
+        DaemonRequest::UpdateSandboxPid { sandbox_id, pid } => {
+            let Some(entry) = guard.sandboxes.get_mut(&sandbox_id) else {
+                return DaemonResponse::Error {
+                    message: format!("unknown sandbox_id: {sandbox_id}"),
+                };
+            };
+            entry.record.pid = Some(pid);
+            entry.record.last_activity_secs = unix_time_secs();
+            if let Err(err) = guard.sync_and_persist() {
+                tracing::error!(sandbox_id = %sandbox_id, error = %err, "persist failed");
+                return DaemonResponse::Error { message: err };
+            }
+            tracing::info!(sandbox_id = %sandbox_id, pid, "updated sandbox pid");
+            DaemonResponse::Ok {
+                message: format!("updated pid {pid} for {sandbox_id}"),
+            }
+        }
+        DaemonRequest::DeregisterSandbox { sandbox_id } => {
+            let Some(entry) = guard.sandboxes.get_mut(&sandbox_id) else {
+                return DaemonResponse::Error {
+                    message: format!("unknown sandbox_id: {sandbox_id}"),
+                };
+            };
+            if let Some(proxy) = entry.proxy.take() {
+                proxy.shutdown();
+            }
+            if entry.socket_dir.exists() {
+                let _ = fs::remove_dir_all(&entry.socket_dir);
+            }
+            entry.record.status = "exited".to_string();
+            entry.record.pid = None;
+            entry.record.last_activity_secs = unix_time_secs();
+            if let Err(err) = guard.sync_and_persist() {
+                tracing::error!(sandbox_id = %sandbox_id, error = %err, "persist failed");
+                return DaemonResponse::Error { message: err };
+            }
+            tracing::info!(sandbox_id = %sandbox_id, "deregistered sandbox");
+            DaemonResponse::Ok {
+                message: format!("deregistered {sandbox_id}"),
+            }
+        }
+        DaemonRequest::ListSandboxes => {
+            let sandboxes = guard.sandboxes.values().map(|s| s.record.clone()).collect();
+            DaemonResponse::SandboxList { sandboxes }
+        }
+        DaemonRequest::StopSandbox { sandbox_id } => {
+            let Some(entry) = guard.sandboxes.get_mut(&sandbox_id) else {
+                return DaemonResponse::Error {
+                    message: format!("unknown sandbox_id: {sandbox_id}"),
+                };
+            };
+            if let Some(pid) = entry.record.pid {
+                if let Err(err) = reaper::terminate_process(pid) {
+                    return DaemonResponse::Error { message: err };
+                }
+            }
+            if let Some(proxy) = entry.proxy.take() {
+                proxy.shutdown();
+            }
+            if entry.socket_dir.exists() {
+                let _ = fs::remove_dir_all(&entry.socket_dir);
+            }
+            entry.record.status = "stopped".to_string();
+            entry.record.pid = None;
+            entry.record.last_activity_secs = unix_time_secs();
+            if let Err(err) = guard.sync_and_persist() {
+                return DaemonResponse::Error { message: err };
+            }
+            tracing::info!(sandbox_id = %sandbox_id, "stopped sandbox");
+            DaemonResponse::Ok {
+                message: format!("stopped {sandbox_id}"),
+            }
+        }
+        DaemonRequest::CleanSandboxes { max_age_secs, all } => {
+            let (examined, cleaned, skipped) =
+                reaper::reap_sandboxes(&mut guard.sandboxes, max_age_secs, all);
+            if cleaned > 0 {
+                if let Err(err) = guard.sync_and_persist() {
+                    return DaemonResponse::Error { message: err };
+                }
+            }
+            DaemonResponse::CleanReport {
+                examined,
+                cleaned,
+                skipped,
+            }
+        }
+        DaemonRequest::GetAuditEvents { sandbox_id, limit } => {
+            let events = match guard.audit_events.lock() {
+                Ok(buf) => {
+                    let filtered: Vec<AuditEvent> = buf
+                        .iter()
+                        .filter(|ev| match &sandbox_id {
+                            Some(id) => ev.sandbox_id == *id,
+                            None => true,
+                        })
+                        .cloned()
+                        .collect();
+                    if limit > 0 && filtered.len() > limit {
+                        filtered[filtered.len() - limit..].to_vec()
+                    } else {
+                        filtered
+                    }
+                }
+                Err(_) => {
+                    return DaemonResponse::Error {
+                        message: "audit event buffer lock poisoned".to_string(),
+                    }
+                }
+            };
+            DaemonResponse::AuditList { events }
+        }
+        DaemonRequest::FlushTelemetry => {
+            guard.telemetry.flush_otlp();
+            DaemonResponse::Ok {
+                message: "telemetry flushed".to_string(),
+            }
+        }
+        DaemonRequest::Shutdown => {
+            tracing::info!("received IPC shutdown request");
+            guard.shutdown_requested.store(true, Ordering::SeqCst);
+            guard.shutdown_all_proxies();
+            guard.telemetry.flush_otlp();
+            DaemonResponse::Ok {
+                message: "shutting down".to_string(),
+            }
+        }
+    }
+}
+
+/// Validates policy, generates credentials, starts the egress proxy, and registers a sandbox.
+///
+/// Allocates a CSPRNG `gs-<12-hex>` ID if omitted and a 256-bit `hmac_secret`,
+/// then persists the redacted `SandboxRecord`.
+fn register_sandbox(
+    guard: &mut DaemonState,
+    requested_id: Option<String>,
+    name: Option<String>,
+    workdir: String,
+    policy_path: String,
+    listen_tcp: Option<String>,
+    require_hmac: bool,
+) -> DaemonResponse {
+    let policy_file = Path::new(&policy_path);
+    let policy = match PolicyManifest::from_yaml_file(policy_file) {
+        Ok(p) => p,
+        Err(err) => {
+            return DaemonResponse::Error {
+                message: format!("failed to load policy {policy_path}: {err}"),
+            }
+        }
+    };
+    if let Err(errs) = policy.validate() {
+        return DaemonResponse::Error {
+            message: format!("invalid policy {policy_path}: {}", errs.join("; ")),
+        };
+    }
+
+    let sandbox_id = match requested_id.filter(|s| !s.trim().is_empty()) {
+        Some(id) => {
+            if guard.sandboxes.contains_key(&id) {
+                return DaemonResponse::Error {
+                    message: format!("sandbox_id already registered: {id}"),
+                };
+            }
+            id
+        }
+        None => {
+            let tok = match generate_capability_token() {
+                Ok(t) => t,
+                Err(err) => {
+                    return DaemonResponse::Error {
+                        message: format!("failed to generate sandbox_id: {err}"),
+                    }
+                }
+            };
+            format!("gs-{}", &tok[..12])
+        }
+    };
+
+    let hmac_secret = match generate_capability_token() {
+        Ok(s) => s,
+        Err(err) => {
+            return DaemonResponse::Error {
+                message: format!("failed to generate hmac_secret: {err}"),
+            }
+        }
+    };
+
+    let socket_dir = guard.config.state_dir.join("sandboxes").join(&sandbox_id);
+    if let Err(err) = ensure_secure_dir(&socket_dir, 0o700) {
+        return DaemonResponse::Error { message: err };
+    }
+
+    let proxy_cfg = ProxySessionConfig {
+        sandbox_id: sandbox_id.clone(),
+        policy: Arc::new(policy),
+        hmac_secret: hmac_secret.clone(),
+        require_hmac,
+        flags: guard.flags.clone(),
+        host_gateway_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+    };
+
+    let (proxy, egress_uds, egress_tcp) = match listen_tcp {
+        Some(tcp_str) => {
+            let tcp_addr: SocketAddr = match tcp_str.parse() {
+                Ok(a) => a,
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&socket_dir);
+                    return DaemonResponse::Error {
+                        message: format!("invalid listen_tcp '{tcp_str}': {err}"),
+                    };
+                }
+            };
+            match start_tcp_proxy(tcp_addr, proxy_cfg, Some(Arc::clone(&guard.audit_events))) {
+                Ok(handle) => {
+                    let bound = handle.local_tcp_addr().map(|a| a.to_string());
+                    (handle, None, bound)
+                }
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&socket_dir);
+                    return DaemonResponse::Error {
+                        message: format!("failed to start TCP egress proxy: {err}"),
+                    };
+                }
+            }
+        }
+        None => {
+            let uds_path = socket_dir.join("egress.sock");
+            match start_uds_proxy(&uds_path, proxy_cfg, Some(Arc::clone(&guard.audit_events))) {
+                Ok(handle) => {
+                    let actual_uds = handle
+                        .uds_path()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| uds_path.to_string_lossy().into_owned());
+                    (handle, Some(actual_uds), None)
+                }
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&socket_dir);
+                    return DaemonResponse::Error {
+                        message: format!("failed to start UDS egress proxy: {err}"),
+                    };
+                }
+            }
+        }
+    };
+
+    let now = unix_time_secs();
+    let record = SandboxRecord {
+        sandbox_id: sandbox_id.clone(),
+        name,
+        pid: None,
+        workdir,
+        policy_path,
+        egress_uds: egress_uds.clone(),
+        egress_tcp: egress_tcp.clone(),
+        hmac_secret_redacted: redact_secret(&hmac_secret),
+        created_at_secs: now,
+        last_activity_secs: now,
+        status: "running".to_string(),
+    };
+
+    guard.sandboxes.insert(
+        sandbox_id.clone(),
+        ManagedSandbox {
+            record,
+            proxy: Some(proxy),
+            socket_dir,
+        },
+    );
+
+    if let Err(err) = guard.sync_and_persist() {
+        return DaemonResponse::Error { message: err };
+    }
+
+    tracing::info!(sandbox_id = %sandbox_id, "registered sandbox and started egress proxy");
+    DaemonResponse::SandboxRegistered {
+        sandbox_id,
+        egress_uds,
+        egress_tcp,
+        hmac_secret,
+    }
+}

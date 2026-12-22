@@ -1,0 +1,306 @@
+# PenguinTech Default gVisor Sandbox Agent Policy (OpenShell Policy Schema v1 Superset)
+# Installed to ~/.config/gshell/agent-policy.yaml by setup-gshell.sh.
+# Validated offline with: gshell policy lint config/gshell/agent-policy.yaml
+
+version: 1
+
+filesystem_policy:
+  include_workdir: true
+  read_only:
+    - /usr
+    - /lib
+    - /lib64
+    - /bin
+    - /sbin
+    - /etc
+  read_write:
+    - /tmp
+    - /dev/null
+    - /dev/ptmx
+    - /dev/pts
+    - /workspace/project
+    - /workspace/.git-common
+    - /sandbox
+    - /home/ubuntu
+    - /home/sandbox
+
+landlock:
+  compatibility: best_effort
+
+resources:
+  cpus: 4
+  mem_mib: 4096
+  pids_max: 1024
+  nofile: 65536
+
+gvisor:
+  linux_platform: systrap
+  macos_platform: hvf
+  overlay: memory
+  directfs: true
+  allow_userns: true
+  enforce_tls_sni: true
+  enforce_binary_identity: true
+
+env:
+  pass_through:
+    - TERM
+    - COLORTERM
+    - LANG
+    - LC_ALL
+    - NO_COLOR
+    - FORCE_COLOR
+    - TZ
+    - EDITOR
+    - VISUAL
+  set: {}
+
+network_policies:
+  penguintech_cloud:
+    name: penguintech-cloud
+    endpoints:
+      - host: "*.penguintech.cloud"
+        port: 443
+      - host: "*.penguintech.io"
+        port: 443
+      - host: "*.penguincloud.io"
+        port: 443
+    binaries:
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/local/bin/aia
+      - path: /usr/local/bin/penguin
+      - path: /usr/bin/node
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+      - path: /usr/bin/git
+
+  model_providers:
+    name: model-providers
+    endpoints:
+      - host: "*.anthropic.com"
+        port: 443
+      - host: api.openai.com
+        port: 443
+      - host: auth.openai.com
+        port: 443
+      - host: chatgpt.com
+        port: 443
+      - host: claude.ai
+        port: 443
+      - host: claude.com
+        port: 443
+      - host: generativelanguage.googleapis.com
+        port: 443
+      - host: oauth2.googleapis.com
+        port: 443
+      - host: accounts.google.com
+        port: 443
+      - host: "*.googleapis.com"
+        port: 443
+    binaries:
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/bin/node
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+
+  github:
+    name: github
+    endpoints:
+      - host: github.com
+        port: 443
+      - host: api.github.com
+        port: 443
+      - host: api.githubcopilot.com
+        port: 443
+      - host: "*.githubusercontent.com"
+        port: 443
+      - host: ghcr.io
+        port: 443
+    binaries:
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/bin/node
+      - path: /usr/bin/git
+      - path: /usr/bin/gh
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+
+  package_registries:
+    name: package-registries
+    endpoints:
+      - host: pypi.org
+        port: 443
+      - host: files.pythonhosted.org
+        port: 443
+      - host: registry.npmjs.org
+        port: 443
+      - host: crates.io
+        port: 443
+      - host: static.crates.io
+        port: 443
+      - host: proxy.golang.org
+        port: 443
+      - host: dl.rust-lang.org
+        port: 443
+      - host: static.rust-lang.org
+        port: 443
+    binaries:
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/local/bin/uv
+      - path: /usr/bin/node
+      - path: /usr/bin/npm
+      - path: /usr/bin/cargo
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+
+  cdn_releases:
+    name: cdn-releases
+    endpoints:
+      - host: gvisor.dev
+        port: 443
+      - host: storage.googleapis.com
+        port: 443
+      - host: objects.githubusercontent.com
+        port: 443
+      - host: release-assets.githubusercontent.com
+        port: 443
+    binaries:
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/bin/gh
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+
+  public_docs:
+    name: public-docs
+    endpoints:
+      - host: docs.rs
+        port: 443
+      - host: developer.mozilla.org
+        port: 443
+      - host: docs.python.org
+        port: 443
+      - host: nodejs.org
+        port: 443
+    binaries:
+      - path: /usr/local/bin/gshell-safe-fetch-mcp
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+
+  searxng_local:
+    name: searxng-local
+    endpoints:
+      - host: host.gshell.internal
+        port: 18888
+        allow_private: true
+      - host: host.openshell.internal
+        port: 18888
+        allow_private: true
+      - host: 127.0.0.1
+        port: 18888
+        allow_private: true
+    binaries:
+      - path: /usr/local/bin/gshell-safe-fetch-mcp
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+
+  aa_edge:
+    name: aa-edge
+    endpoints:
+      - host: host.gshell.internal
+        port: 8785
+        allow_private: true
+      - host: host.openshell.internal
+        port: 8785
+        allow_private: true
+      - host: 127.0.0.1
+        port: 8785
+        allow_private: true
+    binaries:
+      - path: /usr/local/bin/aia
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+
+  gemini_google:
+    name: gemini-google
+    endpoints:
+      - host: generativelanguage.googleapis.com
+        port: 443
+      - host: oauth2.googleapis.com
+        port: 443
+      - host: accounts.google.com
+        port: 443
+      - host: cloudcode-pa.googleapis.com
+        port: 443
+      - host: "*.googleapis.com"
+        port: 443
+      - host: ai.google.dev
+        port: 443
+    binaries:
+      - path: /usr/local/bin/agy
+      - path: /usr/bin/node
+      - path: /usr/bin/curl
+      - path: /usr/bin/python3
+
+  claude_auth:
+    name: claude-auth
+    endpoints:
+      - host: claude.ai
+        port: 443
+      - host: claude.com
+        port: 443
+      - host: console.anthropic.com
+        port: 443
+      - host: platform.claude.com
+        port: 443
+      - host: "*.anthropic.com"
+        port: 443
+    binaries:
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/bin/node
+      - path: /usr/bin/curl
+
+  codex_openai:
+    name: codex-openai
+    endpoints:
+      - host: api.openai.com
+        port: 443
+      - host: auth.openai.com
+        port: 443
+      - host: chatgpt.com
+        port: 443
+      - host: "*.openai.com"
+        port: 443
+    binaries:
+      - path: /usr/local/bin/codex
+      - path: /usr/bin/node
+      - path: /usr/bin/curl
