@@ -111,7 +111,8 @@ fn cmd_internal_exec_runsc(
     runsc_args: &[String],
 ) -> Result<i32, String> {
     use gshell_core::landlock::{
-        enforce_ruleset_fd_pre_exec, prepare_landlock_ruleset, LandlockPlan, PreparedLandlock,
+        enforce_ruleset_fd_pre_exec, prepare_landlock_for_linux_runsc, LandlockPlan,
+        PreparedLandlock,
     };
     use std::os::unix::process::CommandExt;
     use std::process::Command;
@@ -121,7 +122,7 @@ fn cmd_internal_exec_runsc(
             .map_err(|e| format!("failed to read landlock plan {}: {e}", plan_path.display()))?;
         let plan: LandlockPlan = serde_json::from_str(&raw)
             .map_err(|e| format!("failed to parse landlock plan {}: {e}", plan_path.display()))?;
-        Some(prepare_landlock_ruleset(&plan)?)
+        Some(prepare_landlock_for_linux_runsc(&plan)?)
     } else {
         None
     };
@@ -589,22 +590,11 @@ fn cmd_tools(sub: ToolsCommand) -> Result<i32, String> {
                     print!("{script}");
                     return Ok(0);
                 }
-                let stage_dir = agents_dir.join(agent.as_str());
-                std::fs::create_dir_all(&stage_dir).map_err(|e| {
-                    format!(
-                        "failed to create agent stage dir {}: {e}",
-                        stage_dir.display()
-                    )
-                })?;
-                run_provision_script_with_binds(
-                    &rootfs,
-                    &script,
-                    &[(stage_dir.clone(), GUEST_AGENT_MOUNT_DIR.to_string(), false)],
-                )?;
+                let _ = stage_agent_atomic(&tm, agent, &rootfs, &agents_dir, norm_arch, None)?;
                 println!(
                     "Provisioned agent '{}' in {}",
                     agent.as_str(),
-                    stage_dir.display()
+                    agents_dir.join(agent.as_str()).display()
                 );
                 return Ok(0);
             }
@@ -717,23 +707,14 @@ fn cmd_rootfs(sub: RootfsCommand) -> Result<i32, String> {
             run_provision_script(&rootfs, &script)?;
             let mut agents_staged = 0usize;
             for agent in &selected_agents {
-                let stage_dir = agents_dir.join(agent.as_str());
-                std::fs::create_dir_all(&stage_dir).map_err(|e| {
-                    format!(
-                        "failed to create agent stage dir {}: {e}",
-                        stage_dir.display()
-                    )
-                })?;
-                let ov_summary =
-                    stage_agent_host_overlays(&tm, *agent, &stage_dir, norm_arch, &search_dirs)?;
-                agents_staged += ov_summary.len();
-                if let Some(a_script) = tm.render_agent_provision_script(*agent, norm_arch)? {
-                    run_provision_script_with_binds(
-                        &rootfs,
-                        &a_script,
-                        &[(stage_dir, GUEST_AGENT_MOUNT_DIR.to_string(), false)],
-                    )?;
-                }
+                agents_staged += stage_agent_atomic(
+                    &tm,
+                    *agent,
+                    &rootfs,
+                    &agents_dir,
+                    norm_arch,
+                    Some(&search_dirs),
+                )?;
             }
             println!(
                 "Built rootfs at {} ({} layers, {} base overlays, {} agents, {} agent overlays)",
@@ -829,7 +810,7 @@ fn cmd_doctor(json_out: bool) -> Result<i32, String> {
     let staged_agents: Vec<&'static str> = AgentKind::ALL
         .iter()
         .copied()
-        .filter(|a| agents_dir.join(a.as_str()).is_dir())
+        .filter(|a| a.is_staged_in(&agents_dir))
         .map(AgentKind::as_str)
         .collect();
     let userns_res = userns::probe_rootless_userns();
@@ -1084,26 +1065,213 @@ fn select_manifest_agents(tm: &ToolsManifest, requested: &[AgentKind]) -> Vec<Ag
     out
 }
 
-/// Executes a rendered provisioning shell script inside `rootfs` using gVisor `runsc`.
+/// Generates a nanosecond-resolution nonce for unique staging and backup paths.
+fn unique_nonce() -> u128 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed) as u128;
+    ts.wrapping_add(seq)
+}
+
+/// Renders the in-sandbox runner script that provisions and persists `/` to `/run/gshell-rootfs-out`.
+///
+/// Omits `--one-file-system` because gVisor `overlay2` reports distinct `st_dev`
+/// values across lower and upper layers.
+fn render_persist_runner_script() -> &'static str {
+    "#!/bin/bash\n\
+set -euo pipefail\n\
+/bin/bash -euo pipefail /run/gshell-provision.sh\n\
+printf '[gshell] Persisting provisioned rootfs...\\n'\n\
+tar --warning=no-file-ignored \\\n\
+  --exclude='./dev' \\\n\
+  --exclude='./proc' \\\n\
+  --exclude='./sys' \\\n\
+  --exclude='./run' \\\n\
+  --exclude='./tmp' \\\n\
+  --exclude='./var/tmp' \\\n\
+  --exclude='./etc/resolv.conf' \\\n\
+  --exclude='./var/cache/apt/archives/*.deb' \\\n\
+  -cf - -C / . \\\n\
+  | tar --no-same-owner -xp --delay-directory-restore -f - -C /run/gshell-rootfs-out\n\
+mkdir -p \\\n\
+  /run/gshell-rootfs-out/dev \\\n\
+  /run/gshell-rootfs-out/proc \\\n\
+  /run/gshell-rootfs-out/sys \\\n\
+  /run/gshell-rootfs-out/run \\\n\
+  /run/gshell-rootfs-out/run/gshell \\\n\
+  /run/gshell-rootfs-out/tmp \\\n\
+  /run/gshell-rootfs-out/var/tmp \\\n\
+  /run/gshell-rootfs-out/opt/gshell-agent \\\n\
+  /run/gshell-rootfs-out/workspace \\\n\
+  /run/gshell-rootfs-out/sandbox \\\n\
+  /run/gshell-rootfs-out/mnt \\\n\
+  /run/gshell-rootfs-out/etc\n\
+chmod 1777 /run/gshell-rootfs-out/tmp /run/gshell-rootfs-out/var/tmp\n\
+: > /run/gshell-rootfs-out/etc/resolv.conf\n"
+}
+
+/// Recursively adds owner `rwx` bits to directories under `dir` without following symlinks.
+fn ensure_dirs_writable(dir: &Path) -> std::io::Result<()> {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_dir() {
+        return Ok(());
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700));
+    }
+    for entry_res in fs::read_dir(dir)? {
+        let entry = entry_res?;
+        let path = entry.path();
+        let entry_meta = fs::symlink_metadata(&path)?;
+        if entry_meta.file_type().is_dir() {
+            ensure_dirs_writable(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes a directory tree after making read-only subdirectories owner-writable.
+fn remove_dir_all_writable(dir: &Path) -> std::io::Result<()> {
+    ensure_dirs_writable(dir)?;
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Atomically replaces `target` with `replacement` using a sibling backup rename.
+///
+/// Rolls `backup -> target` back if moving `replacement` into place fails, and
+/// cleans up the previous tree best-effort (including read-only `0555` subdirs).
+fn swap_directory_atomic(target: &Path, replacement: &Path) -> Result<(), String> {
+    use std::fs;
+
+    if target.symlink_metadata().is_err() {
+        return fs::rename(replacement, target).map_err(|e| {
+            format!(
+                "failed to move {} -> {}: {e}",
+                replacement.display(),
+                target.display()
+            )
+        });
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let backup = parent.join(format!(
+        ".gshell-swap-old-{}-{}",
+        process::id(),
+        unique_nonce()
+    ));
+    fs::rename(target, &backup).map_err(|e| {
+        format!(
+            "failed to move previous directory {} -> {}: {e}",
+            target.display(),
+            backup.display()
+        )
+    })?;
+    if let Err(err) = fs::rename(replacement, target) {
+        let _ = fs::rename(&backup, target);
+        return Err(format!(
+            "failed to move replacement {} -> {} (rolled back previous directory): {err}",
+            replacement.display(),
+            target.display()
+        ));
+    }
+    let _ = remove_dir_all_writable(&backup);
+    Ok(())
+}
+
+/// Stages one agent into a temporary directory and atomically swaps it into `agents_dir/<agent>`.
+///
+/// Removes the temporary directory on any error so failed builds never leave empty agent folders.
+fn stage_agent_atomic(
+    tm: &ToolsManifest,
+    agent: AgentKind,
+    rootfs: &Path,
+    agents_dir: &Path,
+    norm_arch: &str,
+    search_dirs: Option<&[PathBuf]>,
+) -> Result<usize, String> {
+    use std::fs;
+
+    fs::create_dir_all(agents_dir)
+        .map_err(|e| format!("failed to create agents dir {}: {e}", agents_dir.display()))?;
+    let tmp_stage = agents_dir.join(format!(
+        ".staging-{}-{}-{}",
+        agent.as_str(),
+        process::id(),
+        unique_nonce()
+    ));
+    fs::create_dir_all(&tmp_stage).map_err(|e| {
+        format!(
+            "failed to create temporary agent stage dir {}: {e}",
+            tmp_stage.display()
+        )
+    })?;
+
+    let stage_res = (|| -> Result<usize, String> {
+        let ov_count = if let Some(dirs) = search_dirs {
+            stage_agent_host_overlays(tm, agent, &tmp_stage, norm_arch, dirs)?.len()
+        } else {
+            0
+        };
+        if let Some(a_script) = tm.render_agent_provision_script(agent, norm_arch)? {
+            run_provision_script_with_binds(
+                rootfs,
+                &a_script,
+                &[(tmp_stage.clone(), GUEST_AGENT_MOUNT_DIR.to_string(), false)],
+                false,
+            )?;
+        }
+        swap_directory_atomic(&agents_dir.join(agent.as_str()), &tmp_stage)?;
+        Ok(ov_count)
+    })();
+
+    if stage_res.is_err() {
+        let _ = remove_dir_all_writable(&tmp_stage);
+    }
+    stage_res
+}
+
+/// Executes a rendered provisioning shell script inside `rootfs` and persists changes atomically.
 fn run_provision_script(rootfs: &Path, script: &str) -> Result<(), String> {
-    run_provision_script_with_binds(rootfs, script, &[])
+    run_provision_script_with_binds(rootfs, script, &[], true)
 }
 
 /// Executes a rendered provisioning shell script inside `rootfs` with extra bind mounts.
 ///
-/// Builds an ephemeral OCI bundle with `--network=host`, binds `/etc/resolv.conf`,
-/// `APT::Sandbox::User "root"`, and any `extra_binds`, wraps `runsc` with
-/// `unshare -Ur` when non-root, and cleans up the bundle directory unconditionally.
+/// Builds an ephemeral OCI bundle with `--network=host` and explicit
+/// `--overlay2=root:self`, binds `/run` tmpfs, `/etc/resolv.conf`,
+/// `APT::Sandbox::User "root"`, and any `extra_binds`. When `persist_rootfs` is
+/// `true`, streams `/` out to a sibling staging directory and atomically swaps
+/// it into `rootfs` on success.
 #[cfg(target_os = "linux")]
 fn run_provision_script_with_binds(
     rootfs: &Path,
     script: &str,
     extra_binds: &[(PathBuf, String, bool)],
+    persist_rootfs: bool,
 ) -> Result<(), String> {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     if !rootfs.is_dir() {
         return Err(format!(
@@ -1124,10 +1292,7 @@ fn run_provision_script_with_binds(
         })?
     };
 
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let nonce = unique_nonce();
     let pid = process::id();
     let provision_dir = env::temp_dir().join(format!("gshell-provision-{pid}-{nonce}"));
     let state_dir = provision_dir.join("state");
@@ -1135,6 +1300,22 @@ fn run_provision_script_with_binds(
         .map_err(|e| format!("failed to create {}: {e}", state_dir.display()))?;
     let _ = fs::set_permissions(&provision_dir, fs::Permissions::from_mode(0o700));
     let _ = fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700));
+
+    let rootfs_next_opt = if persist_rootfs {
+        let parent = canonical_rootfs.parent().ok_or_else(|| {
+            format!(
+                "rootfs {} has no parent directory",
+                canonical_rootfs.display()
+            )
+        })?;
+        let next = parent.join(format!(".gshell-rootfs-next-{pid}-{nonce}"));
+        fs::create_dir_all(&next)
+            .map_err(|e| format!("failed to create {}: {e}", next.display()))?;
+        let _ = fs::set_permissions(&next, fs::Permissions::from_mode(0o755));
+        Some(next)
+    } else {
+        None
+    };
 
     let res = (|| -> Result<(), String> {
         let script_path = provision_dir.join("provision.sh");
@@ -1170,6 +1351,12 @@ fn run_provision_script_with_binds(
                 "options": ["nosuid", "nodev", "mode=1777"]
             }),
             json!({
+                "destination": "/run",
+                "type": "tmpfs",
+                "source": "tmpfs",
+                "options": ["nosuid", "nodev", "mode=755"]
+            }),
+            json!({
                 "destination": "/run/gshell-provision.sh",
                 "type": "bind",
                 "source": script_path.to_string_lossy(),
@@ -1195,6 +1382,30 @@ fn run_provision_script_with_binds(
                 "options": ["rbind", "ro"]
             }));
         }
+
+        let entry_script = if let Some(ref rootfs_next) = rootfs_next_opt {
+            let runner_path = provision_dir.join("provision-runner.sh");
+            fs::write(&runner_path, render_persist_runner_script().as_bytes())
+                .map_err(|e| format!("failed to write {}: {e}", runner_path.display()))?;
+            fs::set_permissions(&runner_path, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("failed to chmod {}: {e}", runner_path.display()))?;
+            mounts.push(json!({
+                "destination": "/run/gshell-provision-runner.sh",
+                "type": "bind",
+                "source": runner_path.to_string_lossy(),
+                "options": ["rbind", "ro"]
+            }));
+            mounts.push(json!({
+                "destination": "/run/gshell-rootfs-out",
+                "type": "bind",
+                "source": rootfs_next.to_string_lossy(),
+                "options": ["rbind", "rw"]
+            }));
+            "/run/gshell-provision-runner.sh"
+        } else {
+            "/run/gshell-provision.sh"
+        };
+
         for (host_path, guest_path, read_only) in extra_binds {
             let mode = if *read_only { "ro" } else { "rw" };
             mounts.push(json!({
@@ -1246,7 +1457,7 @@ fn run_provision_script_with_binds(
             "process": {
                 "terminal": false,
                 "user": { "uid": 0, "gid": 0 },
-                "args": ["/bin/bash", "-euo", "pipefail", "/run/gshell-provision.sh"],
+                "args": ["/bin/bash", "-euo", "pipefail", entry_script],
                 "env": env_vars,
                 "cwd": "/",
                 "noNewPrivileges": false,
@@ -1280,6 +1491,7 @@ fn run_provision_script_with_binds(
         cmd.args([
             "--platform=systrap",
             "--network=host",
+            "--overlay2=root:self",
             "--ignore-cgroups",
             "--directfs",
             "--root",
@@ -1304,10 +1516,25 @@ fn run_provision_script_with_binds(
         if !status.success() {
             return Err(format!("provisioning script exited with status {status}"));
         }
+
+        if let Some(ref rootfs_next) = rootfs_next_opt {
+            if !rootfs_next.join("usr").is_dir() || !rootfs_next.join("etc").is_dir() {
+                return Err(format!(
+                    "persisted rootfs {} is incomplete (missing usr/ or etc/)",
+                    rootfs_next.display()
+                ));
+            }
+            swap_directory_atomic(&canonical_rootfs, rootfs_next)?;
+        }
         Ok(())
     })();
 
     let _ = fs::remove_dir_all(&provision_dir);
+    if res.is_err() {
+        if let Some(ref rootfs_next) = rootfs_next_opt {
+            let _ = remove_dir_all_writable(rootfs_next);
+        }
+    }
     res
 }
 
@@ -1319,6 +1546,7 @@ fn run_provision_script_with_binds(
     _rootfs: &Path,
     _script: &str,
     _extra_binds: &[(PathBuf, String, bool)],
+    _persist_rootfs: bool,
 ) -> Result<(), String> {
     Err("guest Linux rootfs provisioning requires a Linux host with runsc".to_string())
 }
@@ -1694,7 +1922,170 @@ mod tests {
         .expect_err("missing agent stage must fail")
         .contains("not staged"));
 
+        // Empty agent directory must still be treated as not staged.
+        let empty_codex = agents_dir.join("codex");
+        fs::create_dir_all(&empty_codex).expect("mkdir empty codex");
+        assert!(runner::resolve_sandbox_mounts(
+            &PolicyManifest::default(),
+            &missing_opts,
+            &workdir
+        )
+        .expect_err("empty agent stage dir must fail")
+        .contains("not staged"));
+
+        // Once bin/codex exists, resolve_sandbox_mounts succeeds.
+        fs::create_dir_all(empty_codex.join("bin")).expect("mkdir codex bin");
+        fs::write(empty_codex.join("bin/codex"), b"elf").expect("write codex");
+        let codex_resolved =
+            runner::resolve_sandbox_mounts(&PolicyManifest::default(), &missing_opts, &workdir)
+                .expect("staged codex must resolve");
+        assert!(codex_resolved
+            .host_binds
+            .iter()
+            .any(|b| b.guest_path == GUEST_AGENT_MOUNT_DIR));
+
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_render_persist_runner_script_and_atomic_swap() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let script = render_persist_runner_script();
+        assert!(script.contains("/bin/bash -euo pipefail /run/gshell-provision.sh"));
+        assert!(script.contains("--warning=no-file-ignored"));
+        assert!(script.contains("--no-same-owner -xp --delay-directory-restore"));
+        assert!(!script.contains("--one-file-system"));
+        for excl in [
+            "--exclude='./dev'",
+            "--exclude='./proc'",
+            "--exclude='./sys'",
+            "--exclude='./run'",
+            "--exclude='./tmp'",
+            "--exclude='./var/tmp'",
+            "--exclude='./etc/resolv.conf'",
+            "--exclude='./var/cache/apt/archives/*.deb'",
+        ] {
+            assert!(script.contains(excl), "missing exclude: {excl}");
+        }
+        assert!(script.contains("/run/gshell-rootfs-out/opt/gshell-agent"));
+        assert!(
+            script.contains("chmod 1777 /run/gshell-rootfs-out/tmp /run/gshell-rootfs-out/var/tmp")
+        );
+
+        let base = env::temp_dir().join(format!(
+            "gshell-swap-test-{}-{}",
+            process::id(),
+            unique_nonce()
+        ));
+        let _ = remove_dir_all_writable(&base);
+        let old_dir = base.join("rootfs");
+        let new_dir = base.join("rootfs-new");
+        fs::create_dir_all(old_dir.join("ro-sub")).expect("mkdir old ro-sub");
+        fs::write(old_dir.join("ro-sub/old.txt"), b"old").expect("write old");
+        fs::set_permissions(old_dir.join("ro-sub"), fs::Permissions::from_mode(0o555))
+            .expect("chmod 0555");
+
+        fs::create_dir_all(new_dir.join("usr")).expect("mkdir new usr");
+        fs::write(new_dir.join("usr/new.txt"), b"new").expect("write new");
+
+        // Replace existing tree containing 0555 subdir.
+        swap_directory_atomic(&old_dir, &new_dir).expect("swap existing");
+        assert!(old_dir.join("usr/new.txt").is_file());
+        assert!(!old_dir.join("ro-sub").exists());
+        assert!(!new_dir.exists());
+
+        // Replace missing target.
+        let missing_target = base.join("created");
+        let staged = base.join("staged");
+        fs::create_dir_all(&staged).expect("mkdir staged");
+        fs::write(staged.join("ok.txt"), b"ok").expect("write ok");
+        swap_directory_atomic(&missing_target, &staged).expect("swap missing");
+        assert!(missing_target.join("ok.txt").is_file());
+
+        // Exercise the exact tar export/import pipeline against a synthetic root tree.
+        let src = base.join("src");
+        let dst = base.join("dst");
+        for d in [
+            "dev",
+            "proc",
+            "sys",
+            "run",
+            "tmp",
+            "var/tmp",
+            "var/cache/apt/archives",
+            "etc",
+            "usr/bin",
+            "ro-dir",
+        ] {
+            fs::create_dir_all(src.join(d)).expect("mkdir src sub");
+        }
+        fs::create_dir_all(&dst).expect("mkdir dst");
+        fs::write(src.join("usr/bin/hello"), b"bin").expect("write hello");
+        symlink("hello", src.join("usr/bin/hello-link")).expect("symlink");
+        fs::write(src.join("dev/should-skip"), b"x").expect("write dev skip");
+        fs::write(src.join("run/should-skip"), b"x").expect("write run skip");
+        fs::write(src.join("tmp/should-skip"), b"x").expect("write tmp skip");
+        fs::write(src.join("etc/resolv.conf"), b"nameserver 1.1.1.1\n").expect("write resolv");
+        fs::write(src.join("var/cache/apt/archives/a.deb"), b"deb").expect("write deb");
+        fs::write(src.join("ro-dir/file.txt"), b"ro").expect("write ro");
+        fs::set_permissions(src.join("ro-dir"), fs::Permissions::from_mode(0o555))
+            .expect("chmod 0555 ro-dir");
+
+        let tar_cmd = format!(
+            "set -euo pipefail; \
+             tar --warning=no-file-ignored \
+               --exclude='./dev' --exclude='./proc' --exclude='./sys' \
+               --exclude='./run' --exclude='./tmp' --exclude='./var/tmp' \
+               --exclude='./etc/resolv.conf' --exclude='./var/cache/apt/archives/*.deb' \
+               -cf - -C '{}' . \
+               | tar --no-same-owner -xp --delay-directory-restore -f - -C '{}'; \
+             mkdir -p '{}/dev' '{}/proc' '{}/sys' '{}/run/gshell' '{}/tmp' '{}/var/tmp' '{}/opt/gshell-agent' '{}/workspace' '{}/sandbox' '{}/mnt' '{}/etc'; \
+             chmod 1777 '{}/tmp' '{}/var/tmp'; \
+             : > '{}/etc/resolv.conf'",
+            src.display(),
+            dst.display(),
+            dst.display(),
+            dst.display(),
+            dst.display(),
+            dst.display(),
+            dst.display(),
+            dst.display(),
+            dst.display(),
+            dst.display(),
+            dst.display(),
+            dst.display(),
+            dst.display(),
+            dst.display(),
+            dst.display(),
+            dst.display(),
+        );
+        let status = process::Command::new("/bin/bash")
+            .arg("-c")
+            .arg(&tar_cmd)
+            .status()
+            .expect("run tar pipeline");
+        assert!(status.success(), "tar pipeline failed: {status}");
+        assert!(dst.join("usr/bin/hello").is_file());
+        assert!(dst
+            .join("usr/bin/hello-link")
+            .symlink_metadata()
+            .expect("link meta")
+            .file_type()
+            .is_symlink());
+        assert!(dst.join("ro-dir/file.txt").is_file());
+        assert!(!dst.join("dev/should-skip").exists());
+        assert!(!dst.join("run/should-skip").exists());
+        assert!(!dst.join("tmp/should-skip").exists());
+        assert!(!dst.join("var/cache/apt/archives/a.deb").exists());
+        assert!(dst.join("opt/gshell-agent").is_dir());
+        assert!(dst.join("run/gshell").is_dir());
+        assert_eq!(
+            fs::read_to_string(dst.join("etc/resolv.conf")).expect("read resolv"),
+            ""
+        );
+
+        remove_dir_all_writable(&base).expect("cleanup swap test");
     }
 
     #[test]

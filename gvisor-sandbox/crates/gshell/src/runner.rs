@@ -21,7 +21,7 @@ use gshell_core::ipc::{
 };
 #[cfg(target_os = "linux")]
 use gshell_core::landlock::{
-    enforce_ruleset_fd_pre_exec, prepare_landlock_ruleset, PreparedLandlock,
+    enforce_ruleset_fd_pre_exec, prepare_landlock_for_linux_runsc, PreparedLandlock,
 };
 use gshell_core::layering::LayerKind;
 use gshell_core::peer_cred::ensure_user_scoped_dir;
@@ -254,7 +254,7 @@ pub fn resolve_sandbox_mounts(
                     read_only: true,
                 },
             );
-        } else if agent_stage_dir.is_dir() {
+        } else if agent.is_staged_in(&opts.agents_dir) {
             let host_path = fs::canonicalize(&agent_stage_dir).unwrap_or(agent_stage_dir);
             bind_map.insert(
                 GUEST_AGENT_MOUNT_DIR.to_string(),
@@ -482,8 +482,12 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
     } else {
         "runsc"
     };
-    let runtime_bin_dir =
-        find_runtime_binary(runtime_bin_name).and_then(|p| p.parent().map(Path::to_path_buf));
+    let runtime_bin_dir = find_runtime_binary(runtime_bin_name).and_then(|p| {
+        fs::canonicalize(&p)
+            .unwrap_or(p)
+            .parent()
+            .map(Path::to_path_buf)
+    });
     let host_home_dir = env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -496,9 +500,15 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
             None
         };
 
+    let rootfs_dir = if !opts.dry_run && opts.rootfs.exists() {
+        fs::canonicalize(&opts.rootfs).unwrap_or_else(|_| opts.rootfs.clone())
+    } else {
+        opts.rootfs.clone()
+    };
+
     let compile_input = SandboxCompileInput {
         sandbox_id: session.sandbox_id.clone(),
-        rootfs_dir: opts.rootfs.clone(),
+        rootfs_dir,
         bundle_dir: bundle_dir.clone(),
         workdir_guest: resolved.workdir_guest,
         command: opts.command.clone(),
@@ -737,14 +747,8 @@ fn run_platform_plan(
             None
         };
 
+        let prepared_ll = prepare_landlock_for_linux_runsc(&plan.landlock_plan)?;
         let (mut cmd, prepared_ll_opt) = if let Some(systemd_run) = systemd_run_opt {
-            let ll_plan_path = bundle_dir.join("landlock-plan.json");
-            let ll_json = serde_json::to_string(&plan.landlock_plan)
-                .map_err(|e| format!("failed to serialize landlock plan: {e}"))?;
-            fs::write(&ll_plan_path, ll_json.as_bytes())
-                .map_err(|e| format!("failed to write {}: {e}", ll_plan_path.display()))?;
-            let _ = fs::set_permissions(&ll_plan_path, fs::Permissions::from_mode(0o600));
-
             let current_exe = env::current_exe()
                 .map_err(|e| format!("failed to resolve current gshell executable: {e}"))?;
             let mut c = Command::new(systemd_run);
@@ -752,14 +756,22 @@ fn run_platform_plan(
             c.arg("--");
             c.arg(current_exe);
             c.arg("__exec-runsc");
-            c.arg("--landlock-plan");
-            c.arg(&ll_plan_path);
+            if matches!(prepared_ll, PreparedLandlock::Ready(_)) {
+                let ll_plan_path = bundle_dir.join("landlock-plan.json");
+                let ll_json = serde_json::to_string(&plan.landlock_plan)
+                    .map_err(|e| format!("failed to serialize landlock plan: {e}"))?;
+                fs::write(&ll_plan_path, ll_json.as_bytes())
+                    .map_err(|e| format!("failed to write {}: {e}", ll_plan_path.display()))?;
+                let _ = fs::set_permissions(&ll_plan_path, fs::Permissions::from_mode(0o600));
+                c.arg("--landlock-plan");
+                c.arg(&ll_plan_path);
+            }
+            drop(prepared_ll);
             c.arg("--");
             c.arg(&runsc_bin);
             c.args(&full_runsc_args);
             (c, None)
         } else {
-            let prepared_ll = prepare_landlock_ruleset(&plan.landlock_plan)?;
             let uid = unsafe { libc::geteuid() };
             let gid = unsafe { libc::getegid() };
             let ll_fd_opt = match prepared_ll {

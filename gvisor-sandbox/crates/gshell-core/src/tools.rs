@@ -442,6 +442,7 @@ impl ToolsManifest {
 
         if !spec.npm.is_empty() {
             let pkgs: Vec<String> = spec.npm.iter().map(|p| shell_quote(p)).collect();
+            script.push_str("export NPM_CONFIG_CACHE=/tmp/npm-cache\n");
             script.push_str(&format!(
                 "npm install -g --prefix {q_prefix} {}\n\n",
                 pkgs.join(" ")
@@ -491,7 +492,7 @@ impl ToolsManifest {
         }
 
         // Pre-create standard mountpoints so read_only_root sandboxes never hit EROFS.
-        script.push_str("mkdir -p /workspace /sandbox /mnt /run/gshell\n\n");
+        script.push_str("mkdir -p /workspace /sandbox /mnt /run/gshell /opt/gshell-agent\n\n");
 
         if !self.apt.is_empty() {
             let pkgs: Vec<String> = self.apt.iter().map(|p| shell_quote(p)).collect();
@@ -816,6 +817,7 @@ host_overlays:
             .render_provision_script("x86_64", None)
             .expect("render full");
         assert!(full.contains("set -euo pipefail"));
+        assert!(full.contains("mkdir -p /workspace /sandbox /mnt /run/gshell /opt/gshell-agent"));
         assert!(full.contains("apt-get install -y --no-install-recommends 'curl' 'git'"));
         assert!(full.contains("--break-system-packages 'httpx'"));
         assert!(full.contains("npm install -g '@anthropic-ai/claude-code'"));
@@ -944,6 +946,7 @@ wrapper_scripts:
             .render_agent_provision_script(AgentKind::Claude, "amd64")
             .expect("render claude")
             .expect("claude script");
+        assert!(claude_script.contains("export NPM_CONFIG_CACHE=/tmp/npm-cache"));
         assert!(claude_script
             .contains("npm install -g --prefix '/opt/gshell-agent' '@anthropic-ai/claude-code'"));
         assert!(manifest

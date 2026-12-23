@@ -27,6 +27,7 @@ apt:
   - openssh-client
   - python3
   - ripgrep
+  - socat
 
 pip: []
 

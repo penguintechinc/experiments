@@ -72,7 +72,7 @@ render_profile() {
 abi <abi/4.0>,
 include <tunables/global>
 
-profile gshell ${prefix}/{gshell,runsc} flags=(unconfined) {
+profile gshell ${prefix}/{gshell,runsc,gvisor-bin/*} flags=(unconfined) {
   userns,
 }
 EOF
@@ -155,7 +155,7 @@ main() {
     echo "install-apparmor-ubuntu: neither apparmor_parser nor systemctl found after writing ${profile_path}" >&2
     exit 1
   fi
-  echo "[OK]    Installed and loaded AppArmor profile: ${profile_path} (${install_dir}/{gshell,runsc})"
+  echo "[OK]    Installed and loaded AppArmor profile: ${profile_path} (${install_dir}/{gshell,runsc,gvisor-bin/*})"
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then

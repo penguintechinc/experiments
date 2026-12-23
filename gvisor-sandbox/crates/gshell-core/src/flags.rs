@@ -16,6 +16,10 @@ pub const FLAG_DISABLE_BINARY_CHECK: &str = "gshell.disable-binary-check";
 pub const FLAG_DISABLE_SEATBELT: &str = "gshell.disable-seatbelt";
 /// PostHog kill-switch flag key disabling Linux host-side Landlock confinement.
 pub const FLAG_DISABLE_LANDLOCK: &str = "gshell.disable-landlock";
+/// PostHog kill-switch flag key disabling guest Landlock (`runsc --landlock=enabled`).
+pub const FLAG_DISABLE_GUEST_LANDLOCK: &str = "gshell.disable-guest-landlock";
+/// PostHog kill-switch flag key disabling guest virtual userns non-root drop (`GSHELL_ALLOW_USERNS`).
+pub const FLAG_DISABLE_GUEST_USERNS: &str = "gshell.disable-guest-userns";
 /// PostHog kill-switch flag key disabling host-side proxy credential vault injection.
 pub const FLAG_DISABLE_VAULT_INJECTION: &str = "gshell.disable-vault-injection";
 
@@ -92,6 +96,16 @@ impl FeatureFlags {
         !self.is_disabled(FLAG_DISABLE_LANDLOCK)
     }
 
+    /// Returns whether guest Landlock (`runsc --landlock=enabled`) is active.
+    pub fn guest_landlock_enabled(&self) -> bool {
+        !self.is_disabled(FLAG_DISABLE_GUEST_LANDLOCK)
+    }
+
+    /// Returns whether guest virtual user-namespace unprivileged execution is active.
+    pub fn guest_userns_enabled(&self) -> bool {
+        !self.is_disabled(FLAG_DISABLE_GUEST_USERNS)
+    }
+
     /// Returns whether host-side proxy credential vault injection is active.
     pub fn vault_injection_enabled(&self) -> bool {
         !self.is_disabled(FLAG_DISABLE_VAULT_INJECTION)
@@ -110,6 +124,8 @@ mod tests {
         assert!(flags.binary_check_enabled());
         assert!(flags.seatbelt_enabled());
         assert!(flags.landlock_enabled());
+        assert!(flags.guest_landlock_enabled());
+        assert!(flags.guest_userns_enabled());
         assert!(flags.vault_injection_enabled());
 
         let corrupt = std::env::temp_dir().join("gshell-corrupt-flags.json");
@@ -118,6 +134,8 @@ mod tests {
         let _ = fs::remove_file(&corrupt);
         assert!(flags2.sni_check_enabled());
         assert!(flags2.landlock_enabled());
+        assert!(flags2.guest_landlock_enabled());
+        assert!(flags2.guest_userns_enabled());
         assert!(flags2.vault_injection_enabled());
     }
 
@@ -153,6 +171,28 @@ mod tests {
         assert!(flags3.sni_check_enabled());
         assert!(flags3.binary_check_enabled());
         assert!(flags3.seatbelt_enabled());
+        assert!(flags3.guest_landlock_enabled());
+        assert!(flags3.guest_userns_enabled());
         assert!(flags3.vault_injection_enabled());
+
+        let path4 = std::env::temp_dir().join("gshell-guest-ll-flags.json");
+        fs::write(
+            &path4,
+            r#"{"flags":{"gshell.disable-guest-landlock":true}}"#,
+        )
+        .expect("write");
+        let flags4 = FeatureFlags::load_from(&path4);
+        let _ = fs::remove_file(&path4);
+        assert!(!flags4.guest_landlock_enabled());
+        assert!(flags4.guest_userns_enabled());
+        assert!(flags4.landlock_enabled());
+
+        let path5 = std::env::temp_dir().join("gshell-guest-userns-flags.json");
+        fs::write(&path5, r#"{"flags":{"gshell.disable-guest-userns":true}}"#).expect("write");
+        let flags5 = FeatureFlags::load_from(&path5);
+        let _ = fs::remove_file(&path5);
+        assert!(!flags5.guest_userns_enabled());
+        assert!(flags5.guest_landlock_enabled());
+        assert!(flags5.landlock_enabled());
     }
 }

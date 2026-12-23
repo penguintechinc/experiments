@@ -48,7 +48,7 @@ write_apparmor_profile() {
 abi <abi/4.0>,
 include <tunables/global>
 
-profile gshell /usr/{bin,local/bin}/{gshell,runsc} flags=(unconfined) {
+profile gshell /usr/{bin,local/bin}/{gshell,runsc,gvisor-bin/*} flags=(unconfined) {
   userns,
 }
 EOF

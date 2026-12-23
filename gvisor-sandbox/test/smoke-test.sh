@@ -263,6 +263,10 @@ else:
     runsc_args = data.get("runsc_args")
     if not isinstance(runsc_args, list):
         raise SystemExit(f"missing runsc_args in dry-run JSON: {list(data.keys())}")
+    if "--rootless" not in runsc_args:
+        raise SystemExit(f"expected --rootless in runsc_args: {runsc_args}")
+    if "--landlock=enabled" not in runsc_args:
+        raise SystemExit(f"expected --landlock=enabled in runsc_args: {runsc_args}")
     if "--directfs=false" not in runsc_args:
         raise SystemExit(f"expected --directfs=false default in runsc_args: {runsc_args}")
     oci = data.get("oci_config_json", {})
@@ -289,6 +293,8 @@ else:
     env_list = oci.get("process", {}).get("env", [])
     if "GSHELL_AGENT=claude" not in env_list:
         raise SystemExit(f"expected GSHELL_AGENT=claude in env: {env_list}")
+    if "GSHELL_ALLOW_USERNS=1" not in env_list:
+        raise SystemExit(f"expected GSHELL_ALLOW_USERNS=1 in env: {env_list}")
     if not any(e.startswith("PATH=/opt/gshell-agent/bin:") for e in env_list):
         raise SystemExit(f"expected /opt/gshell-agent/bin: prepended to PATH in env: {env_list}")
     ll = data.get("landlock_plan", {})

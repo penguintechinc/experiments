@@ -237,8 +237,12 @@ fn sbpl_path_variants(path: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Builds the sanitized guest environment vector from policy and sandbox input.
-fn build_sanitized_env(policy: &PolicyManifest, input: &SandboxCompileInput) -> Vec<String> {
+/// Builds the sanitized guest environment vector from policy, compile input, and flags.
+fn build_sanitized_env(
+    policy: &PolicyManifest,
+    input: &SandboxCompileInput,
+    flags: &FeatureFlags,
+) -> Vec<String> {
     let mut env_map = BTreeMap::new();
 
     for key in &policy.env.pass_through {
@@ -282,6 +286,11 @@ fn build_sanitized_env(policy: &PolicyManifest, input: &SandboxCompileInput) -> 
     env_map.insert("HTTP_PROXY".to_string(), proxy_url.clone());
     env_map.insert("HTTPS_PROXY".to_string(), proxy_url.clone());
     env_map.insert("ALL_PROXY".to_string(), proxy_url);
+    let allow_userns = policy.gvisor.allow_userns && flags.guest_userns_enabled();
+    env_map.insert(
+        "GSHELL_ALLOW_USERNS".to_string(),
+        if allow_userns { "1" } else { "0" }.to_string(),
+    );
     env_map.insert(
         "NO_PROXY".to_string(),
         "localhost,127.0.0.1,::1".to_string(),
@@ -350,8 +359,9 @@ fn validate_compile_inputs(
 ///
 /// Sorts host binds parent-first, applies post-bind `deny` masks (directory
 /// `0000` tmpfs or file `/dev/null` bind), emits OCI `readonlyPaths` and
-/// `maskedPaths`, honors `read_only_root`, passes explicit `--directfs=<bool>`,
-/// and builds the host-side [`LandlockPlan`].
+/// `maskedPaths`, honors `read_only_root`, passes `--rootless`,
+/// `--landlock=<enabled|disabled>`, explicit `--directfs=<bool>`,
+/// `GSHELL_ALLOW_USERNS`, and builds the host-side [`LandlockPlan`].
 pub fn compile_linux_runsc(
     policy: &PolicyManifest,
     input: &SandboxCompileInput,
@@ -487,7 +497,7 @@ pub fn compile_linux_runsc(
     }
 
     let root_readonly = policy.filesystem_policy.read_only_root || policy.gvisor.overlay == "none";
-    let env = build_sanitized_env(policy, input);
+    let env = build_sanitized_env(policy, input, flags);
     let empty_caps: Vec<String> = Vec::new();
     let namespaces = vec![
         json!({ "type": "pid" }),
@@ -545,12 +555,22 @@ pub fn compile_linux_runsc(
     } else {
         format!("--overlay2=root:{}", policy.gvisor.overlay)
     };
+    let guest_landlock = policy.gvisor.guest_landlock && flags.guest_landlock_enabled();
     let runsc_args = vec![
+        "--rootless".to_string(),
         format!("--platform={}", policy.gvisor.linux_platform),
         "--network=none".to_string(),
         overlay_arg,
         "--host-uds=open".to_string(),
         "--ignore-cgroups".to_string(),
+        format!(
+            "--landlock={}",
+            if guest_landlock {
+                "enabled"
+            } else {
+                "disabled"
+            }
+        ),
         format!("--directfs={}", policy.gvisor.directfs),
     ];
 
@@ -788,6 +808,10 @@ mod tests {
         assert!(plan_no_shim
             .runsc_args
             .contains(&"--host-uds=open".to_string()));
+        assert!(plan_no_shim.runsc_args.contains(&"--rootless".to_string()));
+        assert!(plan_no_shim
+            .runsc_args
+            .contains(&"--landlock=enabled".to_string()));
         assert!(plan_no_shim
             .runsc_args
             .contains(&"--directfs=false".to_string()));
@@ -827,10 +851,44 @@ mod tests {
         assert!(env_arr
             .iter()
             .any(|v| v == "HTTPS_PROXY=http://127.0.0.1:18080"));
+        assert!(env_arr.iter().any(|v| v == "GSHELL_ALLOW_USERNS=1"));
         assert!(env_arr.iter().any(|v| v == "LANG=C.UTF-8"));
         assert!(!env_arr
             .iter()
             .any(|v| v.as_str().unwrap_or("").starts_with("HOME=")));
+
+        // Policy toggles and kill-switch flags disable guest Landlock and userns cleanly.
+        let mut policy_off = policy.clone();
+        policy_off.gvisor.guest_landlock = false;
+        policy_off.gvisor.allow_userns = false;
+        let plan_policy_off =
+            compile_linux_runsc(&policy_off, &input, &flags).expect("compile policy off");
+        assert!(plan_policy_off
+            .runsc_args
+            .contains(&"--landlock=disabled".to_string()));
+        assert!(plan_policy_off.oci_config_json["process"]["env"]
+            .as_array()
+            .expect("env array")
+            .iter()
+            .any(|v| v == "GSHELL_ALLOW_USERNS=0"));
+
+        let mut flags_off = FeatureFlags::default();
+        flags_off
+            .flags
+            .insert("gshell.disable-guest-landlock".to_string(), true);
+        flags_off
+            .flags
+            .insert("gshell.disable-guest-userns".to_string(), true);
+        let plan_flags_off =
+            compile_linux_runsc(&policy, &input, &flags_off).expect("compile flags off");
+        assert!(plan_flags_off
+            .runsc_args
+            .contains(&"--landlock=disabled".to_string()));
+        assert!(plan_flags_off.oci_config_json["process"]["env"]
+            .as_array()
+            .expect("env array")
+            .iter()
+            .any(|v| v == "GSHELL_ALLOW_USERNS=0"));
 
         // When gshell-guest exists inside rootfs, process.args wraps command.
         fs::write(rootfs.join("usr/local/bin/gshell-guest"), b"elf").expect("write shim");
@@ -900,6 +958,7 @@ mod tests {
             compile_linux_runsc(&policy, &input, &FeatureFlags::default()).expect("compile plan");
         assert_eq!(plan.oci_config_json["root"]["readonly"], true);
         assert!(plan.runsc_args.contains(&"--overlay2=none".to_string()));
+        assert!(plan.runsc_args.contains(&"--rootless".to_string()));
         assert!(plan.runsc_args.contains(&"--directfs=true".to_string()));
 
         let mounts = plan.oci_config_json["mounts"].as_array().expect("mounts");

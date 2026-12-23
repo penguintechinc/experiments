@@ -1,8 +1,10 @@
-//! Linux host-side Landlock filesystem confinement for `runsc` processes.
+//! Linux host-side Landlock filesystem confinement planner and ruleset helper.
 //!
 //! Builds a cross-platform [`LandlockPlan`] from policy and compile inputs, and on
 //! Linux creates and enforces a Landlock ruleset via raw syscalls (`ABI v1..v3`)
-//! prior to `execve` without external crate dependencies.
+//! for processes that do not call `mount(2)`/`pivot_root(2)`. For gVisor `runsc`,
+//! [`prepare_landlock_for_linux_runsc`] accounts for kernel `hook_sb_mount`
+//! unconditionally returning `EPERM` on `CLONE_NEWNS`/mount bootstrap.
 
 use crate::compiler::SandboxCompileInput;
 use crate::flags::FeatureFlags;
@@ -189,6 +191,30 @@ pub enum PreparedLandlock {
     Disabled,
     /// Host kernel lacks Landlock support in `best_effort` mode.
     Skipped,
+}
+
+/// Evaluates host-side Landlock compatibility for launching Linux gVisor `runsc`.
+///
+/// Linux kernel Landlock (`hook_sb_mount` / `hook_sb_pivotroot`) unconditionally
+/// denies `mount(2)` and `pivot_root(2)` with `EPERM`, which `runsc` requires to
+/// configure its `CLONE_NEWNS` Sentry/Gofer chroot jails. Returns `Disabled` or
+/// `Skipped` (with a structured warning) in `best_effort` mode, and fails closed
+/// with an explicit error when `HardRequirement` is requested.
+pub fn prepare_landlock_for_linux_runsc(plan: &LandlockPlan) -> Result<PreparedLandlock, String> {
+    match plan.mode {
+        LandlockMode::Disabled => Ok(PreparedLandlock::Disabled),
+        LandlockMode::BestEffort => {
+            tracing::warn!(
+                mode = "best_effort",
+                "skipping host-side Landlock around runsc: Linux kernel Landlock hook_sb_mount unconditionally denies mount(2)/pivot_root(2) with EPERM, which runsc requires for CLONE_NEWNS Sentry/Gofer chroot bootstrap; gVisor Gofer, OCI mounts/masks, seccomp-bpf, and rootless userns remain active"
+            );
+            Ok(PreparedLandlock::Skipped)
+        }
+        LandlockMode::HardRequirement => Err(
+            "host-side Landlock (landlock.compatibility=hard_requirement) cannot wrap gVisor runsc on Linux: kernel Landlock hook_sb_mount unconditionally returns EPERM on mount(2)/pivot_root(2), which runsc requires to bootstrap its Sentry/Gofer chroot namespaces; set landlock.compatibility to best_effort or disabled (gVisor Gofer + OCI mount confinement remain active)"
+                .to_string(),
+        ),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -410,15 +436,32 @@ mod linux_impl {
         Ok(PreparedLandlock::Ready(ruleset))
     }
 
-    /// Applies `PR_SET_NO_NEW_PRIVS` and restricts the calling thread to `ruleset_fd`.
+    /// Restricts the calling thread to `ruleset_fd`, trying `CAP_SYS_ADMIN` first.
     ///
-    /// Strictly async-signal-safe (no heap allocation, locks, or logging) for use
-    /// inside `std::os::unix::process::CommandExt::pre_exec`.
+    /// Attempts `landlock_restrict_self` directly so callers already holding
+    /// `CAP_SYS_ADMIN` in a rootless user namespace do not set `PR_SET_NO_NEW_PRIVS`
+    /// (avoiding AppArmor 4.0 `LSM_UNSAFE_NO_NEW_PRIVS` exec denials on helper
+    /// binaries). Falls back to `PR_SET_NO_NEW_PRIVS` + retry only on `EPERM`.
+    ///
+    /// Strictly async-signal-safe (raw syscalls only; no heap allocation, locks,
+    /// or logging) for use inside `std::os::unix::process::CommandExt::pre_exec`.
     ///
     /// # Safety
     /// `ruleset_fd` must remain a valid open Landlock ruleset descriptor for the
     /// duration of the `pre_exec` hook.
     pub unsafe fn enforce_ruleset_fd_pre_exec(ruleset_fd: libc::c_int) -> std::io::Result<()> {
+        if libc::syscall(
+            libc::SYS_landlock_restrict_self,
+            ruleset_fd,
+            0 as libc::c_uint,
+        ) == 0
+        {
+            return Ok(());
+        }
+        let first_err = std::io::Error::last_os_error();
+        if first_err.raw_os_error() != Some(libc::EPERM) {
+            return Err(first_err);
+        }
         if libc::prctl(
             libc::PR_SET_NO_NEW_PRIVS,
             1 as libc::c_ulong,
@@ -561,6 +604,37 @@ mod tests {
         assert_eq!(find(base.join("ro-mount")), Some(false));
     }
 
+    #[test]
+    fn test_prepare_landlock_for_linux_runsc_modes() {
+        let disabled = LandlockPlan {
+            mode: LandlockMode::Disabled,
+            rules: Vec::new(),
+        };
+        assert!(matches!(
+            prepare_landlock_for_linux_runsc(&disabled).expect("disabled"),
+            PreparedLandlock::Disabled
+        ));
+
+        let best_effort = LandlockPlan {
+            mode: LandlockMode::BestEffort,
+            rules: Vec::new(),
+        };
+        assert!(matches!(
+            prepare_landlock_for_linux_runsc(&best_effort).expect("best_effort"),
+            PreparedLandlock::Skipped
+        ));
+
+        let hard = LandlockPlan {
+            mode: LandlockMode::HardRequirement,
+            rules: Vec::new(),
+        };
+        let err =
+            prepare_landlock_for_linux_runsc(&hard).expect_err("hard_requirement must fail closed");
+        assert!(err.contains("hook_sb_mount"), "unexpected error: {err}");
+        assert!(err.contains("EPERM"), "unexpected error: {err}");
+        assert!(err.contains("runsc"), "unexpected error: {err}");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn test_landlock_live_enforcement_or_missing_kernel_behavior() {
@@ -663,6 +737,164 @@ mod tests {
             "ok\n"
         );
         assert!(!ro_dir.join("nope.txt").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_landlock_userns_avoids_no_new_privs() {
+        use crate::crypto::generate_capability_token;
+        use std::fs;
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        let Ok(Some(_abi)) = landlock_abi_version() else {
+            return;
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "gshell-ll-userns-{}",
+            generate_capability_token().expect("rand")
+        ));
+        let ro_dir = base.join("ro");
+        let secret_dir = base.join("secret");
+        fs::create_dir_all(&ro_dir).expect("mkdir ro");
+        fs::create_dir_all(&secret_dir).expect("mkdir secret");
+        fs::write(ro_dir.join("ok.txt"), b"readable").expect("write ro");
+        fs::write(secret_dir.join("secret.txt"), b"hidden").expect("write secret");
+
+        // Probe whether unprivileged CLONE_NEWUSER is available in this test environment.
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        let can_userns = {
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                let rc = unsafe { libc::unshare(libc::CLONE_NEWUSER) };
+                unsafe { libc::_exit(if rc == 0 { 0 } else { 1 }) };
+            } else if pid > 0 {
+                let mut st: libc::c_int = 0;
+                unsafe {
+                    libc::waitpid(pid, &mut st, 0);
+                }
+                libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0
+            } else {
+                false
+            }
+        };
+        if !can_userns {
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+
+        let plan = LandlockPlan {
+            mode: LandlockMode::HardRequirement,
+            rules: vec![
+                LandlockPathRule {
+                    path: PathBuf::from("/usr"),
+                    read_only: true,
+                },
+                LandlockPathRule {
+                    path: PathBuf::from("/bin"),
+                    read_only: true,
+                },
+                LandlockPathRule {
+                    path: PathBuf::from("/lib"),
+                    read_only: true,
+                },
+                LandlockPathRule {
+                    path: PathBuf::from("/lib64"),
+                    read_only: true,
+                },
+                LandlockPathRule {
+                    path: PathBuf::from("/proc"),
+                    read_only: true,
+                },
+                LandlockPathRule {
+                    path: PathBuf::from("/dev/null"),
+                    read_only: false,
+                },
+                LandlockPathRule {
+                    path: ro_dir.clone(),
+                    read_only: true,
+                },
+            ],
+        };
+        let prepared = prepare_landlock_ruleset(&plan).expect("prepare live ruleset");
+        let PreparedLandlock::Ready(ref ruleset) = prepared else {
+            panic!("expected Ready ruleset when Landlock ABI is present");
+        };
+        let ll_fd = ruleset.raw_fd();
+
+        // Write uid/gid map helper lines using stack buffers for pre_exec safety.
+        let uid_map = format!("0 {uid} 1\n");
+        let gid_map = format!("0 {gid} 1\n");
+        let uid_bytes = uid_map.into_bytes();
+        let gid_bytes = gid_map.into_bytes();
+
+        let script = format!(
+            "grep -q '^NoNewPrivs:\t0$' /proc/self/status \
+             && cat '{ro}/ok.txt' >/dev/null \
+             && ! (cat '{sec}/secret.txt' >/dev/null 2>/dev/null)",
+            ro = ro_dir.display(),
+            sec = secret_dir.display(),
+        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(&script);
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::unshare(libc::CLONE_NEWUSER) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let sg = libc::open(
+                    b"/proc/self/setgroups\0".as_ptr().cast::<libc::c_char>(),
+                    libc::O_WRONLY | libc::O_CLOEXEC,
+                );
+                if sg >= 0 {
+                    let _ = libc::write(sg, b"deny".as_ptr().cast::<libc::c_void>(), 4);
+                    let _ = libc::close(sg);
+                }
+                let uf = libc::open(
+                    b"/proc/self/uid_map\0".as_ptr().cast::<libc::c_char>(),
+                    libc::O_WRONLY | libc::O_CLOEXEC,
+                );
+                if uf < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let uw = libc::write(
+                    uf,
+                    uid_bytes.as_ptr().cast::<libc::c_void>(),
+                    uid_bytes.len(),
+                );
+                let _ = libc::close(uf);
+                if uw < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let gf = libc::open(
+                    b"/proc/self/gid_map\0".as_ptr().cast::<libc::c_char>(),
+                    libc::O_WRONLY | libc::O_CLOEXEC,
+                );
+                if gf < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let gw = libc::write(
+                    gf,
+                    gid_bytes.as_ptr().cast::<libc::c_void>(),
+                    gid_bytes.len(),
+                );
+                let _ = libc::close(gf);
+                if gw < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                enforce_ruleset_fd_pre_exec(ll_fd)
+            });
+        }
+        let status = cmd.status().expect("spawn userns landlocked child");
+        drop(prepared);
+
+        assert!(
+            status.success(),
+            "userns landlocked child failed (expected NoNewPrivs: 0 and secret blocked)"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

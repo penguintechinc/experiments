@@ -126,6 +126,9 @@ pub struct GvisorConfig {
     /// Permits unprivileged user-namespace mapping inside rootless sandboxes.
     #[serde(default = "default_true")]
     pub allow_userns: bool,
+    /// Enables guest Landlock ABI v1-v3 syscalls inside Linux gVisor Sentry (`--landlock=enabled`).
+    #[serde(default = "default_true")]
+    pub guest_landlock: bool,
     /// Enforces TLS ClientHello SNI matching on port 443 domain tunnels.
     #[serde(default = "default_true")]
     pub enforce_tls_sni: bool,
@@ -146,6 +149,7 @@ impl Default for GvisorConfig {
             overlay: default_overlay(),
             directfs: false,
             allow_userns: true,
+            guest_landlock: true,
             enforce_tls_sni: true,
             enforce_binary_identity: true,
         }
@@ -1331,40 +1335,38 @@ landlock:
         assert!(claude.network_policies.contains_key("claude_auth"));
         assert!(!claude.network_policies.contains_key("codex_openai"));
         assert!(!claude.network_policies.contains_key("gemini_google"));
+        assert!(!claude.network_policies.contains_key("opencode_upstream"));
         assert!(claude.credentials.contains_key("anthropic"));
         assert!(claude.credentials.contains_key("github"));
         assert!(!claude.credentials.contains_key("openai"));
         assert!(!claude.credentials.contains_key("gemini"));
-        assert!(
-            claude
-                .check_egress(
-                    "api.anthropic.com",
-                    443,
-                    Some("/opt/gshell-agent/bin/claude"),
-                    true
-                )
-                .allowed
-        );
-        assert!(
-            !claude
-                .check_egress(
-                    "api.openai.com",
-                    443,
-                    Some("/opt/gshell-agent/bin/claude"),
-                    true
-                )
-                .allowed
-        );
-        assert!(
-            !claude
-                .check_egress(
-                    "generativelanguage.googleapis.com",
-                    443,
-                    Some("/opt/gshell-agent/bin/claude"),
-                    true
-                )
-                .allowed
-        );
+        for host in [
+            "api.anthropic.com",
+            "claude.ai",
+            "auth.claude.ai",
+            "claude.com",
+            "platform.claude.com",
+        ] {
+            assert!(
+                claude
+                    .check_egress(host, 443, Some("/opt/gshell-agent/bin/claude"), true)
+                    .allowed,
+                "claude should allow {host}"
+            );
+        }
+        for host in [
+            "api.openai.com",
+            "chatgpt.com",
+            "generativelanguage.googleapis.com",
+            "opencode.ai",
+        ] {
+            assert!(
+                !claude
+                    .check_egress(host, 443, Some("/opt/gshell-agent/bin/claude"), true)
+                    .allowed,
+                "claude should deny {host}"
+            );
+        }
         assert!(
             !claude
                 .check_egress("api.github.com", 443, Some("/usr/local/bin/codex"), true)
@@ -1385,36 +1387,89 @@ landlock:
         assert!(codex.network_policies.contains_key("codex_openai"));
         assert!(!codex.network_policies.contains_key("claude_auth"));
         assert!(!codex.network_policies.contains_key("gemini_google"));
+        assert!(!codex.network_policies.contains_key("opencode_upstream"));
         assert!(codex.credentials.contains_key("openai"));
         assert!(!codex.credentials.contains_key("anthropic"));
         assert!(!codex.credentials.contains_key("gemini"));
+        for host in [
+            "api.openai.com",
+            "auth.openai.com",
+            "chatgpt.com",
+            "chat.chatgpt.com",
+        ] {
+            assert!(
+                codex
+                    .check_egress(host, 443, Some("/opt/gshell-agent/bin/codex"), true)
+                    .allowed,
+                "codex should allow {host}"
+            );
+        }
+        for host in ["claude.ai", "claude.com", "ai.google.dev", "opencode.ai"] {
+            assert!(
+                !codex
+                    .check_egress(host, 443, Some("/opt/gshell-agent/bin/codex"), true)
+                    .allowed,
+                "codex should deny {host}"
+            );
+        }
 
         let agy = manifest.scoped_for_agent(AgentKind::Agy);
         assert!(agy.network_policies.contains_key("gemini_google"));
         assert!(!agy.network_policies.contains_key("claude_auth"));
         assert!(!agy.network_policies.contains_key("codex_openai"));
+        assert!(!agy.network_policies.contains_key("opencode_upstream"));
         assert!(agy.credentials.contains_key("gemini"));
         assert!(!agy.credentials.contains_key("anthropic"));
         assert!(!agy.credentials.contains_key("openai"));
+        for host in [
+            "generativelanguage.googleapis.com",
+            "oauth2.googleapis.com",
+            "accounts.google.com",
+            "cloudcode-pa.googleapis.com",
+            "ai.google.dev",
+            "antigravity.google",
+            "codeassist.google.com",
+        ] {
+            assert!(
+                agy.check_egress(host, 443, Some("/opt/gshell-agent/bin/agy"), true)
+                    .allowed,
+                "agy should allow {host}"
+            );
+        }
+        for host in ["claude.ai", "api.openai.com", "opencode.ai"] {
+            assert!(
+                !agy.check_egress(host, 443, Some("/opt/gshell-agent/bin/agy"), true)
+                    .allowed,
+                "agy should deny {host}"
+            );
+        }
 
         let opencode = manifest.scoped_for_agent(AgentKind::Opencode);
         assert!(!opencode.network_policies.contains_key("claude_auth"));
         assert!(!opencode.network_policies.contains_key("codex_openai"));
         assert!(!opencode.network_policies.contains_key("gemini_google"));
+        assert!(opencode.network_policies.contains_key("opencode_upstream"));
         assert!(opencode.network_policies.contains_key("model_providers"));
         assert!(opencode.credentials.contains_key("anthropic"));
         assert!(opencode.credentials.contains_key("openai"));
         assert!(opencode.credentials.contains_key("gemini"));
-        assert!(
-            opencode
-                .check_egress(
-                    "api.openai.com",
-                    443,
-                    Some("/opt/gshell-agent/bin/opencode"),
-                    true
-                )
-                .allowed
-        );
+        for host in [
+            "opencode.ai",
+            "models.dev",
+            "api.anthropic.com",
+            "claude.ai",
+            "claude.com",
+            "api.openai.com",
+            "chatgpt.com",
+            "generativelanguage.googleapis.com",
+        ] {
+            assert!(
+                opencode
+                    .check_egress(host, 443, Some("/opt/gshell-agent/bin/opencode"), true)
+                    .allowed,
+                "opencode should allow {host}"
+            );
+        }
         assert!(
             !opencode
                 .check_egress("api.github.com", 443, Some("/usr/local/bin/claude"), true)

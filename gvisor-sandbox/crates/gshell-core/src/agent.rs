@@ -117,6 +117,20 @@ impl AgentKind {
         }
     }
 
+    /// Returns `true` when `agents_dir/<agent>/bin/<agent>` exists on disk (file or symlink).
+    ///
+    /// Uses `symlink_metadata()` so regular binaries as well as relative or
+    /// guest-absolute symlinks count as staged, while empty directories do not.
+    pub fn is_staged_in(self, agents_dir: &std::path::Path) -> bool {
+        let stage_dir = agents_dir.join(self.as_str());
+        stage_dir.is_dir()
+            && stage_dir
+                .join("bin")
+                .join(self.binary_name())
+                .symlink_metadata()
+                .is_ok()
+    }
+
     /// Returns guest binary paths inside the read-only `/opt/gshell-agent` mount.
     pub fn staged_binary_paths(self) -> &'static [&'static str] {
         match self {
@@ -206,14 +220,15 @@ impl AgentKind {
             "claude_auth" => self == Self::Claude,
             "codex_openai" => self == Self::Codex,
             "gemini_google" => self == Self::Agy,
+            "opencode_upstream" => self == Self::Opencode,
             _ => true,
         }
     }
 
     /// Returns `true` when a `model_providers` endpoint host is permitted for this agent.
     ///
-    /// Unclassified custom hosts stay allowed; known Anthropic, OpenAI, and
-    /// Google/Gemini hosts are restricted to their owning agent (and `opencode`).
+    /// Unclassified custom hosts stay allowed; known Anthropic, OpenAI,
+    /// Google/Gemini, and OpenCode hosts are restricted to their owning agent (and `opencode`).
     pub fn allows_model_provider_host(self, host: &str) -> bool {
         if self == Self::Opencode {
             return true;
@@ -222,18 +237,28 @@ impl AgentKind {
         let is_anthropic = norm == "anthropic.com"
             || norm.ends_with(".anthropic.com")
             || norm == "claude.ai"
-            || norm == "claude.com";
-        let is_openai =
-            norm == "openai.com" || norm.ends_with(".openai.com") || norm == "chatgpt.com";
+            || norm.ends_with(".claude.ai")
+            || norm == "claude.com"
+            || norm.ends_with(".claude.com");
+        let is_openai = norm == "openai.com"
+            || norm.ends_with(".openai.com")
+            || norm == "chatgpt.com"
+            || norm.ends_with(".chatgpt.com");
         let is_google = norm == "googleapis.com"
             || norm.ends_with(".googleapis.com")
             || norm == "accounts.google.com"
-            || norm == "ai.google.dev";
+            || norm == "ai.google.dev"
+            || norm.ends_with(".ai.google.dev")
+            || norm == "antigravity.google"
+            || norm.ends_with(".antigravity.google")
+            || norm == "codeassist.google.com";
+        let is_opencode =
+            norm == "opencode.ai" || norm.ends_with(".opencode.ai") || norm == "models.dev";
 
         match self {
-            Self::Claude => !is_openai && !is_google,
-            Self::Codex => !is_anthropic && !is_google,
-            Self::Agy => !is_anthropic && !is_openai,
+            Self::Claude => !is_openai && !is_google && !is_opencode,
+            Self::Codex => !is_anthropic && !is_google && !is_opencode,
+            Self::Agy => !is_anthropic && !is_openai && !is_opencode,
             Self::Opencode => true,
         }
     }
@@ -309,23 +334,44 @@ mod tests {
         assert!(AgentKind::Claude.allows_network_rule_key("claude_auth"));
         assert!(!AgentKind::Claude.allows_network_rule_key("codex_openai"));
         assert!(!AgentKind::Claude.allows_network_rule_key("gemini_google"));
+        assert!(!AgentKind::Claude.allows_network_rule_key("opencode_upstream"));
         assert!(AgentKind::Codex.allows_network_rule_key("codex_openai"));
+        assert!(!AgentKind::Codex.allows_network_rule_key("opencode_upstream"));
         assert!(AgentKind::Agy.allows_network_rule_key("gemini_google"));
+        assert!(!AgentKind::Agy.allows_network_rule_key("opencode_upstream"));
         assert!(!AgentKind::Opencode.allows_network_rule_key("claude_auth"));
+        assert!(AgentKind::Opencode.allows_network_rule_key("opencode_upstream"));
         assert!(AgentKind::Opencode.allows_network_rule_key("model_providers"));
 
         assert!(AgentKind::Claude.allows_model_provider_host("api.anthropic.com"));
         assert!(AgentKind::Claude.allows_model_provider_host("*.anthropic.com"));
+        assert!(AgentKind::Claude.allows_model_provider_host("*.claude.ai"));
+        assert!(AgentKind::Claude.allows_model_provider_host("*.claude.com"));
         assert!(AgentKind::Claude.allows_model_provider_host("llm.internal.example"));
         assert!(!AgentKind::Claude.allows_model_provider_host("api.openai.com"));
+        assert!(!AgentKind::Claude.allows_model_provider_host("*.chatgpt.com"));
         assert!(!AgentKind::Claude.allows_model_provider_host("generativelanguage.googleapis.com"));
+        assert!(!AgentKind::Claude.allows_model_provider_host("antigravity.google"));
+        assert!(!AgentKind::Claude.allows_model_provider_host("opencode.ai"));
+        assert!(!AgentKind::Claude.allows_model_provider_host("models.dev"));
         assert!(AgentKind::Codex.allows_model_provider_host("api.openai.com"));
+        assert!(AgentKind::Codex.allows_model_provider_host("*.chatgpt.com"));
         assert!(!AgentKind::Codex.allows_model_provider_host("claude.ai"));
+        assert!(!AgentKind::Codex.allows_model_provider_host("auth.claude.ai"));
+        assert!(!AgentKind::Codex.allows_model_provider_host("codeassist.google.com"));
+        assert!(!AgentKind::Codex.allows_model_provider_host("opencode.ai"));
         assert!(AgentKind::Agy.allows_model_provider_host("ai.google.dev"));
+        assert!(AgentKind::Agy.allows_model_provider_host("antigravity.google"));
+        assert!(AgentKind::Agy.allows_model_provider_host("*.antigravity.google"));
+        assert!(AgentKind::Agy.allows_model_provider_host("codeassist.google.com"));
         assert!(!AgentKind::Agy.allows_model_provider_host("chatgpt.com"));
+        assert!(!AgentKind::Agy.allows_model_provider_host("platform.claude.com"));
+        assert!(!AgentKind::Agy.allows_model_provider_host("opencode.ai"));
         assert!(AgentKind::Opencode.allows_model_provider_host("api.openai.com"));
         assert!(AgentKind::Opencode.allows_model_provider_host("api.anthropic.com"));
         assert!(AgentKind::Opencode.allows_model_provider_host("generativelanguage.googleapis.com"));
+        assert!(AgentKind::Opencode.allows_model_provider_host("opencode.ai"));
+        assert!(AgentKind::Opencode.allows_model_provider_host("models.dev"));
 
         let deny = AgentKind::Claude.other_agents_legacy_deny_paths();
         assert!(deny.contains(&"/usr/local/bin/codex".to_string()));
@@ -333,5 +379,44 @@ mod tests {
         assert!(deny.contains(&"/usr/local/bin/opencode".to_string()));
         assert!(deny.contains(&"/usr/local/lib/node_modules/@openai/codex".to_string()));
         assert!(!deny.contains(&"/usr/local/bin/claude".to_string()));
+    }
+
+    #[test]
+    fn test_is_staged_in() {
+        use crate::crypto::generate_capability_token;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "gshell-agent-staged-{}",
+            generate_capability_token().expect("rand")
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        // Missing directory -> false.
+        assert!(!AgentKind::Claude.is_staged_in(&base));
+
+        // Empty agent directory -> false.
+        let empty_claude = base.join("claude");
+        fs::create_dir_all(&empty_claude).expect("mkdir empty");
+        assert!(!AgentKind::Claude.is_staged_in(&base));
+
+        // Regular binary at bin/<agent> -> true.
+        let bin_dir = empty_claude.join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        fs::write(bin_dir.join("claude"), b"elf").expect("write bin");
+        assert!(AgentKind::Claude.is_staged_in(&base));
+
+        // Symlink (even guest-absolute/dangling on host) at bin/<agent> -> true.
+        let codex_bin_dir = base.join("codex/bin");
+        fs::create_dir_all(&codex_bin_dir).expect("mkdir codex bin");
+        symlink(
+            "/opt/gshell-agent/lib/node_modules/@openai/codex/bin/codex.js",
+            codex_bin_dir.join("codex"),
+        )
+        .expect("create symlink");
+        assert!(AgentKind::Codex.is_staged_in(&base));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

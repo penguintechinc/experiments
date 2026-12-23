@@ -240,6 +240,137 @@ fn upstream_from_env() -> Result<UpstreamTarget, String> {
     }
 }
 
+/// Parses an optional boolean environment variable value (`"1"`/`"true"` or `"0"`/`"false"`).
+///
+/// Treats `None` or empty strings as `true` so security/isolation defaults stay on,
+/// and fails loudly on unrecognized values.
+fn parse_bool_env(name: &str, raw: Option<&str>) -> Result<bool, String> {
+    let Some(val) = raw else {
+        return Ok(true);
+    };
+    let norm = val.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "" | "1" | "true" => Ok(true),
+        "0" | "false" => Ok(false),
+        other => Err(format!(
+            "invalid boolean value '{other}' for {name} (expected 1/true or 0/false)"
+        )),
+    }
+}
+
+/// Reads `GSHELL_ALLOW_USERNS`, defaulting to `true` when unset or empty.
+fn allow_userns_from_env() -> Result<bool, String> {
+    parse_bool_env(
+        "GSHELL_ALLOW_USERNS",
+        env::var("GSHELL_ALLOW_USERNS").ok().as_deref(),
+    )
+}
+
+/// Selects a writable guest `HOME` directory matching `GSHELL_SANDBOX_DOT`.
+///
+/// Keeps `HOME=/root` when the agent dot-directory is mounted under `/root`, and
+/// otherwise defaults to `/sandbox` so mapped non-root UID `1000` can write cleanly.
+fn resolve_guest_home(dot_env: Option<&str>) -> &'static str {
+    if let Some(raw) = dot_env {
+        let trimmed = raw.trim();
+        if trimmed == "/root" || trimmed.starts_with("/root/") {
+            return "/root";
+        }
+    }
+    "/sandbox"
+}
+
+#[cfg(target_os = "linux")]
+mod guest_userns {
+    use std::ffi::{c_char, c_void};
+    use std::io;
+
+    const CLONE_NEWUSER: i32 = 0x1000_0000;
+    const O_WRONLY: i32 = 1;
+    const O_CLOEXEC: i32 = 0x80000;
+    const PR_SET_DUMPABLE: i32 = 4;
+    const EINTR: i32 = 4;
+    const ENOENT: i32 = 2;
+    const GUEST_UNPRIV_UID: u32 = 1000;
+    const GUEST_UNPRIV_GID: u32 = 1000;
+
+    extern "C" {
+        pub fn geteuid() -> u32;
+        fn unshare(flags: i32) -> i32;
+        fn open(path: *const c_char, flags: i32, ...) -> i32;
+        fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
+        fn close(fd: i32) -> i32;
+        fn setresgid(rgid: u32, egid: u32, sgid: u32) -> i32;
+        fn setresuid(ruid: u32, euid: u32, suid: u32) -> i32;
+        fn prctl(option: i32, ...) -> i32;
+    }
+
+    unsafe fn write_all_fd(fd: i32, data: &[u8]) -> io::Result<()> {
+        let mut written = 0usize;
+        while written < data.len() {
+            let rc = write(
+                fd,
+                data[written..].as_ptr().cast::<c_void>(),
+                data.len() - written,
+            );
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(EINTR) {
+                    continue;
+                }
+                return Err(err);
+            }
+            if rc == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "short write to procfs id map",
+                ));
+            }
+            written += rc as usize;
+        }
+        Ok(())
+    }
+
+    unsafe fn write_proc_file(path_nul: &[u8], data: &[u8], ignore_enoent: bool) -> io::Result<()> {
+        let fd = open(path_nul.as_ptr().cast::<c_char>(), O_WRONLY | O_CLOEXEC);
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            if ignore_enoent && err.raw_os_error() == Some(ENOENT) {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        let res = write_all_fd(fd, data);
+        let _ = close(fd);
+        res
+    }
+
+    /// Enters a Sentry-virtual user namespace mapping `1000 -> 0` and drops to UID/GID 1000.
+    ///
+    /// Strictly async-signal-safe (raw syscalls and static byte slices only; no heap
+    /// allocation, locks, or logging) for use inside `CommandExt::pre_exec`.
+    /// Restores `PR_SET_DUMPABLE=1` so PID-1 `gshell-guest` retains `/proc/<pid>/exe`
+    /// attribution visibility across nested `bwrap` and Landlock domains.
+    pub unsafe fn enter_unpriv_userns_pre_exec() -> io::Result<()> {
+        if unshare(CLONE_NEWUSER) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        write_proc_file(b"/proc/self/setgroups\0", b"deny", true)?;
+        write_proc_file(b"/proc/self/uid_map\0", b"1000 0 1\n", false)?;
+        write_proc_file(b"/proc/self/gid_map\0", b"1000 0 1\n", false)?;
+        if setresgid(GUEST_UNPRIV_GID, GUEST_UNPRIV_GID, GUEST_UNPRIV_GID) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if setresuid(GUEST_UNPRIV_UID, GUEST_UNPRIV_UID, GUEST_UNPRIV_UID) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if prctl(PR_SET_DUMPABLE, 1usize, 0usize, 0usize, 0usize) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
 /// Computes XDG base directory overrides from `GSHELL_SANDBOX_DOT`.
 ///
 /// Ensures config, data, cache, and state paths stay inside the sandbox dot
@@ -337,6 +468,7 @@ fn run() -> Result<i32, String> {
             let sandbox_id = require_env("GSHELL_SANDBOX_ID")?;
             let hmac_secret = require_env("GSHELL_HMAC_SECRET")?;
             let upstream = upstream_from_env()?;
+            let allow_userns = allow_userns_from_env()?;
             let proxy_port: u16 = match env::var("GSHELL_PROXY_PORT") {
                 Ok(raw) if !raw.trim().is_empty() => raw
                     .trim()
@@ -375,7 +507,11 @@ fn run() -> Result<i32, String> {
             command.env("NO_PROXY", "localhost,127.0.0.1,::1");
             command.env("no_proxy", "localhost,127.0.0.1,::1");
 
-            if let Ok(dot_raw) = env::var("GSHELL_SANDBOX_DOT") {
+            let dot_env = env::var("GSHELL_SANDBOX_DOT").ok();
+            if env::var_os("HOME").filter(|v| !v.is_empty()).is_none() {
+                command.env("HOME", resolve_guest_home(dot_env.as_deref()));
+            }
+            if let Some(dot_raw) = dot_env {
                 let trimmed = dot_raw.trim();
                 if !trimmed.is_empty() {
                     let dot_path = PathBuf::from(trimmed);
@@ -389,6 +525,16 @@ fn run() -> Result<i32, String> {
             for (k, v) in maybe_start_keyring() {
                 command.env(k, v);
             }
+
+            #[cfg(target_os = "linux")]
+            if allow_userns && unsafe { guest_userns::geteuid() } == 0 {
+                use std::os::unix::process::CommandExt;
+                unsafe {
+                    command.pre_exec(|| guest_userns::enter_unpriv_userns_pre_exec());
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = allow_userns;
 
             install_signal_handlers();
             let mut child = command
@@ -502,5 +648,22 @@ mod tests {
     fn test_require_env_fails_loud_when_missing() {
         let err = require_env("GSHELL_NONEXISTENT_TEST_VAR_XYZ").expect_err("should fail");
         assert!(err.contains("GSHELL_NONEXISTENT_TEST_VAR_XYZ"));
+    }
+
+    #[test]
+    fn test_parse_bool_env_and_resolve_guest_home() {
+        assert!(parse_bool_env("GSHELL_ALLOW_USERNS", None).expect("default true"));
+        assert!(parse_bool_env("GSHELL_ALLOW_USERNS", Some("")).expect("empty true"));
+        assert!(parse_bool_env("GSHELL_ALLOW_USERNS", Some("1")).expect("1 true"));
+        assert!(parse_bool_env("GSHELL_ALLOW_USERNS", Some("TRUE")).expect("TRUE true"));
+        assert!(!parse_bool_env("GSHELL_ALLOW_USERNS", Some("0")).expect("0 false"));
+        assert!(!parse_bool_env("GSHELL_ALLOW_USERNS", Some(" false ")).expect("false"));
+        assert!(parse_bool_env("GSHELL_ALLOW_USERNS", Some("maybe")).is_err());
+
+        assert_eq!(resolve_guest_home(Some("/root/.claude")), "/root");
+        assert_eq!(resolve_guest_home(Some("/root")), "/root");
+        assert_eq!(resolve_guest_home(Some("/sandbox/.gemini")), "/sandbox");
+        assert_eq!(resolve_guest_home(Some("/rootish/.claude")), "/sandbox");
+        assert_eq!(resolve_guest_home(None), "/sandbox");
     }
 }

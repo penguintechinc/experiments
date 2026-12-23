@@ -290,7 +290,7 @@ with open(sys.argv[2], "r", encoding="utf-8") as fh:
 
 assert base["version"] == 1
 assert base["base_image"]["digest"] == "sha256:83f1b064a50512287718d82b40a56aa22f8bf79d3031aa966cc82ae863bfa01d"
-for pkg in ("bubblewrap", "curl", "git", "jq", "nodejs", "npm", "python3", "ripgrep"):
+for pkg in ("bubblewrap", "curl", "git", "jq", "nodejs", "npm", "python3", "ripgrep", "socat"):
     assert pkg in base["apt"], pkg
 assert base["pip"] == [], f"expected minimal base pip empty, got {base['pip']}"
 assert base["npm"] == [], f"expected base npm empty, got {base['npm']}"
@@ -362,16 +362,23 @@ assert gv["macos_platform"] == "hvf"
 assert gv["overlay"] == "memory"
 assert gv["directfs"] is False
 assert gv["allow_userns"] is True
+assert gv["guest_landlock"] is True
 assert gv["enforce_tls_sni"] is True
 assert gv["enforce_binary_identity"] is True
 assert doc["env"]["pass_through"] == ["TERM", "COLORTERM", "LANG", "LC_ALL", "NO_COLOR", "FORCE_COLOR", "TZ", "EDITOR", "VISUAL"]
 assert doc["env"]["set"] == {}
 
 np = doc["network_policies"]
-for g in ("model_providers", "github", "package_registries", "cdn_releases", "public_docs", "searxng_local", "gemini_google", "claude_auth", "codex_openai"):
+for g in ("model_providers", "github", "package_registries", "cdn_releases", "public_docs", "searxng_local", "gemini_google", "claude_auth", "codex_openai", "opencode_upstream"):
     assert g in np, f"missing base group {g}"
 assert "penguintech_cloud" not in np
 assert "aa_edge" not in np
+
+mp_hosts = {e["host"] for e in np["model_providers"]["endpoints"]}
+for h in ("claude.ai", "claude.com", "api.anthropic.com", "api.openai.com", "chatgpt.com", "generativelanguage.googleapis.com", "antigravity.google", "opencode.ai"):
+    assert h in mp_hosts, f"missing upstream host {h} in model_providers"
+pr_hosts = {e["host"] for e in np["package_registries"]["endpoints"]}
+assert "index.crates.io" in pr_hosts, "missing index.crates.io in package_registries"
 
 cdn_hosts = {e["host"] for e in np["cdn_releases"]["endpoints"]}
 assert "gvisor.dev" in cdn_hosts and "storage.googleapis.com" in cdn_hosts
@@ -517,10 +524,10 @@ APPARMOR_SCRIPT="${REPO_ROOT}/scripts/install-apparmor-ubuntu.sh"
 aa_ok=1
 if bash "$APPARMOR_SCRIPT" --dry-run --install-dir "$TMP/bin" >"$TMP/aa_dry.out" 2>&1 \
   && grep -qF "abi <abi/4.0>," "$TMP/aa_dry.out" \
-  && grep -qF "profile gshell $TMP/bin/{gshell,runsc} flags=(unconfined) {" "$TMP/aa_dry.out" \
+  && grep -qF "profile gshell $TMP/bin/{gshell,runsc,gvisor-bin/*} flags=(unconfined) {" "$TMP/aa_dry.out" \
   && grep -qF "userns," "$TMP/aa_dry.out" \
   && bash "$APPARMOR_SCRIPT" --dry-run --install-dir "/" >"$TMP/aa_root.out" 2>&1 \
-  && grep -qF "profile gshell /{gshell,runsc} flags=(unconfined) {" "$TMP/aa_root.out" \
+  && grep -qF "profile gshell /{gshell,runsc,gvisor-bin/*} flags=(unconfined) {" "$TMP/aa_root.out" \
   && ! bash "$APPARMOR_SCRIPT" --dry-run --install-dir "relative/bin" >"$TMP/aa_bad1.out" 2>&1 \
   && ! bash "$APPARMOR_SCRIPT" --dry-run --install-dir "/tmp/bad dir" >"$TMP/aa_bad2.out" 2>&1 \
   && ! bash "$APPARMOR_SCRIPT" --dry-run --install-dir "/tmp/bad{glob}" >"$TMP/aa_bad3.out" 2>&1; then
@@ -629,6 +636,8 @@ if bash "$PACKAGE_SCRIPT" --version "0.1.0-weekly.20261222" --os linux --arch am
   && grep -qF "bin/gshell" "$TMP/tar.list" \
   && grep -qF "config/profiles/penguintech/tools.yaml" "$TMP/tar.list" \
   && grep -qF "apparmor/gshell" "$TMP/tar.list" \
+  && tar -xOzf "$TMP/pkg_out/gshell-0.1.0-weekly.20261222-linux-amd64.tar.gz" "gshell-0.1.0-weekly.20261222-linux-amd64/apparmor/gshell" >"$TMP/tar_aa.out" \
+  && grep -qF "gvisor-bin/*" "$TMP/tar_aa.out" \
   && dpkg-deb --info "$TMP/pkg_out/gshell_0.1.0~weekly.20261222_amd64.deb" >"$TMP/deb.info" \
   && dpkg-deb --contents "$TMP/pkg_out/gshell_0.1.0~weekly.20261222_amd64.deb" >"$TMP/deb.list" \
   && grep -qF "./usr/bin/gshell" "$TMP/deb.list" \

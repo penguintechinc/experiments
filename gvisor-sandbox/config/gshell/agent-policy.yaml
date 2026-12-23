@@ -35,6 +35,8 @@ filesystem_policy:
     - /home/ubuntu
     - /home/sandbox
 
+# best_effort skips pre-runsc host Landlock on Linux because kernel hook_sb_mount
+# unconditionally blocks runsc's CLONE_NEWNS/mount/pivot_root with EPERM; hard_requirement fails closed.
 landlock:
   compatibility: best_effort
 
@@ -50,6 +52,7 @@ gvisor:
   overlay: memory
   directfs: false
   allow_userns: true
+  guest_landlock: true
   enforce_tls_sni: true
   enforce_binary_identity: true
 
@@ -70,17 +73,31 @@ network_policies:
   model_providers:
     name: model-providers
     endpoints:
+      - host: api.anthropic.com
+        port: 443
       - host: "*.anthropic.com"
+        port: 443
+      - host: anthropic.com
+        port: 443
+      - host: claude.ai
+        port: 443
+      - host: "*.claude.ai"
+        port: 443
+      - host: claude.com
+        port: 443
+      - host: "*.claude.com"
         port: 443
       - host: api.openai.com
         port: 443
       - host: auth.openai.com
         port: 443
+      - host: "*.openai.com"
+        port: 443
+      - host: openai.com
+        port: 443
       - host: chatgpt.com
         port: 443
-      - host: claude.ai
-        port: 443
-      - host: claude.com
+      - host: "*.chatgpt.com"
         port: 443
       - host: generativelanguage.googleapis.com
         port: 443
@@ -88,7 +105,25 @@ network_policies:
         port: 443
       - host: accounts.google.com
         port: 443
+      - host: cloudcode-pa.googleapis.com
+        port: 443
       - host: "*.googleapis.com"
+        port: 443
+      - host: ai.google.dev
+        port: 443
+      - host: "*.ai.google.dev"
+        port: 443
+      - host: antigravity.google
+        port: 443
+      - host: "*.antigravity.google"
+        port: 443
+      - host: codeassist.google.com
+        port: 443
+      - host: opencode.ai
+        port: 443
+      - host: "*.opencode.ai"
+        port: 443
+      - host: models.dev
         port: 443
     binaries:
       - path: /usr/local/bin/agy
@@ -135,6 +170,8 @@ network_policies:
       - host: registry.npmjs.org
         port: 443
       - host: crates.io
+        port: 443
+      - host: index.crates.io
         port: 443
       - host: static.crates.io
         port: 443
@@ -231,6 +268,14 @@ network_policies:
         port: 443
       - host: ai.google.dev
         port: 443
+      - host: "*.ai.google.dev"
+        port: 443
+      - host: antigravity.google
+        port: 443
+      - host: "*.antigravity.google"
+        port: 443
+      - host: codeassist.google.com
+        port: 443
     binaries:
       - path: /usr/local/bin/agy
       - path: /usr/bin/node
@@ -242,13 +287,21 @@ network_policies:
     endpoints:
       - host: claude.ai
         port: 443
+      - host: "*.claude.ai"
+        port: 443
       - host: claude.com
+        port: 443
+      - host: "*.claude.com"
         port: 443
       - host: console.anthropic.com
         port: 443
       - host: platform.claude.com
         port: 443
+      - host: api.anthropic.com
+        port: 443
       - host: "*.anthropic.com"
+        port: 443
+      - host: anthropic.com
         port: 443
     binaries:
       - path: /usr/local/bin/claude
@@ -263,12 +316,30 @@ network_policies:
         port: 443
       - host: auth.openai.com
         port: 443
+      - host: "*.openai.com"
+        port: 443
+      - host: openai.com
+        port: 443
       - host: chatgpt.com
         port: 443
-      - host: "*.openai.com"
+      - host: "*.chatgpt.com"
         port: 443
     binaries:
       - path: /usr/local/bin/codex
+      - path: /usr/bin/node
+      - path: /usr/bin/curl
+
+  opencode_upstream:
+    name: opencode-upstream
+    endpoints:
+      - host: opencode.ai
+        port: 443
+      - host: "*.opencode.ai"
+        port: 443
+      - host: models.dev
+        port: 443
+    binaries:
+      - path: /usr/local/bin/opencode
       - path: /usr/bin/node
       - path: /usr/bin/curl
 
