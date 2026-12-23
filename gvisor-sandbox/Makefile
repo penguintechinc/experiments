@@ -9,7 +9,7 @@ SCRIPTS       := scripts
 INSTALL_DIR   ?= $(HOME)/.local/bin
 
 .PHONY: help build install setup rootfs package orca lint test-no-stubs test-unit \
-	test-scripts test-orca test-safe-fetch-mcp smoke-test test-security \
+	test-scripts test-orca test-safe-fetch-mcp smoke-test live-test test-security \
 	test pre-commit clean
 
 help: ## Show all available make targets
@@ -75,6 +75,9 @@ test-safe-fetch-mcp: ## Run stdlib unittest suite for Safe Read-Only Web Fetch M
 
 smoke-test: ## Run end-to-end smoke test against built release binaries and OTLP sink
 	@test/smoke-test.sh
+
+live-test: ## Run live host sandbox verification (pass LIVE_TEST_ARGS="--prefix /tmp/gshell-try --refresh")
+	@test/live-sandbox-test.sh $(LIVE_TEST_ARGS)
 
 test-security: ## Run gitleaks secret scan across repository sources
 	@gitleaks detect --source . --no-git

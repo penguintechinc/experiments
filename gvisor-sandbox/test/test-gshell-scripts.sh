@@ -685,5 +685,24 @@ else
   fail "package-gshell.sh or gshell-weekly-packages.yml validation failed"
 fi
 
+# 34. Validate test/live-sandbox-test.sh CLI help, dry-run output, and unknown-flag failure.
+LIVE_TEST_SCRIPT="${REPO_ROOT}/test/live-sandbox-test.sh"
+if [ -x "$LIVE_TEST_SCRIPT" ] \
+  && bash "$LIVE_TEST_SCRIPT" --help >"$TMP/live_help.out" 2>&1 \
+  && grep -qF -- "--prefix" "$TMP/live_help.out" \
+  && grep -qF -- "--refresh" "$TMP/live_help.out" \
+  && grep -qF -- "--standalone" "$TMP/live_help.out" \
+  && bash "$LIVE_TEST_SCRIPT" --dry-run --prefix /tmp/gshell-try --refresh --agent claude >"$TMP/live_dry.out" 2>&1 \
+  && grep -qF "/tmp/gshell-try/bin/gshell" "$TMP/live_dry.out" \
+  && grep -qF "tools sync" "$TMP/live_dry.out" \
+  && grep -qF "bwrap" "$TMP/live_dry.out" \
+  && grep -qF "landlock" "$TMP/live_dry.out" \
+  && grep -qF "evil.example.org" "$TMP/live_dry.out" \
+  && ! bash "$LIVE_TEST_SCRIPT" --bogus-flag >"$TMP/live_bad.out" 2>&1; then
+  pass
+else
+  fail "live-sandbox-test.sh CLI/dry-run validation failed"
+fi
+
 echo "gshell scripts tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] && [ "$PASS" -ge 22 ] || exit 1

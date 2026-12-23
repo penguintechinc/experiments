@@ -25,6 +25,7 @@ make install          # Install binaries + gshell-safe-fetch-mcp to ~/.local/bin
 make setup            # Install pinned gVisor (runsc/sentrydarwin), daemon service, SearXNG, wrappers & rootfs
 make test             # Run Rust unit tests, script tests, Orca tests, and 18 safe-fetch MCP tests
 make smoke-test       # Run full end-to-end smoke test with ephemeral OTLP sink + gshelld + gshell-guest
+make live-test LIVE_TEST_ARGS="--prefix /tmp/gshell-try --refresh"  # Verify live host sandbox (userns, bwrap, Landlock, egress deny)
 ```
 
 On **Ubuntu 24.04+** (where `kernel.apparmor_restrict_unprivileged_userns=1`), install the targeted AppArmor 4.0 profile once so rootless `gshell`/`runsc` can enter user namespaces without lowering host-wide hardening:
@@ -66,7 +67,7 @@ make pre-commit
   - `searxng-settings.yml`: Loopback-only SearXNG config (`127.0.0.1:18888`, DuckDuckGo + Wikipedia JSON API).
 - **`mcp/safe-fetch/`** — Host-side MCP `2025-03-26` stdio server (`safe_fetch`, `check_url_safety`, `safe_search`, `safe_exec`) with `GSHELL_*` env precedence over `OPENSHELL_*`, `host.gshell.internal:18888` / `127.0.0.1:18888` SearXNG, CGNAT + IPv4-mapped IPv6 SSRF blocking, Spamhaus/SURBL DNSBL, Cloudflare Malware DoH (`1.1.1.2`), URLhaus, prompt-injection redaction, `hook-enforce-safe-fetch.sh`, and 18 `unittest` cases.
 - **`scripts/`** — `setup-gshell.sh`, `build-gshell-rootfs.sh`, `gshell-keychain-env.sh`, `install-apparmor-ubuntu.sh`, `verify-tools-digests.sh`, `package-gshell.sh`, `setup-orca.sh`, `check-no-stubs.sh`.
-- **`test/`** — `smoke-test.sh` (end-to-end release-binary + OTLP telemetry gate) and offline script/Orca tests.
+- **`test/`** — `smoke-test.sh` (end-to-end release-binary + OTLP telemetry gate), `live-sandbox-test.sh` (host live sandbox verification: `1000:1000` userns, `bwrap`, Landlock ABI v3, agent isolation, egress deny), and offline script/Orca tests.
 - **`skills/`** — `gvisor-sandbox/SKILL.md` and `safe-web-fetch/SKILL.md`.
 
 ## Layered Org & User Customization

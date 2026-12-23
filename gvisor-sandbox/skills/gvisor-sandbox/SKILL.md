@@ -60,4 +60,8 @@ gshell run --dry-run --policy config/gshell/agent-policy.yaml -- /bin/true
 
 # Live end-to-end smoke test (ephemeral OTLP collector + gshelld + gshell-guest bridge)
 make smoke-test
+
+# Live host sandbox check (userns 1000:1000, bwrap, Landlock ABI v3, agent isolation, egress deny)
+make live-test LIVE_TEST_ARGS="--prefix /tmp/gshell-try --refresh --agent claude"
+# (or: test/live-sandbox-test.sh --prefix /tmp/gshell-try --rebuild-rootfs --agent claude)
 ```
