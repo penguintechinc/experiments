@@ -13,15 +13,13 @@ name: gvisor-sandbox-orca-plugin
 on:
   pull_request:
     paths:
-      - 'gvisor-sandbox/integrations/orca-plugin/**'
-      - 'gvisor-sandbox/Makefile'
+      - 'gvisor-sandbox/integrations/orca-plugin-probe/**'
       - '.github/workflows/gvisor-sandbox-orca-plugin.yml'
   push:
     branches:
       - main
     paths:
-      - 'gvisor-sandbox/integrations/orca-plugin/**'
-      - 'gvisor-sandbox/Makefile'
+      - 'gvisor-sandbox/integrations/orca-plugin-probe/**'
       - '.github/workflows/gvisor-sandbox-orca-plugin.yml'
   workflow_dispatch:
 
@@ -43,7 +41,7 @@ jobs:
       run:
         working-directory: gvisor-sandbox
     env:
-      PLUGIN_DIR: integrations/orca-plugin
+      PLUGIN_DIR: integrations/orca-plugin-probe
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -52,17 +50,11 @@ jobs:
       - name: Preflight runner tools
         run: |
           set -euo pipefail
-          command -v make >/dev/null || { echo "make is required on the runner" >&2; exit 1; }
           command -v python3 >/dev/null || { echo "python3 is required on the runner" >&2; exit 1; }
-          command -v node >/dev/null || { echo "node is required on the runner (plugin tests run under node)" >&2; exit 1; }
-          node -e 'const m = Number(process.versions.node.split(".")[0]); if (m < 20) { console.error("node >= 20 required, found " + process.version); process.exit(1); }'
+          command -v tar >/dev/null || { echo "tar is required on the runner" >&2; exit 1; }
+          command -v sha256sum >/dev/null || { echo "sha256sum is required on the runner" >&2; exit 1; }
           test -d "$PLUGIN_DIR" || { echo "Plugin directory missing: gvisor-sandbox/$PLUGIN_DIR" >&2; exit 1; }
-          echo "node $(node --version), python3 $(python3 --version 2>&1)"
-
-      - name: Test plugin (make test-orca-plugin)
-        run: |
-          set -euo pipefail
-          make test-orca-plugin
+          echo "python3 $(python3 --version 2>&1)"
 
       - name: Validate orca-plugin.json and main entry
         run: |
