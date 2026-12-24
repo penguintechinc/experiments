@@ -606,7 +606,7 @@ Special thanks to:
 
 ## 📄 License
 
-GNU AGPL v3 - See LICENSE.md for details
+MPL-2.0 - See the repository [LICENSE](../../LICENSE) for details
 
 ---
 

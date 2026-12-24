@@ -1,0 +1,2262 @@
+//! OpenShell v1 policy manifest parsing, validation, and egress evaluation.
+//!
+//! Deserializes `agent-policy.yaml` via the built-in YAML parser and enforces
+//! host/port rules, wildcard matching, binary identity allowlists, and runtime limits.
+
+use crate::agent::AgentKind;
+use crate::yaml::{parse_yaml, to_yaml};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
+
+/// Top-level OpenShell v1 policy manifest configuring sandbox isolation and egress.
+///
+/// Unknown optional fields from upstream OpenShell schemas are ignored on
+/// deserialization so unmodified policies load cleanly.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyManifest {
+    /// Policy schema version (must be `1`).
+    #[serde(default)]
+    pub version: u32,
+    /// Filesystem visibility, read-only, read-write, and masked deny paths.
+    #[serde(default)]
+    pub filesystem_policy: FilesystemPolicy,
+    /// Optional Landlock compatibility settings carried from OpenShell manifests.
+    #[serde(default)]
+    pub landlock: Option<LandlockConfig>,
+    /// Resource limits enforced via OCI rlimits and systemd user scopes.
+    #[serde(default)]
+    pub resources: ResourceLimits,
+    /// gVisor and macOS hypervisor runtime configuration knobs.
+    #[serde(default)]
+    pub gvisor: GvisorConfig,
+    /// Environment variable pass-through and explicit injection policy.
+    #[serde(default)]
+    pub env: EnvPolicy,
+    /// Named egress allowlist rules keyed by rule identifier.
+    #[serde(default)]
+    pub network_policies: BTreeMap<String, NetworkRule>,
+    /// Named host-side credential vault routes keyed by provider identifier.
+    #[serde(default)]
+    pub credentials: BTreeMap<String, CredentialRule>,
+    /// Declarative host-bridged MCP servers (remote HTTP, local HTTP, or local stdio).
+    #[serde(default)]
+    pub mcp_servers: BTreeMap<String, McpServerRule>,
+}
+
+impl Default for PolicyManifest {
+    /// Constructs a default version-1 policy manifest with fail-closed egress.
+    ///
+    /// Populates standard filesystem, resource, gVisor, and environment defaults.
+    fn default() -> Self {
+        Self {
+            version: 1,
+            filesystem_policy: FilesystemPolicy::default(),
+            landlock: None,
+            resources: ResourceLimits::default(),
+            gvisor: GvisorConfig::default(),
+            env: EnvPolicy::default(),
+            network_policies: BTreeMap::new(),
+            credentials: BTreeMap::new(),
+            mcp_servers: BTreeMap::new(),
+        }
+    }
+}
+
+/// Landlock compatibility configuration block in OpenShell policy files.
+///
+/// Retained for schema compatibility with `openshell` agent policy manifests.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LandlockConfig {
+    /// Landlock compatibility mode (for example `"best_effort"`).
+    #[serde(default)]
+    pub compatibility: String,
+}
+
+/// Compute and file-descriptor resource caps for a sandbox instance.
+///
+/// Applied to Linux `systemd-run --user --scope` properties, OCI `rlimits`,
+/// and macOS `sentrydarwin` CPU flags.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResourceLimits {
+    /// Maximum virtual CPUs allocated to the sandbox (default `4`).
+    #[serde(default = "default_cpus")]
+    pub cpus: u32,
+    /// Maximum memory in MiB allocated to the sandbox (default `4096`).
+    #[serde(default = "default_mem_mib")]
+    pub mem_mib: u64,
+    /// Maximum concurrent tasks/PIDs inside the sandbox (default `1024`).
+    #[serde(default = "default_pids_max")]
+    pub pids_max: u32,
+    /// Soft and hard `RLIMIT_NOFILE` descriptor limit (default `65536`).
+    #[serde(default = "default_nofile")]
+    pub nofile: u64,
+}
+
+impl Default for ResourceLimits {
+    /// Constructs default resource caps (`4` CPUs, `4096` MiB, `1024` PIDs, `65536` FDs).
+    ///
+    /// Matches the baseline sandbox profile expected by coding agents.
+    fn default() -> Self {
+        Self {
+            cpus: default_cpus(),
+            mem_mib: default_mem_mib(),
+            pids_max: default_pids_max(),
+            nofile: default_nofile(),
+        }
+    }
+}
+
+/// Hypervisor and security enforcement configuration for gVisor and `sentrydarwin`.
+///
+/// Controls platform backend, overlay mode, directfs, and proxy SNI/binary checks.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GvisorConfig {
+    /// Linux `runsc --platform` backend (`"systrap"`, `"kvm"`, or `"ptrace"`).
+    #[serde(default = "default_linux_platform")]
+    pub linux_platform: String,
+    /// macOS `sentrydarwin` backend (`"hvf"`).
+    #[serde(default = "default_macos_platform")]
+    pub macos_platform: String,
+    /// Root overlay backing mode (`"memory"`, `"self"`, or `"none"`).
+    #[serde(default = "default_overlay")]
+    pub overlay: String,
+    /// Root filesystem mode (`"auto"`, `"host"`, or `"image"`).
+    ///
+    /// `"auto"` uses host-proxied zero-overlay mode on Linux (unless `--rootfs`
+    /// is explicitly provided) and unpacked Linux ELF image mode on macOS.
+    #[serde(default = "default_rootfs_mode")]
+    pub rootfs_mode: String,
+    /// Enables `runsc --directfs` / `sentrydarwin --directfs` fast I/O path.
+    ///
+    /// Defaults to `false` for security-first Gofer isolation; opt in explicitly
+    /// when maximum filesystem throughput is needed.
+    #[serde(default)]
+    pub directfs: bool,
+    /// Permits unprivileged user-namespace mapping inside rootless sandboxes.
+    #[serde(default = "default_true")]
+    pub allow_userns: bool,
+    /// Enables guest Landlock ABI v1-v3 syscalls inside Linux gVisor Sentry (`--landlock=enabled`).
+    #[serde(default = "default_true")]
+    pub guest_landlock: bool,
+    /// Enforces TLS ClientHello SNI matching on port 443 domain tunnels.
+    #[serde(default = "default_true")]
+    pub enforce_tls_sni: bool,
+    /// Enforces per-binary allowlists declared in `network_policies`.
+    #[serde(default = "default_true")]
+    pub enforce_binary_identity: bool,
+}
+
+impl Default for GvisorConfig {
+    /// Constructs default gVisor configuration with all security checks enabled.
+    ///
+    /// Defaults to `"systrap"` on Linux, `"hvf"` on macOS, `"memory"` overlay,
+    /// and `directfs: false` (Gofer-mediated host filesystem I/O).
+    fn default() -> Self {
+        Self {
+            linux_platform: default_linux_platform(),
+            macos_platform: default_macos_platform(),
+            overlay: default_overlay(),
+            rootfs_mode: default_rootfs_mode(),
+            directfs: false,
+            allow_userns: true,
+            guest_landlock: true,
+            enforce_tls_sni: true,
+            enforce_binary_identity: true,
+        }
+    }
+}
+
+/// Sandbox environment variable sanitization policy.
+///
+/// Only variables listed in `pass_through` or `set` (plus proxy/gshell runtime
+/// variables) are injected into the sandboxed process.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EnvPolicy {
+    /// Host environment variable names permitted to pass through into the guest.
+    #[serde(default)]
+    pub pass_through: Vec<String>,
+    /// Explicit static `KEY -> VALUE` environment pairs set inside the guest.
+    #[serde(default)]
+    pub set: BTreeMap<String, String>,
+}
+
+/// Declarative host-to-guest bind mount declared under `filesystem_policy.mounts`.
+///
+/// Allows policies to expose multiple host paths in either read-only or read-write
+/// mode alongside the active workspace and agent dot-directory.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyMount {
+    /// Host path (absolute or `~/...` relative to caller `$HOME`).
+    pub host: String,
+    /// Normalized absolute destination path inside the guest sandbox.
+    pub guest: String,
+    /// Whether the mount is exposed read-only (`true`) or read-write (`false`, default).
+    #[serde(default)]
+    pub read_only: bool,
+    /// When `true`, skip with a warning if `host` does not exist; default `false` fails loud.
+    #[serde(default)]
+    pub optional: bool,
+}
+
+/// Guest filesystem mount and masking rules.
+///
+/// Controls workdir mounting, declarative multi-host-path binds, read-only root
+/// enforcement, git-hook masking, and denied paths.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FilesystemPolicy {
+    /// Whether the caller's working directory is bind-mounted into the sandbox.
+    #[serde(default = "default_true")]
+    pub include_workdir: bool,
+    /// Absolute paths exposed read-only inside the guest.
+    #[serde(default)]
+    pub read_only: Vec<String>,
+    /// Absolute paths exposed read-write inside the guest.
+    #[serde(default)]
+    pub read_write: Vec<String>,
+    /// Absolute paths masked with an empty read-only `0000` tmpfs or `noexec` file bind.
+    #[serde(default)]
+    pub deny: Vec<String>,
+    /// Declarative multi-host-path mounts exposed read-only or read-write.
+    #[serde(default)]
+    pub mounts: Vec<PolicyMount>,
+    /// When `true` (or when `gvisor.overlay == "none"`), sets OCI `root.readonly: true`.
+    #[serde(default)]
+    pub read_only_root: bool,
+    /// When `true` (default), masks `.git/hooks` and `.git-common/hooks` inside `/workspace`.
+    #[serde(default = "default_true")]
+    pub protect_git_hooks: bool,
+}
+
+impl Default for FilesystemPolicy {
+    /// Constructs a default filesystem policy with `include_workdir` and git-hook protection on.
+    ///
+    /// Leaves path and declarative mount lists empty until populated by a manifest.
+    fn default() -> Self {
+        Self {
+            include_workdir: true,
+            read_only: Vec::new(),
+            read_write: Vec::new(),
+            deny: Vec::new(),
+            mounts: Vec::new(),
+            read_only_root: false,
+            protect_git_hooks: true,
+        }
+    }
+}
+
+/// Named egress rule binding a set of destination endpoints to allowed binaries.
+///
+/// If `binaries` is empty, any authenticated guest binary may reach the rule's
+/// matching endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkRule {
+    /// Optional human-readable rule name used in audit logs and diagnostics.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Permitted `(host, port)` destination endpoints for this rule.
+    #[serde(default)]
+    pub endpoints: Vec<EndpointRule>,
+    /// Optional allowlist of guest executable paths permitted to use this rule.
+    #[serde(default)]
+    pub binaries: Vec<BinaryRule>,
+}
+
+/// Destination host/port pattern within a [`NetworkRule`].
+///
+/// `allow_private` defaults to `false` so SSRF protection blocks private and
+/// loopback addresses unless explicitly opted in.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EndpointRule {
+    /// Exact hostname, IP literal, host-gateway alias, or `*.domain.tld` wildcard.
+    pub host: String,
+    /// Destination TCP port (`1..=65535`).
+    pub port: u16,
+    /// Explicitly permits private/loopback target IPs when set to `true`.
+    #[serde(default)]
+    pub allow_private: bool,
+}
+
+/// Executable path entry permitted to initiate connections under a [`NetworkRule`].
+///
+/// Supports Debian/Ubuntu usr-merge equivalence between `/usr/...` and `/...`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BinaryRule {
+    /// Normalized absolute executable path inside the guest rootfs.
+    pub path: String,
+}
+
+/// Host-side credential vault route binding a keychain secret to an L7 proxy path.
+///
+/// Active providers receive an opaque placeholder (`gshell-vault:<provider>`) and
+/// local proxy base URL in the guest while `gshelld` injects the real header upstream.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CredentialRule {
+    /// Account name in the host OS keychain or `keys.env` fallback file.
+    pub secret_key: String,
+    /// Upstream base URL (`https://...`, or `http://...` only when `allow_private` is `true`).
+    pub upstream_url: String,
+    /// HTTP header name injected upstream (for example `"Authorization"` or `"x-api-key"`).
+    pub inject_header: String,
+    /// Optional prefix prepended to the real secret value (for example `"Bearer "`).
+    #[serde(default)]
+    pub inject_prefix: String,
+    /// Optional guest environment variable set to the opaque vault placeholder.
+    #[serde(default)]
+    pub env_var: Option<String>,
+    /// Optional guest environment variable set to the local proxy `/vault/<provider>` base URL.
+    #[serde(default)]
+    pub base_url_env: Option<String>,
+    /// Optional normalized path suffix appended to the injected local proxy base URL.
+    #[serde(default)]
+    pub base_url_suffix: String,
+    /// Explicitly permits `http://` upstreams and non-global resolved IPs when `true`.
+    #[serde(default)]
+    pub allow_private: bool,
+    /// Optional allowlist of guest executable paths permitted to invoke this vault route.
+    #[serde(default)]
+    pub binaries: Vec<BinaryRule>,
+}
+
+/// Host-side authentication configuration for a declarative HTTP MCP server.
+///
+/// Keeps OAuth2 tokens and vault secrets strictly on the host; raw credentials
+/// are never serialized into policy YAML or injected into sandbox environments.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpAuthConfig {
+    /// Authentication mode (`"none"`, `"github_oauth2"`, `"bearer_vault"`, or `"oauth2_device"`).
+    #[serde(default = "default_mcp_auth_mode")]
+    pub mode: String,
+    /// Optional host keychain / `keys.env` account key overriding the mode default.
+    #[serde(default)]
+    pub secret_key: Option<String>,
+    /// Optional HTTP header name carrying the credential (defaults to `"Authorization"`).
+    #[serde(default)]
+    pub header: Option<String>,
+    /// Optional prefix prepended to the secret value (defaults to `"Bearer "`).
+    #[serde(default)]
+    pub prefix: Option<String>,
+    /// OAuth2 client identifier for RFC 8628 device flow login.
+    #[serde(default)]
+    pub client_id: Option<String>,
+    /// HTTPS device authorization endpoint for `oauth2_device`.
+    #[serde(default)]
+    pub device_authorization_url: Option<String>,
+    /// HTTPS token endpoint for `oauth2_device` (and refresh grants).
+    #[serde(default)]
+    pub token_url: Option<String>,
+    /// OAuth2 scopes requested during device flow login.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+impl Default for McpAuthConfig {
+    /// Constructs default unauthenticated MCP auth settings (`mode: "none"`).
+    fn default() -> Self {
+        Self {
+            mode: default_mcp_auth_mode(),
+            secret_key: None,
+            header: None,
+            prefix: None,
+            client_id: None,
+            device_authorization_url: None,
+            token_url: None,
+            scopes: Vec::new(),
+        }
+    }
+}
+
+/// Declarative host-bridged MCP server entry exposed over `ChannelPurpose::McpGateway`.
+///
+/// Supports remote hosted HTTP MCPs (`https://...`), local host HTTP MCPs
+/// (`allow_private: true`), and local host `stdio` MCP executables.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpServerRule {
+    /// Transport protocol (`"http"` or `"stdio"`).
+    pub transport: String,
+    /// Whether this server is enabled for sandbox registration (default `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Upstream MCP Streamable HTTP URL (required when `transport == "http"`).
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Absolute host executable path (required when `transport == "stdio"`).
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Positional arguments passed to the host `stdio` executable.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Non-secret static HTTP headers forwarded upstream (never `Authorization`).
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// Host-side authentication settings for HTTP MCP servers.
+    #[serde(default)]
+    pub auth: McpAuthConfig,
+    /// Permits `http://` and loopback/RFC1918 private IPs (still blocks link-local/metadata).
+    #[serde(default)]
+    pub allow_private: bool,
+    /// Sets `X-MCP-Readonly: true` on upstream HTTP MCP requests when supported.
+    #[serde(default)]
+    pub readonly: bool,
+    /// Optional agent allowlist restricting which `--agent` sessions expose this server.
+    #[serde(default)]
+    pub agents: Vec<String>,
+    /// Host environment variables forwarded into a host `stdio` MCP child process.
+    #[serde(default)]
+    pub env_pass_through: Vec<String>,
+}
+
+/// Outcome of evaluating a proxy `CONNECT` target against a [`PolicyManifest`].
+///
+/// Carries the allow/deny decision, matched rule label, private-IP opt-in,
+/// and a stable machine-readable reason string.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EgressCheckResult {
+    /// Whether the connection is permitted by policy.
+    pub allowed: bool,
+    /// Name or key of the matching [`NetworkRule`], if allowed.
+    pub matched_rule: Option<String>,
+    /// Whether the matching endpoint explicitly permits private/non-global IPs.
+    pub allow_private: bool,
+    /// Diagnostic reason describing the policy decision.
+    pub reason: String,
+}
+
+/// Returns `true` for serde defaults.
+fn default_true() -> bool {
+    true
+}
+
+/// Returns default CPU count (`4`).
+fn default_cpus() -> u32 {
+    4
+}
+
+/// Returns default memory limit in MiB (`4096`).
+fn default_mem_mib() -> u64 {
+    4096
+}
+
+/// Returns default maximum PIDs (`1024`).
+fn default_pids_max() -> u32 {
+    1024
+}
+
+/// Returns default `RLIMIT_NOFILE` (`65536`).
+fn default_nofile() -> u64 {
+    65536
+}
+
+/// Returns default Linux gVisor platform (`"systrap"`).
+fn default_linux_platform() -> String {
+    "systrap".to_string()
+}
+
+/// Returns default macOS hypervisor platform (`"hvf"`).
+fn default_macos_platform() -> String {
+    "hvf".to_string()
+}
+
+/// Returns default gVisor overlay mode (`"memory"`).
+fn default_overlay() -> String {
+    "memory".to_string()
+}
+
+/// Returns default rootfs mode (`"auto"`).
+fn default_rootfs_mode() -> String {
+    "auto".to_string()
+}
+
+/// Returns default MCP auth mode (`"none"`).
+fn default_mcp_auth_mode() -> String {
+    "none".to_string()
+}
+
+/// Validates a declarative MCP server identifier (`[A-Za-z0-9._-]{1,64}`, not `.`/`..`).
+pub fn is_valid_mcp_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+}
+
+/// Validates that a path is absolute, normalized, and free of `..` traversal.
+///
+/// Shared across policy validation, CLI mount parsing, and runtime compilation.
+pub fn is_normalized_absolute_path(path: &str) -> bool {
+    if path.is_empty() || !path.starts_with('/') || path.contains("//") {
+        return false;
+    }
+    if path != "/" && path.ends_with('/') {
+        return false;
+    }
+    path.split('/').all(|seg| seg != ".." && seg != ".")
+}
+
+/// Validates a credential vault provider identifier (`[A-Za-z0-9_-]+`).
+pub(crate) fn is_valid_provider_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Validates a host keychain / `keys.env` secret key identifier (`[A-Za-z0-9_.-]+`).
+pub(crate) fn is_valid_secret_key_name(key: &str) -> bool {
+    !key.is_empty()
+        && key != "."
+        && key != ".."
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
+}
+
+/// Validates an HTTP header field name against RFC 9110 token characters.
+fn is_http_token(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Validates a POSIX environment variable identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+fn is_valid_env_var_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Parses an upstream base URL into `(scheme, host, port, base_path)`.
+///
+/// Rejects embedded credentials, queries, fragments, whitespace, and invalid ports.
+pub(crate) fn parse_upstream_url(raw: &str) -> Result<(String, String, u16, String), String> {
+    if raw.is_empty() || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("upstream_url must be non-empty without control/whitespace chars".to_string());
+    }
+    if raw.contains('?') || raw.contains('#') {
+        return Err("upstream_url must not contain query or fragment components".to_string());
+    }
+    let (scheme, rest) = if let Some(r) = raw.strip_prefix("https://") {
+        ("https".to_string(), r)
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        ("http".to_string(), r)
+    } else {
+        return Err("upstream_url must start with https:// or http://".to_string());
+    };
+    let (authority, path_part) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return Err("upstream_url must include a non-empty host".to_string());
+    }
+    if authority.contains('@') {
+        return Err("upstream_url must not embed userinfo credentials".to_string());
+    }
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let (host, port) = if let Some(ipv6_rest) = authority.strip_prefix('[') {
+        let (addr, after) = ipv6_rest
+            .split_once(']')
+            .ok_or_else(|| "invalid IPv6 literal in upstream_url".to_string())?;
+        if addr.is_empty() {
+            return Err("upstream_url IPv6 host must be non-empty".to_string());
+        }
+        let port = if after.is_empty() {
+            default_port
+        } else if let Some(p) = after.strip_prefix(':') {
+            p.parse::<u16>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| "invalid port in upstream_url".to_string())?
+        } else {
+            return Err("invalid authority suffix in upstream_url".to_string());
+        };
+        (addr.to_string(), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return Err("invalid host/port in upstream_url".to_string());
+        }
+        let port = p
+            .parse::<u16>()
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| "invalid port in upstream_url".to_string())?;
+        (h.to_string(), port)
+    } else {
+        (authority.to_string(), default_port)
+    };
+    let base_path = if path_part == "/" {
+        String::new()
+    } else {
+        path_part.trim_end_matches('/').to_string()
+    };
+    if !base_path.is_empty() && !is_normalized_absolute_path(&base_path) {
+        return Err("upstream_url base path must be normalized without '..'".to_string());
+    }
+    Ok((scheme, host, port, base_path))
+}
+
+/// Validates an endpoint host pattern including `*.domain.tld` wildcard rules.
+fn validate_host_pattern(host: &str) -> Result<(), String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed != host {
+        return Err("host must be non-empty without surrounding whitespace".to_string());
+    }
+    if host.chars().any(char::is_whitespace) {
+        return Err(format!("host '{host}' must not contain whitespace"));
+    }
+    if host.contains('*') {
+        let Some(rest) = host.strip_prefix("*.") else {
+            return Err(format!(
+                "invalid wildcard host '{host}': only leading '*.domain.tld' is permitted"
+            ));
+        };
+        if rest.is_empty()
+            || rest.contains('*')
+            || !rest.contains('.')
+            || rest.starts_with('.')
+            || rest.ends_with('.')
+            || rest.split('.').any(str::is_empty)
+        {
+            return Err(format!(
+                "invalid wildcard host '{host}': must match '*.domain.tld'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Normalizes a hostname to lowercase ASCII without a single trailing dot.
+fn normalize_host(host: &str) -> String {
+    let trimmed = host.trim();
+    let stripped = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    stripped.to_ascii_lowercase()
+}
+
+/// Returns `true` when `norm_host` names either OpenShell or gshell host gateway.
+fn is_host_gateway_alias(norm_host: &str) -> bool {
+    norm_host == "host.openshell.internal" || norm_host == "host.gshell.internal"
+}
+
+/// Checks whether a normalized target hostname matches a policy endpoint host pattern.
+fn host_matches(pattern: &str, norm_target: &str) -> bool {
+    let norm_pattern = normalize_host(pattern);
+    if is_host_gateway_alias(&norm_pattern) && is_host_gateway_alias(norm_target) {
+        return true;
+    }
+    if let Some(suffix) = norm_pattern.strip_prefix("*.") {
+        if norm_target.len() <= suffix.len() + 1 {
+            return false;
+        }
+        let prefix_len = norm_target.len() - suffix.len();
+        return norm_target.ends_with(suffix) && norm_target.as_bytes()[prefix_len - 1] == b'.';
+    }
+    norm_pattern == norm_target
+}
+
+/// Canonicalizes usr-merge prefixes so `/usr/bin/X` and `/bin/X` compare equal.
+fn canonicalize_usr_merge(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("/usr/bin/") {
+        format!("/bin/{rest}")
+    } else if let Some(rest) = path.strip_prefix("/usr/sbin/") {
+        format!("/sbin/{rest}")
+    } else if let Some(rest) = path.strip_prefix("/usr/lib/") {
+        format!("/lib/{rest}")
+    } else {
+        path.to_string()
+    }
+}
+
+/// Filters binary allowlist entries to exclude other agents and add staged paths.
+fn filter_binaries_for_agent(bins: &[BinaryRule], agent: AgentKind) -> Vec<BinaryRule> {
+    if bins.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut saw_agent = false;
+    for b in bins {
+        match AgentKind::owner_of_binary_path(&b.path) {
+            None => {
+                if seen.insert(b.path.clone()) {
+                    out.push(b.clone());
+                }
+            }
+            Some(owner) if owner == agent => {
+                saw_agent = true;
+                if seen.insert(b.path.clone()) {
+                    out.push(b.clone());
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    if saw_agent {
+        for staged in agent.staged_binary_paths() {
+            let s = (*staged).to_string();
+            if seen.insert(s.clone()) {
+                out.push(BinaryRule { path: s });
+            }
+        }
+    }
+    out
+}
+
+/// Checks whether the caller binary satisfies the rule's binary allowlist.
+fn binary_matches(
+    rule_binaries: &[BinaryRule],
+    binary_path: Option<&str>,
+    enforce_binary: bool,
+) -> bool {
+    if rule_binaries.is_empty() || !enforce_binary {
+        return true;
+    }
+    let Some(raw) = binary_path else {
+        return false;
+    };
+    if raw.is_empty() || raw == "UNATTRIBUTED" {
+        return false;
+    }
+    let norm_caller = canonicalize_usr_merge(raw);
+    rule_binaries.iter().any(|rule_bin| {
+        rule_bin.path == raw || canonicalize_usr_merge(&rule_bin.path) == norm_caller
+    })
+}
+
+impl PolicyManifest {
+    /// Parses a [`PolicyManifest`] from a YAML string.
+    ///
+    /// Uses the built-in YAML parser and deserializes into strongly typed structs.
+    pub fn from_yaml_str(raw: &str) -> Result<Self, String> {
+        let value = parse_yaml(raw).map_err(|e| format!("failed to parse policy YAML: {e}"))?;
+        serde_json::from_value(value).map_err(|e| format!("invalid policy schema: {e}"))
+    }
+
+    /// Reads and parses a [`PolicyManifest`] from a YAML file without extra overlays.
+    ///
+    /// Resolves any `extends:` chains declared inside `path` and fails loudly if
+    /// the file cannot be read or contains invalid YAML/schema.
+    pub fn from_yaml_file(path: &Path) -> Result<Self, String> {
+        Self::load_with_overlays(path, &[])
+    }
+
+    /// Reads `path` and merges `overlays` in order using [`crate::layering::merge_policy_values`].
+    ///
+    /// Each file may declare `extends:` parent chains.
+    pub fn load_with_overlays(path: &Path, overlays: &[PathBuf]) -> Result<Self, String> {
+        let value = crate::layering::load_layered_yaml(
+            path,
+            overlays,
+            crate::layering::merge_policy_values,
+        )?;
+        serde_json::from_value(value).map_err(|e| format!("invalid policy schema: {e}"))
+    }
+
+    /// Serializes this [`PolicyManifest`] into a canonical YAML string.
+    ///
+    /// Round-trips cleanly back through [`Self::from_yaml_str`].
+    pub fn to_yaml_string(&self) -> Result<String, String> {
+        let value = serde_json::to_value(self)
+            .map_err(|e| format!("failed to serialize policy to JSON value: {e}"))?;
+        Ok(to_yaml(&value))
+    }
+
+    /// Validates schema invariants, path normalization, wildcards, and limits.
+    ///
+    /// Returns `Ok(warnings)` when valid or `Err(errors)` listing all violations.
+    pub fn validate(&self) -> Result<Vec<String>, Vec<String>> {
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+
+        if self.version != 1 {
+            errors.push(format!(
+                "unsupported policy version {} (expected 1)",
+                self.version
+            ));
+        }
+
+        for (label, paths) in [
+            (
+                "filesystem_policy.read_only",
+                &self.filesystem_policy.read_only,
+            ),
+            (
+                "filesystem_policy.read_write",
+                &self.filesystem_policy.read_write,
+            ),
+            ("filesystem_policy.deny", &self.filesystem_policy.deny),
+        ] {
+            for p in paths {
+                if !is_normalized_absolute_path(p) {
+                    errors.push(format!(
+                        "{label} path '{p}' must be a normalized absolute path without '..'"
+                    ));
+                }
+            }
+        }
+
+        let mut seen_mount_guests: BTreeSet<String> = BTreeSet::new();
+        for (idx, m) in self.filesystem_policy.mounts.iter().enumerate() {
+            let host_has_ctrl = m.host.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n');
+            let host_has_prefix =
+                m.host.starts_with('/') || m.host == "~" || m.host.starts_with("~/");
+            let host_has_parent = Path::new(&m.host)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir));
+            if m.host.is_empty() || host_has_ctrl || !host_has_prefix || host_has_parent {
+                errors.push(format!(
+                    "filesystem_policy.mounts[{idx}].host '{}' must be an absolute or '~/...' path without '..' or control characters",
+                    m.host
+                ));
+            }
+            if !is_normalized_absolute_path(&m.guest) || m.guest == "/" {
+                errors.push(format!(
+                    "filesystem_policy.mounts[{idx}].guest '{}' must be a normalized absolute path other than '/'",
+                    m.guest
+                ));
+            } else if !seen_mount_guests.insert(m.guest.clone()) {
+                errors.push(format!(
+                    "filesystem_policy.mounts[{idx}].guest '{}' duplicates an earlier mount destination",
+                    m.guest
+                ));
+            }
+        }
+
+        if let Some(ref ll) = self.landlock {
+            if !matches!(
+                ll.compatibility.as_str(),
+                "" | "best_effort"
+                    | "hard_requirement"
+                    | "enforced"
+                    | "strict"
+                    | "disabled"
+                    | "off"
+            ) {
+                errors.push(format!(
+                    "invalid landlock.compatibility '{}' (expected best_effort, hard_requirement, enforced, strict, disabled, or off)",
+                    ll.compatibility
+                ));
+            }
+        }
+
+        if !matches!(
+            self.gvisor.linux_platform.as_str(),
+            "systrap" | "kvm" | "ptrace"
+        ) {
+            errors.push(format!(
+                "invalid gvisor.linux_platform '{}' (expected systrap, kvm, or ptrace)",
+                self.gvisor.linux_platform
+            ));
+        }
+        if self.gvisor.macos_platform != "hvf" {
+            errors.push(format!(
+                "invalid gvisor.macos_platform '{}' (expected hvf)",
+                self.gvisor.macos_platform
+            ));
+        }
+        if !matches!(self.gvisor.overlay.as_str(), "memory" | "self" | "none") {
+            errors.push(format!(
+                "invalid gvisor.overlay '{}' (expected memory, self, or none)",
+                self.gvisor.overlay
+            ));
+        }
+        if !matches!(self.gvisor.rootfs_mode.as_str(), "auto" | "host" | "image") {
+            errors.push(format!(
+                "invalid gvisor.rootfs_mode '{}' (expected auto, host, or image)",
+                self.gvisor.rootfs_mode
+            ));
+        }
+
+        if self.resources.cpus < 1 {
+            errors.push("resources.cpus must be >= 1".to_string());
+        }
+        if self.resources.mem_mib < 64 {
+            errors.push("resources.mem_mib must be >= 64".to_string());
+        }
+        if self.resources.pids_max < 16 {
+            errors.push("resources.pids_max must be >= 16".to_string());
+        }
+        if self.resources.nofile < 64 {
+            errors.push("resources.nofile must be >= 64".to_string());
+        }
+
+        if self.network_policies.is_empty() {
+            warnings.push("network_policies is empty; all egress will be denied".to_string());
+        }
+
+        for (rule_key, rule) in &self.network_policies {
+            if rule.endpoints.is_empty() {
+                warnings.push(format!("network_policies.{rule_key} has no endpoints"));
+            }
+            for (idx, ep) in rule.endpoints.iter().enumerate() {
+                if let Err(msg) = validate_host_pattern(&ep.host) {
+                    errors.push(format!(
+                        "network_policies.{rule_key}.endpoints[{idx}]: {msg}"
+                    ));
+                }
+                if ep.port < 1 {
+                    errors.push(format!(
+                        "network_policies.{rule_key}.endpoints[{idx}]: port must be >= 1"
+                    ));
+                }
+            }
+            for (idx, bin) in rule.binaries.iter().enumerate() {
+                if !is_normalized_absolute_path(&bin.path) {
+                    errors.push(format!(
+                        "network_policies.{rule_key}.binaries[{idx}] path '{}' must be a normalized absolute path without '..'",
+                        bin.path
+                    ));
+                }
+            }
+        }
+
+        for (provider, rule) in &self.credentials {
+            if !is_valid_provider_name(provider) {
+                errors.push(format!(
+                    "credentials.{provider}: provider name must match [A-Za-z0-9_-]+"
+                ));
+            }
+            if !is_valid_secret_key_name(&rule.secret_key) {
+                errors.push(format!(
+                    "credentials.{provider}.secret_key '{}' must match [A-Za-z0-9_.-]+",
+                    rule.secret_key
+                ));
+            }
+            match parse_upstream_url(&rule.upstream_url) {
+                Ok((scheme, _, _, _)) => {
+                    if scheme == "http" && !rule.allow_private {
+                        errors.push(format!(
+                            "credentials.{provider}.upstream_url must use https:// unless allow_private is true"
+                        ));
+                    }
+                }
+                Err(msg) => {
+                    errors.push(format!("credentials.{provider}.upstream_url: {msg}"));
+                }
+            }
+            if !is_http_token(&rule.inject_header) {
+                errors.push(format!(
+                    "credentials.{provider}.inject_header '{}' must be a valid HTTP header token",
+                    rule.inject_header
+                ));
+            }
+            if rule
+                .inject_prefix
+                .bytes()
+                .any(|b| b == b'\r' || b == b'\n' || b == 0)
+            {
+                errors.push(format!(
+                    "credentials.{provider}.inject_prefix must not contain CR, LF, or NUL bytes"
+                ));
+            }
+            if let Some(ref ev) = rule.env_var {
+                if !is_valid_env_var_name(ev) {
+                    errors.push(format!(
+                        "credentials.{provider}.env_var '{ev}' must be a valid env var name"
+                    ));
+                }
+            }
+            if let Some(ref bev) = rule.base_url_env {
+                if !is_valid_env_var_name(bev) {
+                    errors.push(format!(
+                        "credentials.{provider}.base_url_env '{bev}' must be a valid env var name"
+                    ));
+                }
+            }
+            if !rule.base_url_suffix.is_empty()
+                && (!is_normalized_absolute_path(&rule.base_url_suffix)
+                    || rule.base_url_suffix.bytes().any(|b| b <= 0x20 || b == 0x7f))
+            {
+                errors.push(format!(
+                    "credentials.{provider}.base_url_suffix '{}' must be a normalized absolute path",
+                    rule.base_url_suffix
+                ));
+            }
+            for (idx, bin) in rule.binaries.iter().enumerate() {
+                if !is_normalized_absolute_path(&bin.path) {
+                    errors.push(format!(
+                        "credentials.{provider}.binaries[{idx}] path '{}' must be a normalized absolute path without '..'",
+                        bin.path
+                    ));
+                }
+            }
+        }
+
+        for (name, rule) in &self.mcp_servers {
+            if !is_valid_mcp_server_name(name) {
+                errors.push(format!(
+                    "mcp_servers.{name}: invalid server name (expected 1..=64 of [A-Za-z0-9._-], not '.' or '..')"
+                ));
+            }
+            match rule.transport.as_str() {
+                "http" => {
+                    if rule.command.is_some() {
+                        errors.push(format!(
+                            "mcp_servers.{name}.command must not be set when transport is 'http'"
+                        ));
+                    }
+                    match rule.url {
+                        Some(ref raw_url) => match parse_upstream_url(raw_url) {
+                            Ok((scheme, _, _, _)) => {
+                                if scheme == "http" && !rule.allow_private {
+                                    errors.push(format!(
+                                        "mcp_servers.{name}.url must use https:// unless allow_private is true"
+                                    ));
+                                }
+                            }
+                            Err(err) => errors.push(format!("mcp_servers.{name}.url: {err}")),
+                        },
+                        None => errors.push(format!(
+                            "mcp_servers.{name}.url is required when transport is 'http'"
+                        )),
+                    }
+                    for (hdr_name, hdr_val) in &rule.headers {
+                        if !is_http_token(hdr_name) {
+                            errors.push(format!(
+                                "mcp_servers.{name}.headers.'{hdr_name}' must be a valid HTTP header token"
+                            ));
+                        }
+                        if hdr_name.eq_ignore_ascii_case("authorization") {
+                            errors.push(format!(
+                                "mcp_servers.{name}.headers.'{hdr_name}' is forbidden; configure credentials via auth: instead"
+                            ));
+                        }
+                        if hdr_val.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                            errors.push(format!(
+                                "mcp_servers.{name}.headers.'{hdr_name}' value must not contain CR, LF, or NUL bytes"
+                            ));
+                        }
+                    }
+                }
+                "stdio" => {
+                    if rule.url.is_some() {
+                        errors.push(format!(
+                            "mcp_servers.{name}.url must not be set when transport is 'stdio'"
+                        ));
+                    }
+                    match rule.command {
+                        Some(ref cmd) => {
+                            if !is_normalized_absolute_path(cmd) {
+                                errors.push(format!(
+                                    "mcp_servers.{name}.command '{cmd}' must be a normalized absolute path without '..'"
+                                ));
+                            }
+                        }
+                        None => errors.push(format!(
+                            "mcp_servers.{name}.command is required when transport is 'stdio'"
+                        )),
+                    }
+                    for (idx, var_name) in rule.env_pass_through.iter().enumerate() {
+                        if !is_valid_env_var_name(var_name) {
+                            errors.push(format!(
+                                "mcp_servers.{name}.env_pass_through[{idx}] '{var_name}' must be a valid env var name"
+                            ));
+                        }
+                    }
+                }
+                other => {
+                    errors.push(format!(
+                        "mcp_servers.{name}.transport '{other}' is invalid (expected 'http' or 'stdio')"
+                    ));
+                }
+            }
+
+            if let Some(ref sk) = rule.auth.secret_key {
+                if !is_valid_secret_key_name(sk) {
+                    errors.push(format!(
+                        "mcp_servers.{name}.auth.secret_key '{sk}' must match [A-Za-z0-9_.-]+"
+                    ));
+                }
+            }
+            if let Some(ref hdr) = rule.auth.header {
+                if !is_http_token(hdr) {
+                    errors.push(format!(
+                        "mcp_servers.{name}.auth.header '{hdr}' must be a valid HTTP header token"
+                    ));
+                }
+            }
+            if let Some(ref pfx) = rule.auth.prefix {
+                if pfx.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                    errors.push(format!(
+                        "mcp_servers.{name}.auth.prefix must not contain CR, LF, or NUL bytes"
+                    ));
+                }
+            }
+            match rule.auth.mode.as_str() {
+                "none" | "github_oauth2" => {}
+                "bearer_vault" => {
+                    if rule
+                        .auth
+                        .secret_key
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                    {
+                        errors.push(format!(
+                            "mcp_servers.{name}.auth.secret_key is required when auth.mode is 'bearer_vault'"
+                        ));
+                    }
+                }
+                "oauth2_device" => {
+                    if rule
+                        .auth
+                        .client_id
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                    {
+                        errors.push(format!(
+                            "mcp_servers.{name}.auth.client_id is required when auth.mode is 'oauth2_device'"
+                        ));
+                    }
+                    for (field, val_opt) in [
+                        (
+                            "device_authorization_url",
+                            &rule.auth.device_authorization_url,
+                        ),
+                        ("token_url", &rule.auth.token_url),
+                    ] {
+                        match val_opt {
+                            Some(ref u) => match parse_upstream_url(u) {
+                                Ok((scheme, _, _, _)) if scheme == "https" => {}
+                                Ok(_) => errors.push(format!(
+                                    "mcp_servers.{name}.auth.{field} must use https://"
+                                )),
+                                Err(err) => errors.push(format!(
+                                    "mcp_servers.{name}.auth.{field}: {err}"
+                                )),
+                            },
+                            None => errors.push(format!(
+                                "mcp_servers.{name}.auth.{field} is required when auth.mode is 'oauth2_device'"
+                            )),
+                        }
+                    }
+                }
+                other => {
+                    errors.push(format!(
+                        "mcp_servers.{name}.auth.mode '{other}' is invalid (expected none, github_oauth2, bearer_vault, or oauth2_device)"
+                    ));
+                }
+            }
+
+            for (idx, ag) in rule.agents.iter().enumerate() {
+                if let Err(err) = AgentKind::parse(ag) {
+                    errors.push(format!("mcp_servers.{name}.agents[{idx}]: {err}"));
+                }
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(warnings)
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// Returns a copy of this policy narrowed to a single active coding agent.
+    ///
+    /// Keeps only rule keys, `model_providers` hosts, and credential providers
+    /// permitted for `agent`, removes other agents' binary paths, and appends
+    /// `agent.staged_binary_paths()` when an allowlist already references `agent`.
+    pub fn scoped_for_agent(&self, agent: AgentKind) -> Self {
+        let mut scoped = self.clone();
+
+        let mut net_rules = BTreeMap::new();
+        for (key, rule) in &self.network_policies {
+            if !agent.allows_network_rule_key(key) {
+                continue;
+            }
+            let mut filtered = rule.clone();
+            if key == "model_providers" {
+                filtered
+                    .endpoints
+                    .retain(|ep| agent.allows_model_provider_host(&ep.host));
+            }
+            filtered.binaries = filter_binaries_for_agent(&rule.binaries, agent);
+            net_rules.insert(key.clone(), filtered);
+        }
+        scoped.network_policies = net_rules;
+
+        let mut cred_rules = BTreeMap::new();
+        for (provider, rule) in &self.credentials {
+            if !agent.allows_credential_provider(provider) {
+                continue;
+            }
+            let mut filtered = rule.clone();
+            filtered.binaries = filter_binaries_for_agent(&rule.binaries, agent);
+            cred_rules.insert(provider.clone(), filtered);
+        }
+        scoped.credentials = cred_rules;
+
+        let mut mcp_rules = BTreeMap::new();
+        for (name, rule) in &self.mcp_servers {
+            let allowed = rule.agents.is_empty()
+                || rule
+                    .agents
+                    .iter()
+                    .any(|a| AgentKind::parse(a).ok() == Some(agent));
+            if allowed {
+                mcp_rules.insert(name.clone(), rule.clone());
+            }
+        }
+        scoped.mcp_servers = mcp_rules;
+
+        scoped
+    }
+
+    /// Returns all enabled declarative MCP servers configured in this policy.
+    pub fn enabled_mcp_servers(&self) -> BTreeMap<String, McpServerRule> {
+        self.mcp_servers
+            .iter()
+            .filter(|(_, rule)| rule.enabled)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Appends validated host binary path aliases to rules that already allow the basename.
+    ///
+    /// Rejects non-normalized paths, paths under writable/pseudo guest prefixes, and
+    /// unselected agent basenames when `active_agent` is set. Never widens empty
+    /// `binaries:` lists or rules that do not already permit that basename.
+    /// Returns the number of newly inserted alias entries across all rules.
+    pub fn apply_binary_aliases(
+        &mut self,
+        aliases: &BTreeMap<String, Vec<String>>,
+        active_agent: Option<AgentKind>,
+    ) -> usize {
+        if aliases.is_empty() {
+            return 0;
+        }
+        const BLOCKED_PREFIXES: &[&str] = &[
+            "/workspace",
+            "/tmp",
+            "/var/tmp",
+            "/sandbox",
+            "/root",
+            "/dev",
+            "/run",
+            "/proc",
+            "/sys",
+        ];
+        let mut filtered: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for (basename, paths) in aliases {
+            if let Some(active) = active_agent {
+                if let Ok(other) = AgentKind::parse(basename) {
+                    if other != active {
+                        continue;
+                    }
+                }
+            }
+            let valid_paths: Vec<String> = paths
+                .iter()
+                .filter(|p| {
+                    if !is_normalized_absolute_path(p) {
+                        return false;
+                    }
+                    !BLOCKED_PREFIXES.iter().any(|pref| {
+                        p.as_str() == *pref
+                            || p.strip_prefix(pref)
+                                .map(|rest| rest.starts_with('/'))
+                                .unwrap_or(false)
+                    })
+                })
+                .cloned()
+                .collect();
+            if !valid_paths.is_empty() {
+                filtered.insert(basename.as_str(), valid_paths);
+            }
+        }
+        if filtered.is_empty() {
+            return 0;
+        }
+
+        let mut applied = 0usize;
+        let mut apply_list = |binaries: &mut Vec<BinaryRule>| {
+            if binaries.is_empty() {
+                return;
+            }
+            let existing_basenames: BTreeSet<String> = binaries
+                .iter()
+                .filter_map(|b| Path::new(&b.path).file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect();
+            let mut seen_paths: BTreeSet<String> =
+                binaries.iter().map(|b| b.path.clone()).collect();
+            for base in &existing_basenames {
+                if let Some(extra_paths) = filtered.get(base.as_str()) {
+                    for ep in extra_paths {
+                        if seen_paths.insert(ep.clone()) {
+                            binaries.push(BinaryRule { path: ep.clone() });
+                            applied += 1;
+                        }
+                    }
+                }
+            }
+        };
+
+        for rule in self.network_policies.values_mut() {
+            apply_list(&mut rule.binaries);
+        }
+        for rule in self.credentials.values_mut() {
+            apply_list(&mut rule.binaries);
+        }
+        applied
+    }
+
+    /// Evaluates whether a guest binary may use the named credential vault provider.
+    ///
+    /// Returns the matching [`CredentialRule`] or a machine-readable denial reason
+    /// (`"vault_unknown_provider"` or `"vault_binary_denied"`).
+    pub fn check_credential_access(
+        &self,
+        provider: &str,
+        binary_path: Option<&str>,
+        enforce_binary: bool,
+    ) -> Result<&CredentialRule, String> {
+        let rule = self
+            .credentials
+            .get(provider)
+            .ok_or_else(|| "vault_unknown_provider".to_string())?;
+        if !binary_matches(&rule.binaries, binary_path, enforce_binary) {
+            return Err("vault_binary_denied".to_string());
+        }
+        Ok(rule)
+    }
+
+    /// Evaluates whether an outbound TCP `CONNECT` request is allowed by policy.
+    ///
+    /// Checks host/port rules (including `*.domain.tld` wildcards and host-gateway
+    /// aliases) and optionally enforces binary path allowlists with usr-merge parity.
+    pub fn check_egress(
+        &self,
+        host: &str,
+        port: u16,
+        binary_path: Option<&str>,
+        enforce_binary: bool,
+    ) -> EgressCheckResult {
+        let norm_host = normalize_host(host);
+        if norm_host.is_empty() || port == 0 {
+            return EgressCheckResult {
+                allowed: false,
+                matched_rule: None,
+                allow_private: false,
+                reason: "invalid_target".to_string(),
+            };
+        }
+
+        let mut endpoint_matched_but_binary_denied = false;
+
+        for (rule_key, rule) in &self.network_policies {
+            let rule_label = rule
+                .name
+                .as_ref()
+                .filter(|n| !n.is_empty())
+                .cloned()
+                .unwrap_or_else(|| rule_key.clone());
+
+            for ep in &rule.endpoints {
+                if ep.port == port && host_matches(&ep.host, &norm_host) {
+                    if binary_matches(&rule.binaries, binary_path, enforce_binary) {
+                        return EgressCheckResult {
+                            allowed: true,
+                            matched_rule: Some(rule_label),
+                            allow_private: ep.allow_private,
+                            reason: "allowed".to_string(),
+                        };
+                    }
+                    endpoint_matched_but_binary_denied = true;
+                }
+            }
+        }
+
+        let reason = if endpoint_matched_but_binary_denied {
+            "binary_not_allowed".to_string()
+        } else {
+            "no_matching_rule".to_string()
+        };
+
+        EgressCheckResult {
+            allowed: false,
+            matched_rule: None,
+            allow_private: false,
+            reason,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_parse_and_validate_unmodified_openshell_policy() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../openshell/config/openshell/agent-policy.yaml");
+        let manifest = PolicyManifest::from_yaml_file(&path).expect("parse openshell policy");
+        let warnings = manifest.validate().expect("validate openshell policy");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(manifest.version, 1);
+        assert!(manifest.filesystem_policy.include_workdir);
+        assert!(manifest.filesystem_policy.mounts.is_empty());
+        assert!(manifest.filesystem_policy.protect_git_hooks);
+        assert!(!manifest.filesystem_policy.read_only_root);
+        assert!(!manifest.gvisor.directfs);
+        assert!(manifest.network_policies.contains_key("model_providers"));
+        assert!(manifest.network_policies.contains_key("github"));
+
+        let res = manifest.check_egress("api.anthropic.com", 443, Some("/usr/bin/curl"), true);
+        assert!(res.allowed);
+        assert_eq!(res.matched_rule.as_deref(), Some("model-providers"));
+
+        // Verify usr-merge equivalence on /bin/curl -> /usr/bin/curl.
+        let res_usr = manifest.check_egress("api.github.com", 443, Some("/bin/curl"), true);
+        assert!(res_usr.allowed);
+
+        // Unlisted binary denied when enforce_binary = true.
+        let denied_bin = manifest.check_egress("api.github.com", 443, Some("/usr/bin/nc"), true);
+        assert!(!denied_bin.allowed);
+        assert_eq!(denied_bin.reason, "binary_not_allowed");
+    }
+
+    #[test]
+    fn test_extra_openshell_fields_ignored_and_yaml_round_trip() {
+        let raw = r#"
+version: 1
+network_policies:
+  custom:
+    name: custom-rule
+    enforcement: enforce
+    endpoints:
+      - host: api.example.com
+        port: 443
+        protocol: rest
+        access: read-only
+        rules:
+          - allow: GET /v1/*
+    binaries:
+      - path: /usr/bin/curl
+"#;
+        let parsed = PolicyManifest::from_yaml_str(raw).expect("parse with extra fields");
+        parsed.validate().expect("validate");
+        let serialized = parsed.to_yaml_string().expect("serialize");
+        let reparsed = PolicyManifest::from_yaml_str(&serialized).expect("reparse");
+        assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn test_wildcard_host_gateway_and_binary_rules() {
+        let raw = r#"
+version: 1
+network_policies:
+  wild:
+    endpoints:
+      - host: "*.example.com"
+        port: 443
+      - host: host.openshell.internal
+        port: 8080
+        allow_private: true
+    binaries:
+      - path: /usr/bin/python3
+"#;
+        let p = PolicyManifest::from_yaml_str(raw).expect("parse");
+        p.validate().expect("valid");
+
+        // Wildcard matches subdomains (case-insensitive, optional trailing dot), not apex.
+        assert!(
+            p.check_egress("API.Example.COM.", 443, Some("/usr/bin/python3"), true)
+                .allowed
+        );
+        assert!(
+            p.check_egress("a.b.example.com", 443, Some("/bin/python3"), true)
+                .allowed
+        );
+        assert!(
+            !p.check_egress("example.com", 443, Some("/usr/bin/python3"), true)
+                .allowed
+        );
+        assert!(
+            !p.check_egress("badexample.com", 443, Some("/usr/bin/python3"), true)
+                .allowed
+        );
+
+        // Host gateway alias equivalence.
+        let gw = p.check_egress("host.gshell.internal", 8080, Some("/usr/bin/python3"), true);
+        assert!(gw.allowed);
+        assert!(gw.allow_private);
+
+        // Unattributed or missing binary rejected when enforce_binary = true.
+        assert!(!p.check_egress("api.example.com", 443, None, true).allowed);
+        assert!(
+            !p.check_egress("api.example.com", 443, Some("UNATTRIBUTED"), true)
+                .allowed
+        );
+        assert!(
+            !p.check_egress("api.example.com", 443, Some(""), true)
+                .allowed
+        );
+        // Allowed when enforce_binary = false.
+        assert!(p.check_egress("api.example.com", 443, None, false).allowed);
+    }
+
+    #[test]
+    fn test_validation_rejects_bad_paths_wildcards_ports_and_limits() {
+        let raw = r#"
+version: 2
+filesystem_policy:
+  read_only:
+    - relative/path
+    - /etc/../shadow
+resources:
+  cpus: 0
+  mem_mib: 32
+  pids_max: 4
+  nofile: 16
+gvisor:
+  linux_platform: qemu
+  macos_platform: vz
+  overlay: overlayfs
+network_policies:
+  bad:
+    endpoints:
+      - host: "*"
+        port: 0
+      - host: "foo*.example.com"
+        port: 443
+    binaries:
+      - path: /usr/bin/../bin/curl
+"#;
+        let p = PolicyManifest::from_yaml_str(raw).expect("parse");
+        let errs = p.validate().expect_err("should fail validation");
+        assert!(errs.iter().any(|e| e.contains("version 2")));
+        assert!(errs.iter().any(|e| e.contains("relative/path")));
+        assert!(errs.iter().any(|e| e.contains("/etc/../shadow")));
+        assert!(errs.iter().any(|e| e.contains("cpus")));
+        assert!(errs.iter().any(|e| e.contains("mem_mib")));
+        assert!(errs.iter().any(|e| e.contains("pids_max")));
+        assert!(errs.iter().any(|e| e.contains("nofile")));
+        assert!(errs.iter().any(|e| e.contains("linux_platform")));
+        assert!(errs.iter().any(|e| e.contains("macos_platform")));
+        assert!(errs.iter().any(|e| e.contains("overlay")));
+        assert!(errs.iter().any(|e| e.contains("wildcard host '*'")));
+        assert!(errs.iter().any(|e| e.contains("port must be >= 1")));
+        assert!(errs.iter().any(|e| e.contains("foo*.example.com")));
+        assert!(errs.iter().any(|e| e.contains("/usr/bin/../bin/curl")));
+    }
+
+    #[test]
+    fn test_parse_and_validate_repo_gshell_agent_policy() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/gshell/agent-policy.yaml");
+        let manifest = PolicyManifest::from_yaml_file(&path).expect("parse minimal gshell policy");
+        let warnings = manifest.validate().expect("validate minimal gshell policy");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert!(!manifest.network_policies.contains_key("penguintech_cloud"));
+        assert!(!manifest.network_policies.contains_key("aa_edge"));
+        assert!(manifest.filesystem_policy.mounts.is_empty());
+        for var in ["TERM_PROGRAM", "LC_CTYPE", "CLAUDE_CODE_NO_FLICKER"] {
+            assert!(
+                manifest.env.pass_through.iter().any(|v| v == var),
+                "missing expected env.pass_through entry: {var}"
+            );
+        }
+
+        let searx = manifest.check_egress(
+            "host.openshell.internal",
+            18888,
+            Some("/usr/bin/curl"),
+            true,
+        );
+        assert!(searx.allowed);
+        assert!(searx.allow_private);
+
+        assert!(manifest.credentials.contains_key("anthropic"));
+        assert!(manifest.credentials.contains_key("openai"));
+        assert!(manifest.credentials.contains_key("gemini"));
+        assert!(manifest.credentials.contains_key("github"));
+        assert!(manifest.credentials["github"].env_var.is_none());
+        assert!(manifest.mcp_servers.contains_key("github"));
+        let gh_mcp = &manifest.mcp_servers["github"];
+        assert_eq!(gh_mcp.transport, "http");
+        assert_eq!(
+            gh_mcp.url.as_deref(),
+            Some("https://api.githubcopilot.com/mcp/")
+        );
+        assert_eq!(gh_mcp.auth.mode, "github_oauth2");
+        assert!(
+            manifest
+                .check_egress(
+                    "github.com",
+                    443,
+                    Some("/usr/lib/git-core/git-remote-https"),
+                    true
+                )
+                .allowed
+        );
+        assert!(
+            manifest
+                .check_egress(
+                    "github.com",
+                    443,
+                    Some("/lib/git-core/git-remote-http"),
+                    true
+                )
+                .allowed
+        );
+        assert!(manifest
+            .check_credential_access("anthropic", Some("/usr/bin/curl"), true)
+            .is_ok());
+        assert_eq!(
+            manifest
+                .check_credential_access("anthropic", Some("/usr/bin/nc"), true)
+                .expect_err("nc must be denied"),
+            "vault_binary_denied"
+        );
+        assert_eq!(
+            manifest
+                .check_credential_access("missing", Some("/usr/bin/curl"), true)
+                .expect_err("unknown must be denied"),
+            "vault_unknown_provider"
+        );
+
+        let profile_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config/gshell/profiles/penguintech/agent-policy.yaml");
+        let layered =
+            PolicyManifest::load_with_overlays(&path, &[profile_path]).expect("parse layered");
+        let layered_warnings = layered.validate().expect("validate layered policy");
+        assert!(
+            layered_warnings.is_empty(),
+            "unexpected layered warnings: {layered_warnings:?}"
+        );
+        assert!(layered.network_policies.contains_key("penguintech_cloud"));
+        assert!(layered.network_policies.contains_key("aa_edge"));
+        assert!(layered
+            .filesystem_policy
+            .mounts
+            .iter()
+            .any(|m| m.host == "~/.agents"
+                && m.guest == "/root/.agents"
+                && m.read_only
+                && m.optional));
+        assert!(layered
+            .filesystem_policy
+            .mounts
+            .iter()
+            .any(|m| m.host == "~/.agents"
+                && m.guest == "/sandbox/.agents"
+                && m.read_only
+                && m.optional));
+    }
+
+    #[test]
+    fn test_credential_rule_validation_errors() {
+        let raw = r#"
+version: 1
+network_policies:
+  ok:
+    endpoints:
+      - host: api.example.com
+        port: 443
+credentials:
+  "bad/name":
+    secret_key: "../bad"
+    upstream_url: http://api.example.com
+    inject_header: "Bad Header"
+    inject_prefix: "Bearer\r\nEvil: 1"
+    env_var: "1INVALID"
+    base_url_env: "bad-env"
+    base_url_suffix: "../v1"
+    binaries:
+      - path: relative/bin
+"#;
+        let p = PolicyManifest::from_yaml_str(raw).expect("parse");
+        let errs = p.validate().expect_err("should fail validation");
+        assert!(errs.iter().any(|e| e.contains("provider name")));
+        assert!(errs.iter().any(|e| e.contains("secret_key")));
+        assert!(errs.iter().any(|e| e.contains("https://")));
+        assert!(errs.iter().any(|e| e.contains("inject_header")));
+        assert!(errs.iter().any(|e| e.contains("inject_prefix")));
+        assert!(errs.iter().any(|e| e.contains("env_var")));
+        assert!(errs.iter().any(|e| e.contains("base_url_env")));
+        assert!(errs.iter().any(|e| e.contains("base_url_suffix")));
+        assert!(errs.iter().any(|e| e.contains("relative/bin")));
+    }
+
+    #[test]
+    fn test_policy_mounts_roundtrip_and_validation() {
+        let raw = r#"
+version: 1
+filesystem_policy:
+  include_workdir: true
+  read_only_root: true
+  protect_git_hooks: true
+  mounts:
+    - host: ~/.agents
+      guest: /sandbox/.agents
+      read_only: true
+      optional: true
+    - host: /srv/shared data
+      guest: /mnt/shared
+      read_only: false
+landlock:
+  compatibility: hard_requirement
+network_policies:
+  ok:
+    endpoints:
+      - host: api.example.com
+        port: 443
+"#;
+        let parsed = PolicyManifest::from_yaml_str(raw).expect("parse mounts policy");
+        let warnings = parsed.validate().expect("validate mounts policy");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert!(parsed.filesystem_policy.read_only_root);
+        assert!(parsed.filesystem_policy.protect_git_hooks);
+        assert!(!parsed.gvisor.directfs);
+        assert_eq!(parsed.filesystem_policy.mounts.len(), 2);
+        assert!(parsed.filesystem_policy.mounts[0].read_only);
+        assert!(parsed.filesystem_policy.mounts[0].optional);
+        assert!(!parsed.filesystem_policy.mounts[1].read_only);
+        assert!(!parsed.filesystem_policy.mounts[1].optional);
+
+        let yaml = parsed.to_yaml_string().expect("serialize");
+        let reparsed = PolicyManifest::from_yaml_str(&yaml).expect("reparse");
+        assert_eq!(parsed, reparsed);
+
+        let bad_raw = r#"
+version: 1
+filesystem_policy:
+  mounts:
+    - host: relative/dir
+      guest: /mnt/ok
+    - host: ~/../escape
+      guest: /
+    - host: /tmp/a
+      guest: /mnt/dup
+    - host: /tmp/b
+      guest: /mnt/dup
+landlock:
+  compatibility: unknown_mode
+"#;
+        let bad = PolicyManifest::from_yaml_str(bad_raw).expect("parse bad mounts");
+        let errs = bad.validate().expect_err("must fail validation");
+        assert!(errs.iter().any(|e| e.contains("relative/dir")));
+        assert!(errs.iter().any(|e| e.contains("~/../escape")));
+        assert!(errs.iter().any(|e| e.contains("other than '/'")));
+        assert!(errs.iter().any(|e| e.contains("duplicates")));
+        assert!(errs.iter().any(|e| e.contains("unknown_mode")));
+    }
+
+    #[test]
+    fn test_scoped_for_agent_repo_policy() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/gshell/agent-policy.yaml");
+        let profile_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config/gshell/profiles/penguintech/agent-policy.yaml");
+        let manifest = PolicyManifest::load_with_overlays(&path, &[profile_path])
+            .expect("parse layered gshell policy");
+
+        let claude = manifest.scoped_for_agent(AgentKind::Claude);
+        assert!(claude.network_policies.contains_key("claude_auth"));
+        assert!(!claude.network_policies.contains_key("codex_openai"));
+        assert!(!claude.network_policies.contains_key("gemini_google"));
+        assert!(!claude.network_policies.contains_key("opencode_upstream"));
+        assert!(claude.credentials.contains_key("anthropic"));
+        assert!(claude.credentials.contains_key("github"));
+        assert!(!claude.credentials.contains_key("openai"));
+        assert!(!claude.credentials.contains_key("gemini"));
+        for host in [
+            "api.anthropic.com",
+            "claude.ai",
+            "auth.claude.ai",
+            "claude.com",
+            "platform.claude.com",
+        ] {
+            assert!(
+                claude
+                    .check_egress(host, 443, Some("/opt/gshell-agent/bin/claude"), true)
+                    .allowed,
+                "claude should allow {host}"
+            );
+        }
+        for host in [
+            "api.openai.com",
+            "chatgpt.com",
+            "generativelanguage.googleapis.com",
+            "www.gstatic.com",
+            "lh3.googleusercontent.com",
+            "opencode.ai",
+        ] {
+            assert!(
+                !claude
+                    .check_egress(host, 443, Some("/opt/gshell-agent/bin/claude"), true)
+                    .allowed,
+                "claude should deny {host}"
+            );
+        }
+        assert!(
+            !claude
+                .check_egress("api.github.com", 443, Some("/usr/local/bin/codex"), true)
+                .allowed
+        );
+        assert!(
+            !claude
+                .check_egress(
+                    "api.github.com",
+                    443,
+                    Some("/opt/gshell-agent/bin/codex"),
+                    true
+                )
+                .allowed
+        );
+        let codex_vendor_x64 = "/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex";
+        assert!(
+            !claude
+                .check_egress("api.github.com", 443, Some(codex_vendor_x64), true)
+                .allowed,
+            "claude should deny codex vendor binary"
+        );
+
+        let codex = manifest.scoped_for_agent(AgentKind::Codex);
+        assert!(codex.network_policies.contains_key("codex_openai"));
+        assert!(!codex.network_policies.contains_key("claude_auth"));
+        assert!(!codex.network_policies.contains_key("gemini_google"));
+        assert!(!codex.network_policies.contains_key("opencode_upstream"));
+        assert!(codex.credentials.contains_key("openai"));
+        assert!(!codex.credentials.contains_key("anthropic"));
+        assert!(!codex.credentials.contains_key("gemini"));
+        for host in [
+            "api.openai.com",
+            "auth.openai.com",
+            "chatgpt.com",
+            "chat.chatgpt.com",
+        ] {
+            assert!(
+                codex
+                    .check_egress(host, 443, Some("/opt/gshell-agent/bin/codex"), true)
+                    .allowed,
+                "codex should allow {host}"
+            );
+            assert!(
+                codex
+                    .check_egress(host, 443, Some(codex_vendor_x64), true)
+                    .allowed,
+                "codex vendor binary should allow {host}"
+            );
+        }
+        for host in [
+            "claude.ai",
+            "claude.com",
+            "ai.google.dev",
+            "www.gstatic.com",
+            "lh3.googleusercontent.com",
+            "opencode.ai",
+        ] {
+            assert!(
+                !codex
+                    .check_egress(host, 443, Some("/opt/gshell-agent/bin/codex"), true)
+                    .allowed,
+                "codex should deny {host}"
+            );
+        }
+
+        let agy = manifest.scoped_for_agent(AgentKind::Agy);
+        assert!(agy.network_policies.contains_key("gemini_google"));
+        assert!(!agy.network_policies.contains_key("claude_auth"));
+        assert!(!agy.network_policies.contains_key("codex_openai"));
+        assert!(!agy.network_policies.contains_key("opencode_upstream"));
+        assert!(agy.credentials.contains_key("gemini"));
+        assert!(!agy.credentials.contains_key("anthropic"));
+        assert!(!agy.credentials.contains_key("openai"));
+        for host in [
+            "generativelanguage.googleapis.com",
+            "oauth2.googleapis.com",
+            "accounts.google.com",
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "ai.google.dev",
+            "antigravity.google",
+            "codeassist.google.com",
+            "www.gstatic.com",
+            "lh3.googleusercontent.com",
+        ] {
+            assert!(
+                agy.check_egress(host, 443, Some("/opt/gshell-agent/bin/agy"), true)
+                    .allowed,
+                "agy should allow {host}"
+            );
+            assert!(
+                agy.check_egress(host, 443, Some("/usr/local/bin/agy"), true)
+                    .allowed,
+                "agy (/usr/local/bin/agy) should allow {host}"
+            );
+        }
+        for host in ["claude.ai", "api.openai.com", "opencode.ai"] {
+            assert!(
+                !agy.check_egress(host, 443, Some("/opt/gshell-agent/bin/agy"), true)
+                    .allowed,
+                "agy should deny {host}"
+            );
+        }
+
+        let opencode = manifest.scoped_for_agent(AgentKind::Opencode);
+        assert!(!opencode.network_policies.contains_key("claude_auth"));
+        assert!(!opencode.network_policies.contains_key("codex_openai"));
+        assert!(!opencode.network_policies.contains_key("gemini_google"));
+        assert!(opencode.network_policies.contains_key("opencode_upstream"));
+        assert!(opencode.network_policies.contains_key("opencode_local_llm"));
+        assert!(opencode.network_policies.contains_key("model_providers"));
+        assert!(!claude.network_policies.contains_key("opencode_local_llm"));
+        assert!(!codex.network_policies.contains_key("opencode_local_llm"));
+        assert!(!agy.network_policies.contains_key("opencode_local_llm"));
+        for port in [52625, 62625, 8000, 13305, 8888, 11434] {
+            for host in ["127.0.0.1", "host.gshell.internal"] {
+                let res =
+                    opencode.check_egress(host, port, Some("/opt/gshell-agent/bin/opencode"), true);
+                assert!(
+                    res.allowed && res.allow_private,
+                    "opencode should allow {host}:{port}"
+                );
+                assert!(
+                    !claude
+                        .check_egress(host, port, Some("/opt/gshell-agent/bin/claude"), true)
+                        .allowed,
+                    "claude must deny {host}:{port}"
+                );
+                assert!(
+                    !codex
+                        .check_egress(host, port, Some("/opt/gshell-agent/bin/codex"), true)
+                        .allowed,
+                    "codex must deny {host}:{port}"
+                );
+                assert!(
+                    !agy.check_egress(host, port, Some("/opt/gshell-agent/bin/agy"), true)
+                        .allowed,
+                    "agy must deny {host}:{port}"
+                );
+            }
+        }
+        assert!(opencode.credentials.contains_key("anthropic"));
+        assert!(opencode.credentials.contains_key("openai"));
+        assert!(opencode.credentials.contains_key("gemini"));
+        for host in [
+            "opencode.ai",
+            "models.dev",
+            "api.anthropic.com",
+            "claude.ai",
+            "claude.com",
+            "api.openai.com",
+            "chatgpt.com",
+            "generativelanguage.googleapis.com",
+        ] {
+            assert!(
+                opencode
+                    .check_egress(host, 443, Some("/opt/gshell-agent/bin/opencode"), true)
+                    .allowed,
+                "opencode should allow {host}"
+            );
+        }
+        assert!(
+            !opencode
+                .check_egress("api.github.com", 443, Some("/usr/local/bin/claude"), true)
+                .allowed
+        );
+        assert!(
+            !opencode
+                .check_egress("api.github.com", 443, Some("/usr/local/bin/codex"), true)
+                .allowed
+        );
+        assert!(
+            !opencode
+                .check_egress("api.github.com", 443, Some("/usr/local/bin/agy"), true)
+                .allowed
+        );
+    }
+
+    #[test]
+    fn test_rootfs_mode_validation_and_apply_binary_aliases() {
+        let mut policy = PolicyManifest::default();
+        assert_eq!(policy.gvisor.rootfs_mode, "auto");
+        for valid in ["auto", "host", "image"] {
+            policy.gvisor.rootfs_mode = valid.to_string();
+            policy.validate().expect("valid rootfs_mode");
+        }
+        policy.gvisor.rootfs_mode = "bogus".to_string();
+        assert!(policy
+            .validate()
+            .expect_err("invalid rootfs_mode must fail")
+            .iter()
+            .any(|e| e.contains("rootfs_mode")));
+
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/gshell/agent-policy.yaml");
+        let mut repo_policy = PolicyManifest::from_yaml_file(&path)
+            .expect("parse repo policy")
+            .scoped_for_agent(AgentKind::Claude);
+
+        let mut aliases = BTreeMap::new();
+        aliases.insert(
+            "claude".to_string(),
+            vec![
+                "/home/alice/.local/share/claude/versions/2.1.0".to_string(),
+                "/workspace/fake-claude".to_string(),
+                "/tmp/evil-claude".to_string(),
+            ],
+        );
+        aliases.insert(
+            "node".to_string(),
+            vec![
+                "/home/linuxbrew/.linuxbrew/Cellar/node/22/bin/node".to_string(),
+                "/tmp/node".to_string(),
+            ],
+        );
+        aliases.insert(
+            "codex".to_string(),
+            vec!["/usr/local/bin/codex".to_string()],
+        );
+        repo_policy.apply_binary_aliases(&aliases, Some(AgentKind::Claude));
+
+        // Aliases for claude & node are appended to rules that allow them.
+        assert!(
+            repo_policy
+                .check_egress(
+                    "api.anthropic.com",
+                    443,
+                    Some("/home/alice/.local/share/claude/versions/2.1.0"),
+                    true
+                )
+                .allowed
+        );
+        assert!(
+            repo_policy
+                .check_egress(
+                    "api.anthropic.com",
+                    443,
+                    Some("/home/linuxbrew/.linuxbrew/Cellar/node/22/bin/node"),
+                    true
+                )
+                .allowed
+        );
+        // Writable paths and unselected agents are rejected.
+        assert!(
+            !repo_policy
+                .check_egress(
+                    "api.anthropic.com",
+                    443,
+                    Some("/workspace/fake-claude"),
+                    true
+                )
+                .allowed
+        );
+        assert!(
+            !repo_policy
+                .check_egress("api.anthropic.com", 443, Some("/tmp/evil-claude"), true)
+                .allowed
+        );
+        assert!(
+            !repo_policy
+                .check_egress("api.anthropic.com", 443, Some("/tmp/node"), true)
+                .allowed
+        );
+        assert!(
+            !repo_policy
+                .check_egress("api.github.com", 443, Some("/usr/local/bin/codex"), true)
+                .allowed
+        );
+        // Public docs rule does NOT list claude; alias must not widen it.
+        assert!(
+            !repo_policy
+                .check_egress(
+                    "docs.rs",
+                    443,
+                    Some("/home/alice/.local/share/claude/versions/2.1.0"),
+                    true
+                )
+                .allowed
+        );
+        // Credential vault rule listing claude accepts its alias too.
+        assert!(repo_policy
+            .check_credential_access(
+                "anthropic",
+                Some("/home/alice/.local/share/claude/versions/2.1.0"),
+                true
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn test_scoped_claude_allows_host_local_share_version_alias() {
+        let repo_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/gshell/agent-policy.yaml");
+        let mut policy = PolicyManifest::from_yaml_file(&repo_path)
+            .expect("parse repo policy")
+            .scoped_for_agent(AgentKind::Claude);
+        let mut aliases = BTreeMap::new();
+        aliases.insert(
+            "claude".to_string(),
+            vec![
+                "/home/penguin/.local/bin/claude".to_string(),
+                "/home/penguin/.local/share/claude/versions/2.1.357".to_string(),
+            ],
+        );
+        let applied = policy.apply_binary_aliases(&aliases, Some(AgentKind::Claude));
+        assert!(applied > 0, "expected aliases to be applied, got {applied}");
+        assert!(
+            policy
+                .check_egress(
+                    "api.anthropic.com",
+                    443,
+                    Some("/home/penguin/.local/share/claude/versions/2.1.357"),
+                    true
+                )
+                .allowed,
+            "scoped claude must allow canonical ~/.local/share/claude/versions/<ver>"
+        );
+        assert!(
+            !policy
+                .check_egress(
+                    "api.anthropic.com",
+                    443,
+                    Some("/home/penguin/.local/share/codex/versions/1.0.0"),
+                    true
+                )
+                .allowed,
+            "unselected binary must remain denied"
+        );
+    }
+
+    #[test]
+    fn test_mcp_servers_validation_scoping_and_git_remote_https() {
+        let valid_yaml = r#"
+version: 1
+mcp_servers:
+  github:
+    transport: http
+    url: https://api.githubcopilot.com/mcp/
+    auth:
+      mode: github_oauth2
+  local_docs:
+    transport: http
+    url: http://127.0.0.1:9100/mcp
+    allow_private: true
+    readonly: true
+    headers:
+      X-Team: core
+    agents:
+      - claude
+  linear:
+    transport: http
+    url: https://mcp.linear.app/mcp
+    auth:
+      mode: bearer_vault
+      secret_key: LINEAR_API_KEY
+      header: Authorization
+      prefix: "Bearer "
+  corp_oauth:
+    transport: http
+    url: https://mcp.corp.example/mcp
+    auth:
+      mode: oauth2_device
+      client_id: corp-cli
+      device_authorization_url: https://auth.corp.example/device
+      token_url: https://auth.corp.example/token
+      scopes:
+        - read
+  fs_helper:
+    transport: stdio
+    command: /usr/local/bin/fs-mcp
+    args:
+      - --readonly
+    env_pass_through:
+      - CORP_REGION
+"#;
+        let parsed = PolicyManifest::from_yaml_str(valid_yaml).expect("parse valid mcp_servers");
+        parsed.validate().expect("validate valid mcp_servers");
+        assert_eq!(parsed.enabled_mcp_servers().len(), 5);
+
+        let claude_scoped = parsed.scoped_for_agent(AgentKind::Claude);
+        assert!(claude_scoped.mcp_servers.contains_key("local_docs"));
+        let codex_scoped = parsed.scoped_for_agent(AgentKind::Codex);
+        assert!(!codex_scoped.mcp_servers.contains_key("local_docs"));
+        assert!(codex_scoped.mcp_servers.contains_key("github"));
+
+        let round = PolicyManifest::from_yaml_str(&parsed.to_yaml_string().expect("to yaml"))
+            .expect("reparse");
+        assert_eq!(round.mcp_servers, parsed.mcp_servers);
+
+        let bad_yaml = r#"
+version: 1
+mcp_servers:
+  "bad/name":
+    transport: http
+    url: http://api.example.com/mcp
+    headers:
+      Authorization: "Bearer nope"
+  missing_vault_key:
+    transport: http
+    url: https://api.example.com/mcp
+    auth:
+      mode: bearer_vault
+  rel_stdio:
+    transport: stdio
+    command: bin/relative
+"#;
+        let bad = PolicyManifest::from_yaml_str(bad_yaml).expect("parse bad mcp_servers");
+        let errs = bad.validate().expect_err("must reject invalid mcp_servers");
+        assert!(errs.iter().any(|e| e.contains("invalid server name")));
+        assert!(errs.iter().any(|e| e.contains("https://")));
+        assert!(errs.iter().any(|e| e.contains("Authorization")));
+        assert!(errs.iter().any(|e| e.contains("secret_key is required")));
+        assert!(errs.iter().any(|e| e.contains("normalized absolute path")));
+
+        let repo_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/gshell/agent-policy.yaml");
+        let scoped = PolicyManifest::from_yaml_file(&repo_path)
+            .expect("parse repo policy")
+            .scoped_for_agent(AgentKind::Claude);
+        assert!(
+            scoped
+                .check_egress(
+                    "github.com",
+                    443,
+                    Some("/usr/lib/git-core/git-remote-https"),
+                    true
+                )
+                .allowed
+        );
+        assert!(
+            scoped
+                .check_egress(
+                    "github.com",
+                    443,
+                    Some("/lib/git-core/git-remote-http"),
+                    true
+                )
+                .allowed
+        );
+    }
+}

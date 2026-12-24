@@ -1,0 +1,34 @@
+{
+  "manifestVersion": 2,
+  "id": "gvisor-probe",
+  "name": "gVisor Probe",
+  "version": "0.0.1",
+  "description": "Throwaway read-only probe that reports facts about the Orca host and gshell sandboxes. Writes nothing.",
+  "engines": {
+    "orca": ">=1.4.247"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "commands": [
+      {
+        "id": "gvisor-probe.report",
+        "title": "gVisor Probe: Report"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    }
+  ]
+}

@@ -6,6 +6,6 @@
     "name": "PenguinTech",
     "url": "https://penguintech.io"
   },
-  "license": "GPL-2.0-only",
+  "license": "MPL-2.0",
   "types": "./types/index.d.ts"
 }

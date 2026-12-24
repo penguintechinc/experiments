@@ -1,0 +1,299 @@
+# Weekly multi-platform binary package build for gshell (gvisor-sandbox).
+# - Linux amd64 + arm64 run on the dal2alpha self-hosted runner group (no hosted fallback).
+# - macOS arm64 (Apple Silicon) runs on GitHub-hosted macos-15 (dal2alpha is Linux K8s only).
+# - Packages gshell* binaries, scripts, minimal configs, profiles, systemd/launchd templates,
+#   and the scoped AppArmor 4.0 userns profile (runsc/sentrydarwin stay SHA256-fetched by setup).
+# - Zero sudo; every action is pinned by full 40-char commit SHA.
+name: gshell-weekly-packages
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish packages as a GitHub Pre-Release
+        type: boolean
+        required: false
+        default: true
+      version_suffix:
+        description: Optional version suffix override (e.g. rc.1)
+        type: string
+        required: false
+        default: ''
+      build_macos:
+        description: Build macOS 26+ arm64 packages (manual only)
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gshell-weekly-packages-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on:
+      group: dal2alpha
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - id: meta
+        env:
+          VERSION_SUFFIX: ${{ inputs.version_suffix || '' }}
+        run: |
+          set -euo pipefail
+          base_ver="$(python3 -c 'import tomllib; print(tomllib.load(open("gvisor-sandbox/Cargo.toml","rb"))["workspace"]["package"]["version"])')"
+          stamp="$(date -u +%Y%m%d)"
+          if [ -n "$VERSION_SUFFIX" ]; then
+            ver="${base_ver}-${VERSION_SUFFIX}"
+            tag="gshell-${ver}"
+          else
+            ver="${base_ver}-weekly.${stamp}"
+            tag="gshell-weekly-${stamp}"
+          fi
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "Prepared gshell version=${ver} tag=${tag}"
+
+  build-linux:
+    needs: prepare
+    name: build linux-${{ matrix.arch }}
+    # Both amd64 and arm64 route to dal2alpha (no silent fallback to GitHub-hosted).
+    # Override GSHELL_DAL2ALPHA_ARM64_RUNNER if the arm64 runner/scale-set name differs.
+    runs-on: ${{ fromJSON(matrix.arch == 'arm64' && format('"{0}"', vars.GSHELL_DAL2ALPHA_ARM64_RUNNER || 'dal2-alpha-arm64') || '{"group":"dal2alpha"}') }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    defaults:
+      run:
+        working-directory: gvisor-sandbox
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Preflight runner architecture
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          host_arch="$(uname -m)"
+          case "${MATRIX_ARCH}:${host_arch}" in
+            amd64:x86_64|arm64:aarch64) ;;
+            *)
+              echo "Runner arch mismatch: expected ${MATRIX_ARCH}, got ${host_arch}" >&2
+              exit 1
+              ;;
+          esac
+          echo "Verified Linux runner arch: ${host_arch} (${MATRIX_ARCH})"
+
+      - name: Ensure rootless RPM packager (nfpm or rpmbuild)
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
+          NFPM_VERSION: ${{ vars.NFPM_VERSION || '' }}
+          NFPM_SHA256_AMD64: ${{ vars.NFPM_SHA256_AMD64 || '' }}
+          NFPM_SHA256_ARM64: ${{ vars.NFPM_SHA256_ARM64 || '' }}
+        run: |
+          set -euo pipefail
+          if command -v nfpm >/dev/null 2>&1; then
+            echo "Found pre-installed nfpm: $(command -v nfpm)"
+            exit 0
+          fi
+          if command -v rpmbuild >/dev/null 2>&1; then
+            echo "Found pre-installed rpmbuild: $(command -v rpmbuild)"
+            exit 0
+          fi
+          if [ "$MATRIX_ARCH" = "amd64" ]; then
+            nfpm_arch="x86_64"
+            nfpm_sha="$NFPM_SHA256_AMD64"
+          else
+            nfpm_arch="arm64"
+            nfpm_sha="$NFPM_SHA256_ARM64"
+          fi
+          if [ -z "$NFPM_VERSION" ] || [ -z "$nfpm_sha" ]; then
+            echo "Neither nfpm nor rpmbuild is installed on this runner, and NFPM_VERSION/NFPM_SHA256_${MATRIX_ARCH} repo vars are unset." >&2
+            exit 1
+          fi
+          ver_bare="${NFPM_VERSION#v}"
+          tmp_dl="$(mktemp)"
+          mkdir -p "${RUNNER_TEMP}/bin"
+          curl -fsSL --proto '=https' --proto-redir '=https' \
+            "https://github.com/goreleaser/nfpm/releases/download/v${ver_bare}/nfpm_${ver_bare}_Linux_${nfpm_arch}.tar.gz" \
+            -o "$tmp_dl"
+          printf '%s  %s\n' "$nfpm_sha" "$tmp_dl" | sha256sum -c -
+          tar -xzf "$tmp_dl" -C "${RUNNER_TEMP}/bin" nfpm
+          chmod 0755 "${RUNNER_TEMP}/bin/nfpm"
+          rm -f "$tmp_dl"
+          echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
+
+      - name: Build, test, and smoke-test
+        run: |
+          set -euo pipefail
+          cargo build --release --workspace --locked
+          cargo test --workspace --locked
+          bash scripts/check-no-stubs.sh
+          bash test/test-gshell-scripts.sh
+          bash test/test-orca.sh
+          python3 -m unittest discover -s mcp/safe-fetch/tests -v
+          bash test/smoke-test.sh
+
+      - name: Package linux-${{ matrix.arch }} (.tar.gz, .deb, .rpm)
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          target_dir="$(cargo metadata --format-version=1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          bash scripts/package-gshell.sh \
+            --version "$VERSION" \
+            --os linux \
+            --arch "$MATRIX_ARCH" \
+            --bin-dir "${target_dir}/release" \
+            --out-dir dist \
+            --formats tar.gz,deb,rpm
+          deb_file="$(find dist -maxdepth 1 -name '*.deb' | head -n 1)"
+          dpkg-deb --info "$deb_file"
+          dpkg-deb --contents "$deb_file"
+          ls -la dist
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gshell-linux-${{ matrix.arch }}
+          path: gvisor-sandbox/dist/*
+          if-no-files-found: error
+
+  build-macos-arm64:
+    needs: prepare
+    if: github.event_name == 'workflow_dispatch' && inputs.build_macos == true
+    name: build darwin-arm64
+    # Apple Silicon macOS 26+ runner exception (manual only): dal2alpha is Linux Kubernetes only.
+    runs-on: macos-26
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: gvisor-sandbox
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Preflight Apple Silicon runner
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = "Darwin"
+          test "$(uname -m)" = "arm64"
+          os_ver="$(sw_vers -productVersion)"
+          os_major="${os_ver%%.*}"
+          test "$os_major" -ge 26 || { echo "Expected macOS 26+, got ${os_ver}" >&2; exit 1; }
+          echo "Verified macOS ${os_ver} Apple Silicon runner"
+
+      - name: Build and test
+        run: |
+          set -euo pipefail
+          cargo build --release --workspace --locked
+          cargo test --workspace --locked
+          bash test/test-gshell-scripts.sh
+          bash test/test-orca.sh
+          python3 -m unittest discover -s mcp/safe-fetch/tests -v
+
+      - name: Package darwin-arm64 (.tar.gz, .pkg)
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          target_dir="$(cargo metadata --format-version=1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          bash scripts/package-gshell.sh \
+            --version "$VERSION" \
+            --os darwin \
+            --arch arm64 \
+            --bin-dir "${target_dir}/release" \
+            --out-dir dist \
+            --formats tar.gz,pkg
+          pkg_file="$(find dist -maxdepth 1 -name '*.pkg' | head -n 1)"
+          pkgutil --payload-files "$pkg_file"
+          ls -la dist
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gshell-darwin-arm64
+          path: gvisor-sandbox/dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, build-linux, build-macos-arm64]
+    if: >-
+      !failure() && !cancelled() &&
+      needs.prepare.result == 'success' &&
+      needs.build-linux.result == 'success' &&
+      (needs.build-macos-arm64.result == 'success' || needs.build-macos-arm64.result == 'skipped')
+    runs-on:
+      group: dal2alpha
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Verify package counts and combined SHA256SUMS
+        env:
+          MACOS_RESULT: ${{ needs.build-macos-arm64.result }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          find artifacts -maxdepth 2 -type f \( -name '*.tar.gz' -o -name '*.deb' -o -name '*.rpm' -o -name '*.pkg' \) -exec cp {} release-assets/ \;
+          expected=6
+          if [ "$MACOS_RESULT" = "success" ]; then
+            expected=8
+          fi
+          count="$(find release-assets -maxdepth 1 -type f | wc -l | tr -d ' ')"
+          echo "Collected release packages: ${count} (expected ${expected})"
+          if [ "$count" -ne "$expected" ]; then
+            echo "Expected ${expected} packages, found ${count}" >&2
+            ls -la release-assets >&2
+            exit 1
+          fi
+          (
+            cd release-assets
+            sha256sum ./* | sort -k2 > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          ls -la release-assets
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gshell-weekly-packages
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Pre-Release
+        if: github.event_name == 'schedule' || inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "$REPO" \
+              --prerelease \
+              --title "gshell ${VERSION}" \
+              --notes "Weekly multi-platform gshell package build (linux-amd64, linux-arm64, darwin-arm64). Packages contain gshell*, scripts, minimal org-neutral configs, PenguinTech profile overlays, systemd/launchd templates, and the scoped AppArmor 4.0 userns profile. gVisor runsc/sentrydarwin remain SHA-256 fetched by setup-gshell.sh."
+          fi

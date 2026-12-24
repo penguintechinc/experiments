@@ -246,6 +246,8 @@ install_default_config() {
   local cfg_name cfg_src cfg_dst
   local helper_src="${repo_root}/scripts/openshell-keychain-env.sh"
   local helper_dst="${dest}/openshell-keychain-env"
+  local cleanup_src="${repo_root}/scripts/openshell-cleanup.sh"
+  local cleanup_dst="${dest}/openshell-cleanup"
 
   for cfg_name in agent-policy.yaml gateway.toml buildkitd.toml; do
     cfg_src="${repo_root}/config/openshell/${cfg_name}"
@@ -285,7 +287,17 @@ install_default_config() {
     fi
   fi
 
-  local agent agent_dot keep_flag exec_cmd wrap_dst
+  if [ -f "$cleanup_src" ]; then
+    if [ "$dry_run" = "1" ]; then
+      info "[dry-run] Would install cleanup script ${cleanup_src} -> ${cleanup_dst}"
+    else
+      mkdir -p "$dest"
+      install -m 0755 "$cleanup_src" "$cleanup_dst"
+      ok "Installed sandbox cleanup script: ${cleanup_dst}"
+    fi
+  fi
+
+  local agent agent_dot exec_cmd wrap_dst
   for agent in claude codex agy opencode; do
     case "$agent" in
       claude)   agent_dot=".claude" ;;
@@ -293,7 +305,6 @@ install_default_config() {
       agy)      agent_dot=".gemini" ;;
       opencode) agent_dot=".config/opencode" ;;
     esac
-    keep_flag="--no-keep"
     exec_cmd="eval \"\$(gnome-keyring-daemon --start --components=secrets 2>/dev/null || true)\" && if [ -f \"/sandbox/${agent_dot}/kube/config\" ]; then mkdir -p /sandbox/.kube && chmod 0700 /sandbox/.kube && ln -sfn \"/sandbox/${agent_dot}/kube/config\" /sandbox/.kube/config; fi && if [ -f \"/sandbox/${agent_dot}/buildkit/ca.pem\" ]; then mkdir -p /sandbox/.buildkit && chmod 0700 /sandbox/.buildkit && ln -sfn \"/sandbox/${agent_dot}/buildkit/ca.pem\" /sandbox/.buildkit/ca.pem && ln -sfn \"/sandbox/${agent_dot}/buildkit/cert.pem\" /sandbox/.buildkit/cert.pem && ln -sfn \"/sandbox/${agent_dot}/buildkit/key.pem\" /sandbox/.buildkit/key.pem; fi && if [ -f \"/sandbox/${agent_dot}/docker/buildx/instances/openshell-remote\" ]; then mkdir -p /sandbox/.docker/buildx/instances && chmod 0700 /sandbox/.docker && ln -sfn \"/sandbox/${agent_dot}/docker/buildx/current\" /sandbox/.docker/buildx/current && ln -sfn \"/sandbox/${agent_dot}/docker/buildx/instances/openshell-remote\" /sandbox/.docker/buildx/instances/openshell-remote; fi && if [ -n \"\${SANDBOX_WORKDIR:-}\" ] && [ \"\$SANDBOX_WORKDIR\" != \"/workspace/project\" ] && { [ ! -d /workspace/project ] || [ -L /workspace/project ]; }; then ln -sfn \"\$SANDBOX_WORKDIR\" /workspace/project 2>/dev/null || true; fi && cd \"\${SANDBOX_WORKDIR:-/workspace/project}\" && exec ${agent} \"\$@\""
     wrap_dst="${dest}/openshell-wrap-${agent}"
     if [ "$dry_run" = "1" ]; then
@@ -766,18 +777,18 @@ fi
 AGY_EOF
         cat >> "$wrap_dst" <<EOF
 if [ "\${#_agent_args[@]}" -gt 0 ]; then
-  cmd+=(${keep_flag} -- dbus-run-session -- sh -c '${exec_cmd}' -- "\${_agent_args[@]}")
+  cmd+=(-- dbus-run-session -- sh -c '${exec_cmd}' -- "\${_agent_args[@]}")
 else
-  cmd+=(${keep_flag} -- dbus-run-session -- sh -c '${exec_cmd}' --)
+  cmd+=(-- dbus-run-session -- sh -c '${exec_cmd}' --)
 fi
 exec "\${cmd[@]}"
 EOF
       else
         cat >> "$wrap_dst" <<EOF
 if [ "\$#" -gt 0 ]; then
-  cmd+=(${keep_flag} -- dbus-run-session -- sh -c '${exec_cmd}' -- "\$@")
+  cmd+=(-- dbus-run-session -- sh -c '${exec_cmd}' -- "\$@")
 else
-  cmd+=(${keep_flag} -- dbus-run-session -- sh -c '${exec_cmd}' --)
+  cmd+=(-- dbus-run-session -- sh -c '${exec_cmd}' --)
 fi
 exec "\${cmd[@]}"
 EOF
@@ -1132,9 +1143,12 @@ setup_service_linux() {
   local config_dir="$1" dest="$2" dry_run="$3"
   local unit_dir="${OPENSHELL_SYSTEMD_DIR:-$HOME/.config/systemd/user}"
   local unit_file="${unit_dir}/openshell-gateway.service"
+  local cleanup_svc="${unit_dir}/openshell-cleanup.service"
+  local cleanup_timer="${unit_dir}/openshell-cleanup.timer"
 
   if [ "$dry_run" = "1" ]; then
     info "[dry-run] Would install systemd user unit ${unit_file} and enable openshell-gateway.service"
+    info "[dry-run] Would install systemd user timer ${cleanup_timer} and enable openshell-cleanup.timer"
     install_buildkit_service_linux "$dest" "$dry_run"
     return 0
   fi
@@ -1156,12 +1170,37 @@ WantedBy=default.target
 EOF
   ok "Installed systemd user unit: ${unit_file}"
 
+  cat > "$cleanup_svc" <<EOF
+[Unit]
+Description=NVIDIA OpenShell Sandbox Cleanup (errored/idle >24h)
+After=openshell-gateway.service
+
+[Service]
+Type=oneshot
+Environment=OPENSHELL_BIN=${dest}/openshell
+ExecStart=${dest}/openshell-cleanup
+EOF
+
+  cat > "$cleanup_timer" <<EOF
+[Unit]
+Description=Run OpenShell sandbox cleanup daily
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  ok "Installed systemd user timer: ${cleanup_timer}"
+
   if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
     systemctl --user daemon-reload
     systemctl --user enable --now openshell-gateway.service
-    ok "Enabled and started openshell-gateway.service (systemd --user)"
+    systemctl --user enable --now openshell-cleanup.timer
+    ok "Enabled and started openshell-gateway.service and openshell-cleanup.timer (systemd --user)"
   else
-    warn "systemd --user session not active; start manually: systemctl --user enable --now openshell-gateway.service"
+    warn "systemd --user session not active; start manually: systemctl --user enable --now openshell-gateway.service openshell-cleanup.timer"
   fi
 
   install_buildkit_service_linux "$dest" "$dry_run"
@@ -1172,9 +1211,11 @@ setup_service_darwin() {
   local config_dir="$1" dest="$2" dry_run="$3"
   local agents_dir="${OPENSHELL_LAUNCHD_DIR:-$HOME/Library/LaunchAgents}"
   local plist_file="${agents_dir}/io.penguintech.openshell-gateway.plist"
+  local cleanup_plist="${agents_dir}/io.penguintech.openshell-cleanup.plist"
 
   if [ "$dry_run" = "1" ]; then
     info "[dry-run] Would install launchd agent ${plist_file} and load it"
+    info "[dry-run] Would install launchd cleanup agent ${cleanup_plist} and load it"
     return 0
   fi
 
@@ -1204,10 +1245,37 @@ setup_service_darwin() {
 EOF
   ok "Installed launchd agent: ${plist_file}"
 
+  cat > "$cleanup_plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.penguintech.openshell-cleanup</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>OPENSHELL_BIN</key>
+    <string>${dest}/openshell</string>
+  </dict>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${dest}/openshell-cleanup</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>86400</integer>
+  <key>RunAtLoad</key>
+  <false/>
+</dict>
+</plist>
+EOF
+  ok "Installed launchd cleanup agent: ${cleanup_plist}"
+
   if command -v launchctl >/dev/null 2>&1; then
     launchctl unload "$plist_file" >/dev/null 2>&1 || true
     launchctl load -w "$plist_file"
-    ok "Loaded io.penguintech.openshell-gateway (launchd)"
+    launchctl unload "$cleanup_plist" >/dev/null 2>&1 || true
+    launchctl load -w "$cleanup_plist"
+    ok "Loaded io.penguintech.openshell-gateway and io.penguintech.openshell-cleanup (launchd)"
   fi
 }
 
@@ -1269,10 +1337,10 @@ setup_shell_aliases() {
     {
       echo "$marker_start"
       echo "export PATH=\"${dest}:\$PATH\""
-      echo "alias os-claude='openshell sandbox create --policy ${config_dir}/agent-policy.yaml --no-keep -- claude'"
-      echo "alias os-codex='openshell sandbox create --policy ${config_dir}/agent-policy.yaml --no-keep -- codex'"
+      echo "alias os-claude='openshell sandbox create --policy ${config_dir}/agent-policy.yaml -- claude'"
+      echo "alias os-codex='openshell sandbox create --policy ${config_dir}/agent-policy.yaml -- codex'"
       echo "alias os-agy='openshell sandbox create --policy ${config_dir}/agent-policy.yaml -- agy'"
-      echo "alias os-opencode='openshell sandbox create --policy ${config_dir}/agent-policy.yaml --no-keep -- opencode'"
+      echo "alias os-opencode='openshell sandbox create --policy ${config_dir}/agent-policy.yaml -- opencode'"
       echo "$marker_end"
     } >> "$rc"
     ok "Updated os-claude, os-codex, os-agy, os-opencode aliases in ${rc}"

@@ -27,9 +27,9 @@ By participating in this project, you agree to abide by our Code of Conduct:
 
 ## Requirements to Collaborate
 
-This is a Penguin Technologies Group LLC project, released under the AGPL-3.0 license. All contributors must:
+This is a Penguin Technologies Group LLC project, released under the MPL-2.0 license (see the repository `LICENSE`). All contributors must:
 
-1. **Accept the License**: All contributions are subject to AGPL-3.0 terms
+1. **Accept the License**: All contributions are subject to MPL-2.0 terms
 2. **Sign the CLA**: Contributor License Agreement required for code contributions
 3. **Follow Security Guidelines**: Adhere to security best practices for DNS infrastructure
 4. **Maintain Quality**: Ensure contributions meet our quality standards
@@ -656,11 +656,11 @@ Maintainers have additional responsibilities:
 
 ### License Agreement
 
-All contributions are licensed under AGPL-3.0. By contributing:
+All contributions are licensed under MPL-2.0 (see the repository `LICENSE`). By contributing:
 
 - You grant PenguinTech Group LLC a perpetual license
 - You retain copyright to your contributions
-- Your code must be compatible with AGPL-3.0
+- Your code must be compatible with MPL-2.0
 - You confirm you have rights to contribute
 
 ### Copyright Notice
@@ -669,13 +669,10 @@ Include copyright notice in new files:
 
 ```python
 # Copyright (c) 2024 Penguin Technologies Group LLC
-# 
-# This file is part of Squawk.
-# 
-# Squawk is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as
-# published by the Free Software Foundation, either version 3 of
-# the License, or (at your option) any later version.
+#
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 ```
 
 Thank you for contributing to Squawk! Together we can build better DNS infrastructure for everyone.

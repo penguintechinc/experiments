@@ -1,0 +1,15 @@
+[package]
+name = "gshell-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Core policy, tools catalog, OCI puller, compiler, egress proxy, crypto, YAML, flags, and OTel library for gshell"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-core = { workspace = true }
+libc = { workspace = true }

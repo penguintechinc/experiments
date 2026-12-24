@@ -8,4 +8,4 @@ Cross-harness Executive Assistant (EA), Technical Program Manager / Kanban (TPM)
 - **Shared Storage**: Embedded SQLite locally (`DB_TYPE=sqlite`) or PostgreSQL + `pgvector` `halfvec(768)` for shared teams.
 
 ## Setup
-Install the `aa` binary, run `aa hooks install --harness all`, and start `aa-server` + `aa edge`. Licensed under GPL-2.0-only.
+Install the `aa` binary, run `aa hooks install --harness all`, and start `aa-server` + `aa edge`. Licensed under MPL-2.0 (see repository `LICENSE`).

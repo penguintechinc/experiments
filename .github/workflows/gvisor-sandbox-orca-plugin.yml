@@ -1,0 +1,129 @@
+# Build and package the Orca plugin at gvisor-sandbox/integrations/orca-plugin.
+# - Runs on the dal2alpha self-hosted runner group only (no GitHub-hosted fallback).
+# - The plugin is plain TypeScript loaded directly by Orca: there is no compile step.
+#   "Build" means: test with `node --test`, validate orca-plugin.json and its
+#   main entry, package the directory (tests and node_modules excluded) and checksum it.
+# - The Orca CLI is NOT required on the runner; install into Orca is a separate, local step.
+# - Public repo + self-hosted runner: fork PRs are skipped by the job-level guard below so
+#   untrusted fork code never executes on dal2alpha. Same-repo PRs execute PR code on the
+#   runner; keep the dal2alpha group restricted to this repository.
+# - No secrets are referenced. Every action is pinned by full 40-char commit SHA.
+name: gvisor-sandbox-orca-plugin
+
+on:
+  pull_request:
+    paths:
+      - 'gvisor-sandbox/integrations/orca-plugin/**'
+      - '.github/workflows/gvisor-sandbox-orca-plugin.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'gvisor-sandbox/integrations/orca-plugin/**'
+      - '.github/workflows/gvisor-sandbox-orca-plugin.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gvisor-sandbox-orca-plugin-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-orca-plugin:
+    # Fork PRs must never run on the self-hosted runner (public repository).
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on:
+      group: dal2alpha
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: gvisor-sandbox
+    env:
+      PLUGIN_DIR: integrations/orca-plugin
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+
+      - name: Preflight runner tools
+        run: |
+          set -euo pipefail
+          command -v python3 >/dev/null || { echo "python3 is required on the runner" >&2; exit 1; }
+          test -d "$PLUGIN_DIR" || { echo "Plugin directory missing: gvisor-sandbox/$PLUGIN_DIR" >&2; exit 1; }
+          echo "node $(node --version), python3 $(python3 --version 2>&1)"
+
+      # Same command as `make test-orca-plugin`; the dal2alpha runners have no make.
+      - name: Test plugin
+        run: |
+          set -euo pipefail
+          cd "$PLUGIN_DIR"
+          node --test tests/*.test.mjs
+
+      - name: Validate orca-plugin.json and main entry
+        run: |
+          set -euo pipefail
+          python3 -I - "$PLUGIN_DIR" <<'PY'
+          import json
+          import os
+          import sys
+
+          plugin_dir = sys.argv[1]
+          manifest_path = os.path.join(plugin_dir, "orca-plugin.json")
+          with open(manifest_path, encoding="utf-8") as fh:
+              manifest = json.load(fh)  # raises on malformed JSON
+          if not isinstance(manifest, dict):
+              sys.exit("orca-plugin.json must be a JSON object")
+          for key in ("id", "name", "version", "main"):
+              value = manifest.get(key)
+              if not isinstance(value, str) or not value.strip():
+                  sys.exit(f"orca-plugin.json: missing or empty string field '{key}'")
+          main_path = os.path.normpath(os.path.join(plugin_dir, manifest["main"]))
+          if os.path.commonpath([os.path.abspath(main_path), os.path.abspath(plugin_dir)]) != os.path.abspath(plugin_dir):
+              sys.exit("orca-plugin.json: 'main' escapes the plugin directory")
+          if not os.path.isfile(main_path):
+              sys.exit(f"orca-plugin.json: main entry not found: {manifest['main']}")
+          print(f"Validated {manifest['id']} {manifest['version']} main={manifest['main']}")
+          PY
+
+      - name: Package plugin (tar.gz + sha256)
+        run: |
+          set -euo pipefail
+          out_dir="${RUNNER_TEMP}/orca-plugin-dist"
+          rm -rf "$out_dir"
+          mkdir -p "$out_dir"
+          version="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["version"])' "$PLUGIN_DIR/orca-plugin.json")"
+          case "$version" in
+            *[!A-Za-z0-9._+-]*|'') echo "Unsafe plugin version string: '$version'" >&2; exit 1 ;;
+          esac
+          archive="orca-plugin-${version}.tar.gz"
+          tar -C "$(dirname "$PLUGIN_DIR")" \
+            --exclude='node_modules' \
+            --exclude='tests' \
+            --exclude='test' \
+            --exclude='__tests__' \
+            --exclude='*.test.*' \
+            --exclude='*.spec.*' \
+            --sort=name --owner=0 --group=0 --numeric-owner \
+            -czf "$out_dir/$archive" "$(basename "$PLUGIN_DIR")"
+          # Fail if an excluded path slipped through.
+          if tar -tzf "$out_dir/$archive" | grep -E '(^|/)(node_modules|tests?|__tests__)(/|$)|\.(test|spec)\.'; then
+            echo "Excluded paths present in archive" >&2
+            exit 1
+          fi
+          (cd "$out_dir" && sha256sum "$archive" > "$archive.sha256" && sha256sum -c "$archive.sha256")
+          tar -tzvf "$out_dir/$archive"
+          ls -la "$out_dir"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gvisor-sandbox-orca-plugin
+          path: ${{ runner.temp }}/orca-plugin-dist/*
+          if-no-files-found: error
+          retention-days: 14

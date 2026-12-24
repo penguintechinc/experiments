@@ -93,6 +93,7 @@ REPO_ROOT="$(cd "$HERE/.." && pwd)"
 install_default_config "$REPO_ROOT" "$TMP/cfg" "$TMP/bin_cfg" 0 0 >/dev/null 2>&1
 if [ -f "$TMP/cfg/agent-policy.yaml" ] && [ -f "$TMP/cfg/gateway.toml" ] && [ -f "$TMP/cfg/buildkitd.toml" ] \
   && [ -x "$TMP/bin_cfg/openshell-keychain-env" ] && [ -x "$TMP/bin_cfg/openshell-buildkitd" ] \
+  && [ -x "$TMP/bin_cfg/openshell-cleanup" ] \
   && [ -x "$TMP/bin_cfg/openshell-wrap-claude" ] && [ -x "$TMP/bin_cfg/openshell-wrap-codex" ] && [ -x "$TMP/bin_cfg/openshell-wrap-agy" ] && [ -x "$TMP/bin_cfg/openshell-wrap-opencode" ] \
   && grep -q -- '--env "HOME=/sandbox"' "$TMP/bin_cfg/openshell-wrap-claude" \
   && grep -q -- '--env "HOME=/sandbox"' "$TMP/bin_cfg/openshell-wrap-codex" \
@@ -199,9 +200,10 @@ fi
 
 OPENSHELL_RC_FILE="$TMP/test.bashrc" setup_shell_aliases "$TMP/bin_cfg" "$TMP/cfg" 0 >/dev/null 2>&1
 OPENSHELL_RC_FILE="$TMP/test.bashrc" setup_shell_aliases "$TMP/bin_cfg" "$TMP/cfg" 0 >/dev/null 2>&1
-if grep -q "alias os-claude=.*--policy .*--no-keep -- claude" "$TMP/test.bashrc" \
-  && grep -q "alias os-codex=.*--policy .*--no-keep -- codex" "$TMP/test.bashrc" \
+if grep -q "alias os-claude=.*--policy .* -- claude" "$TMP/test.bashrc" \
+  && grep -q "alias os-codex=.*--policy .* -- codex" "$TMP/test.bashrc" \
   && grep -q "alias os-agy=.*--policy .* -- agy" "$TMP/test.bashrc" \
+  && ! grep -q -- "--no-keep" "$TMP/test.bashrc" \
   && [ "$(grep -c "penguintech-openshell >>>" "$TMP/test.bashrc")" -eq 1 ]; then
   pass
 else
@@ -214,10 +216,77 @@ printf '#!/bin/sh\nexit 0\n' > "$TMP/stubsvc/launchctl"
 chmod +x "$TMP/stubsvc/systemctl" "$TMP/stubsvc/launchctl"
 OPENSHELL_SYSTEMD_DIR="$TMP/systemd" PATH="$TMP/stubsvc:$PATH" setup_service_linux "$TMP/cfg" "$TMP/bin_cfg" 0 >/dev/null 2>&1
 OPENSHELL_LAUNCHD_DIR="$TMP/launchd" PATH="$TMP/stubsvc:$PATH" setup_service_darwin "$TMP/cfg" "$TMP/bin_cfg" 0 >/dev/null 2>&1
-if [ -f "$TMP/systemd/openshell-gateway.service" ] && [ -f "$TMP/launchd/io.penguintech.openshell-gateway.plist" ]; then
+if [ -f "$TMP/systemd/openshell-gateway.service" ] \
+  && [ -f "$TMP/systemd/openshell-cleanup.service" ] \
+  && [ -f "$TMP/systemd/openshell-cleanup.timer" ] \
+  && [ -f "$TMP/launchd/io.penguintech.openshell-gateway.plist" ] \
+  && [ -f "$TMP/launchd/io.penguintech.openshell-cleanup.plist" ]; then
   pass
 else
-  fail "systemd unit or launchd plist not generated"
+  fail "systemd unit/timer or launchd plist not generated"
+fi
+
+# 12. openshell-cleanup.sh cleans errored/stopped/old (>24h) sandboxes and preserves fresh ones.
+CLEANUP_SCRIPT="$REPO_ROOT/scripts/openshell-cleanup.sh"
+cat > "$TMP/fakebin/openshell" <<'EOF'
+#!/usr/bin/env python3
+import datetime, json, os, sys
+log_path = os.environ["FAKE_OPENSHELL_LOG"]
+args = sys.argv[1:]
+if args[:2] == ["sandbox", "list"]:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    def ts(hours=0, mins=0):
+        return (now - datetime.timedelta(hours=hours, minutes=mins)).strftime("%Y-%m-%d %H:%M:%S")
+    print(json.dumps([
+        {"id": "1", "name": "sb-errored", "phase": "Error", "created_at": ts(mins=1)},
+        {"id": "2", "name": "sb-stopped", "phase": "Stopped", "created_at": ts(mins=10)},
+        {"id": "3", "name": "sb-stale",   "phase": "Ready",   "created_at": ts(hours=25)},
+        {"id": "4", "name": "sb-fresh",   "phase": "Ready",   "created_at": ts(hours=2)},
+    ]))
+    sys.exit(0)
+if args[:1] == ["sandbox"] and len(args) == 3 and args[1] in ("delete", "stop"):
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(f"{args[1]} {args[2]}\n")
+    sys.exit(0)
+sys.exit(1)
+EOF
+chmod +x "$TMP/fakebin/openshell"
+
+# Dry-run should record nothing.
+: > "$TMP/cleanup.log"
+if FAKE_OPENSHELL_LOG="$TMP/cleanup.log" OPENSHELL_BIN="$TMP/fakebin/openshell" \
+  bash "$CLEANUP_SCRIPT" --dry-run >"$TMP/cleanup_dry" 2>&1 \
+  && [ ! -s "$TMP/cleanup.log" ] \
+  && grep -q "cleaned=3 skipped=1" "$TMP/cleanup_dry"; then
+  pass
+else
+  fail "openshell-cleanup --dry-run modified sandboxes or miscounted"
+fi
+
+# Default run: deletes sb-errored, sb-stopped, sb-stale; leaves sb-fresh.
+: > "$TMP/cleanup.log"
+if FAKE_OPENSHELL_LOG="$TMP/cleanup.log" OPENSHELL_BIN="$TMP/fakebin/openshell" \
+  bash "$CLEANUP_SCRIPT" >"$TMP/cleanup_run" 2>&1 \
+  && grep -qx "delete sb-errored" "$TMP/cleanup.log" \
+  && grep -qx "delete sb-stopped" "$TMP/cleanup.log" \
+  && grep -qx "delete sb-stale" "$TMP/cleanup.log" \
+  && ! grep -q "sb-fresh" "$TMP/cleanup.log"; then
+  pass
+else
+  fail "openshell-cleanup default delete behavior incorrect"
+fi
+
+# --action stop: deletes errored/stopped, stops stale running sandbox.
+: > "$TMP/cleanup.log"
+if FAKE_OPENSHELL_LOG="$TMP/cleanup.log" OPENSHELL_BIN="$TMP/fakebin/openshell" \
+  bash "$CLEANUP_SCRIPT" --action stop >"$TMP/cleanup_stop" 2>&1 \
+  && grep -qx "delete sb-errored" "$TMP/cleanup.log" \
+  && grep -qx "delete sb-stopped" "$TMP/cleanup.log" \
+  && grep -qx "stop sb-stale" "$TMP/cleanup.log" \
+  && ! grep -q "sb-fresh" "$TMP/cleanup.log"; then
+  pass
+else
+  fail "openshell-cleanup --action stop behavior incorrect"
 fi
 if [ -f "$TMP/systemd/openshell-buildkitd.service" ] \
   && grep -q '^Delegate=yes$' "$TMP/systemd/openshell-buildkitd.service" \
