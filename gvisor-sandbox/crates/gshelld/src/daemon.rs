@@ -39,13 +39,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const MAX_AUDIT_EVENTS: usize = 4096;
 const MAX_IPC_LINE_BYTES: usize = 1024 * 1024;
 const PROXY_DRAIN_GRACE_PERIOD: Duration = Duration::from_secs(2);
+const LIVE_RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 static SIGNAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static SIGNAL_RELOAD: AtomicBool = AtomicBool::new(false);
 
 /// Async-signal-safe signal handler setting `SIGNAL_SHUTDOWN` on `SIGINT`/`SIGTERM`.
 ///
@@ -55,16 +57,62 @@ extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
     SIGNAL_SHUTDOWN.store(true, Ordering::SeqCst);
 }
 
-/// Installs `SIGINT` and `SIGTERM` handlers for graceful `gshelld` termination.
+/// Async-signal-safe signal handler setting `SIGNAL_RELOAD` on `SIGHUP`.
+extern "C" fn handle_reload_signal(_sig: libc::c_int) {
+    SIGNAL_RELOAD.store(true, Ordering::SeqCst);
+}
+
+/// Installs `SIGINT`, `SIGTERM`, and `SIGHUP` handlers for `gshelld`.
 ///
 /// Uses `libc::signal` so shutdown requests do not leave stale control sockets
-/// or un-flushed OpenTelemetry spans.
+/// and `SIGHUP` triggers live config + policy hot-swap without restarting proxies.
 fn install_signal_handlers() {
     unsafe {
         let handler = handle_shutdown_signal as *const () as libc::sighandler_t;
         libc::signal(libc::SIGINT, handler);
         libc::signal(libc::SIGTERM, handler);
+        let reload_handler = handle_reload_signal as *const () as libc::sighandler_t;
+        libc::signal(libc::SIGHUP, reload_handler);
     }
+}
+
+/// Parses optional `max_age_hours` and `reap_interval_secs` from `daemon.toml`.
+pub fn parse_daemon_toml_overrides(path: &Path) -> Result<(Option<u64>, Option<u64>), String> {
+    let contents = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read config file {}: {e}", path.display()))?;
+    let mut max_age_hours = None;
+    let mut reap_interval_secs = None;
+    for (idx, raw_line) in contents.lines().enumerate() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with('[') {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if key == "max_age_hours" {
+            let parsed = val.parse::<u64>().map_err(|_| {
+                format!(
+                    "invalid max_age_hours in {}:{}: {val}",
+                    path.display(),
+                    idx + 1
+                )
+            })?;
+            max_age_hours = Some(parsed);
+        } else if key == "reap_interval_secs" {
+            let parsed = val.parse::<u64>().map_err(|_| {
+                format!(
+                    "invalid reap_interval_secs in {}:{}: {val}",
+                    path.display(),
+                    idx + 1
+                )
+            })?;
+            reap_interval_secs = Some(parsed);
+        }
+    }
+    Ok((max_age_hours, reap_interval_secs))
 }
 
 /// Runtime configuration for the `gshelld` daemon process.
@@ -81,6 +129,30 @@ pub struct DaemonConfig {
     pub max_age_secs: u64,
     /// Interval in seconds between background reaper and OTLP flush ticks.
     pub reap_interval_secs: u64,
+    /// Optional `daemon.toml` path watched for live config reloads.
+    pub config_path: Option<PathBuf>,
+    /// Whether `--max-age-hours` was explicitly set on the CLI.
+    pub max_age_cli_override: bool,
+    /// Whether `--reap-interval-secs` was explicitly set on the CLI.
+    pub reap_interval_cli_override: bool,
+}
+
+type FileStamp = (PathBuf, Option<SystemTime>, u64);
+
+fn file_stamp(path: &Path) -> FileStamp {
+    match fs::metadata(path) {
+        Ok(meta) => (path.to_path_buf(), meta.modified().ok(), meta.len()),
+        Err(_) => (path.to_path_buf(), None, 0),
+    }
+}
+
+fn policy_stamp_for(policy_path: &str, policy_overlays: &[String]) -> Vec<FileStamp> {
+    let mut stamps = Vec::with_capacity(1 + policy_overlays.len());
+    stamps.push(file_stamp(Path::new(policy_path)));
+    for overlay in policy_overlays {
+        stamps.push(file_stamp(Path::new(overlay)));
+    }
+    stamps
 }
 
 /// In-memory lifecycle state for one registered sandbox.
@@ -100,6 +172,14 @@ pub struct ManagedSandbox {
     pub git_sign: Option<GitSignHandle>,
     /// Per-sandbox socket directory under `<state_dir>/sandboxes/<id>`.
     pub socket_dir: PathBuf,
+    /// Policy overlay paths associated with this sandbox for live reload.
+    pub policy_overlays: Vec<String>,
+    /// Verified host binary aliases applied to this sandbox policy.
+    pub extra_binary_aliases: BTreeMap<String, Vec<String>>,
+    /// Active agent kind for policy scoping on live reload.
+    pub agent_kind: Option<AgentKind>,
+    /// Last-seen mtime/size stamps for `policy_path` and `policy_overlays`.
+    pub policy_stamp: Vec<FileStamp>,
 }
 
 fn default_require_hmac() -> bool {
@@ -462,14 +542,52 @@ pub fn run_daemon(config: DaemonConfig, telemetry: TelemetryHandle) -> Result<()
 
     let bg_state = Arc::clone(&state);
     let bg_shutdown = Arc::clone(&shutdown_requested);
-    let bg_interval = Duration::from_secs(config.reap_interval_secs.max(1));
+    let initial_config_stamp = config.config_path.as_deref().map(file_stamp);
     let bg_thread = thread::spawn(move || {
         let mut last_tick = Instant::now();
+        let mut last_reload_check = Instant::now();
+        let mut config_stamp = initial_config_stamp;
         while !bg_shutdown.load(Ordering::SeqCst) && !SIGNAL_SHUTDOWN.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_secs(1));
             if bg_shutdown.load(Ordering::SeqCst) || SIGNAL_SHUTDOWN.load(Ordering::SeqCst) {
                 break;
             }
+            let sighup_reload = SIGNAL_RELOAD.swap(false, Ordering::SeqCst);
+            if sighup_reload || last_reload_check.elapsed() >= LIVE_RELOAD_POLL_INTERVAL {
+                last_reload_check = Instant::now();
+                if let Ok(mut guard) = bg_state.lock() {
+                    let config_changed = guard
+                        .config
+                        .config_path
+                        .as_deref()
+                        .map(|p| Some(file_stamp(p)) != config_stamp)
+                        .unwrap_or(false);
+                    if sighup_reload || config_changed {
+                        if let Some(ref cfg_path) = guard.config.config_path {
+                            config_stamp = Some(file_stamp(cfg_path));
+                        }
+                        if let Err(err) = reload_daemon_config(&mut guard) {
+                            tracing::warn!(error = %err, "live daemon.toml reload failed; keeping previous settings");
+                        }
+                    }
+                    let any_policy_changed = sighup_reload
+                        || guard.sandboxes.values().any(|sb| {
+                            sb.proxy.is_some()
+                                && policy_stamp_for(&sb.record.policy_path, &sb.policy_overlays)
+                                    != sb.policy_stamp
+                        });
+                    if any_policy_changed {
+                        let (reloaded, failed) = reload_sandbox_policies(&mut guard, !sighup_reload);
+                        if reloaded > 0 || failed > 0 {
+                            tracing::info!(reloaded, failed, "live sandbox policy reload complete");
+                        }
+                    }
+                }
+            }
+            let bg_interval = bg_state
+                .lock()
+                .map(|g| Duration::from_secs(g.config.reap_interval_secs.max(1)))
+                .unwrap_or_else(|_| Duration::from_secs(1));
             if last_tick.elapsed() >= bg_interval {
                 last_tick = Instant::now();
                 if let Ok(mut guard) = bg_state.lock() {
@@ -823,6 +941,22 @@ fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -> Daem
                 message: "telemetry flushed".to_string(),
             }
         }
+        DaemonRequest::Reload => {
+            let cfg_res = reload_daemon_config(&mut guard);
+            let (reloaded, failed) = reload_sandbox_policies(&mut guard, false);
+            match cfg_res {
+                Ok(cfg_changed) => DaemonResponse::Ok {
+                    message: format!(
+                        "reloaded config_changed={cfg_changed} policies_reloaded={reloaded} policies_failed={failed}"
+                    ),
+                },
+                Err(err) => DaemonResponse::Error {
+                    message: format!(
+                        "config reload failed ({err}); policies_reloaded={reloaded} policies_failed={failed}"
+                    ),
+                },
+            }
+        }
         DaemonRequest::Shutdown => {
             tracing::info!("received IPC shutdown request");
             guard.shutdown_requested.store(true, Ordering::SeqCst);
@@ -831,6 +965,104 @@ fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -> Daem
             }
         }
     }
+}
+
+/// Compiles and validates a sandbox policy with overlays, agent scoping, and binary aliases.
+fn compile_sandbox_policy(
+    policy_path: &str,
+    policy_overlays: &[String],
+    extra_binary_aliases: &BTreeMap<String, Vec<String>>,
+    agent: Option<AgentKind>,
+) -> Result<(PolicyManifest, usize), String> {
+    let policy_file = Path::new(policy_path);
+    let overlay_paths: Vec<PathBuf> = policy_overlays.iter().map(PathBuf::from).collect();
+    let policy = PolicyManifest::load_with_overlays(policy_file, &overlay_paths)
+        .map_err(|err| format!("failed to load policy {policy_path}: {err}"))?;
+    if let Err(errs) = policy.validate() {
+        return Err(format!("invalid policy {policy_path}: {}", errs.join("; ")));
+    }
+    let mut effective_policy = match agent {
+        Some(a) => policy.scoped_for_agent(a),
+        None => policy,
+    };
+    let applied_aliases = effective_policy.apply_binary_aliases(extra_binary_aliases, agent);
+    Ok((effective_policy, applied_aliases))
+}
+
+/// Reloads `max_age_secs` and `reap_interval_secs` from `config_path` if configured.
+fn reload_daemon_config(guard: &mut DaemonState) -> Result<bool, String> {
+    let Some(ref path) = guard.config.config_path else {
+        return Ok(false);
+    };
+    let (max_age_hours, reap_interval_secs) = parse_daemon_toml_overrides(path)?;
+    let mut changed = false;
+    if let Some(hours) = max_age_hours {
+        if !guard.config.max_age_cli_override {
+            let secs = hours.saturating_mul(3600);
+            if guard.config.max_age_secs != secs {
+                guard.config.max_age_secs = secs;
+                changed = true;
+            }
+        }
+    }
+    if let Some(secs) = reap_interval_secs {
+        if !guard.config.reap_interval_cli_override && guard.config.reap_interval_secs != secs {
+            guard.config.reap_interval_secs = secs;
+            changed = true;
+        }
+    }
+    if changed {
+        tracing::info!(
+            max_age_secs = guard.config.max_age_secs,
+            reap_interval_secs = guard.config.reap_interval_secs,
+            "reloaded daemon.toml settings live"
+        );
+    }
+    Ok(changed)
+}
+
+/// Hot-swaps compiled policies on running sandbox egress proxies without dropping connections.
+fn reload_sandbox_policies(guard: &mut DaemonState, only_changed: bool) -> (usize, usize) {
+    let mut reloaded = 0usize;
+    let mut failed = 0usize;
+    for (sandbox_id, sb) in guard.sandboxes.iter_mut() {
+        let Some(ref proxy) = sb.proxy else {
+            continue;
+        };
+        let next_stamp = policy_stamp_for(&sb.record.policy_path, &sb.policy_overlays);
+        if only_changed && next_stamp == sb.policy_stamp {
+            continue;
+        }
+        match compile_sandbox_policy(
+            &sb.record.policy_path,
+            &sb.policy_overlays,
+            &sb.extra_binary_aliases,
+            sb.agent_kind,
+        ) {
+            Ok((effective_policy, applied_aliases)) => {
+                proxy.update_policy(Arc::new(effective_policy));
+                sb.policy_stamp = next_stamp;
+                reloaded += 1;
+                tracing::info!(
+                    sandbox_id = %sandbox_id,
+                    policy_path = %sb.record.policy_path,
+                    applied_aliases,
+                    "hot-swapped live sandbox policy"
+                );
+            }
+            Err(err) => {
+                sb.policy_stamp = next_stamp;
+                failed += 1;
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    policy_path = %sb.record.policy_path,
+                    error = %err,
+                    "failed reloading sandbox policy; keeping active policy"
+                );
+            }
+        }
+    }
+    (reloaded, failed)
 }
 
 /// Compiles policy and starts host-side egress, MCP, and git-sign listeners for a sandbox.
@@ -846,18 +1078,8 @@ fn start_sandbox_services(
     agent: Option<AgentKind>,
     hmac_secret: &str,
 ) -> Result<StartedSandboxServices, String> {
-    let policy_file = Path::new(policy_path);
-    let overlay_paths: Vec<PathBuf> = policy_overlays.iter().map(PathBuf::from).collect();
-    let policy = PolicyManifest::load_with_overlays(policy_file, &overlay_paths)
-        .map_err(|err| format!("failed to load policy {policy_path}: {err}"))?;
-    if let Err(errs) = policy.validate() {
-        return Err(format!("invalid policy {policy_path}: {}", errs.join("; ")));
-    }
-    let mut effective_policy = match agent {
-        Some(a) => policy.scoped_for_agent(a),
-        None => policy,
-    };
-    let applied_aliases = effective_policy.apply_binary_aliases(extra_binary_aliases, agent);
+    let (effective_policy, applied_aliases) =
+        compile_sandbox_policy(policy_path, policy_overlays, extra_binary_aliases, agent)?;
 
     let socket_dir = guard.config.state_dir.join("sandboxes").join(sandbox_id);
     ensure_user_scoped_dir(&socket_dir)?;
@@ -1153,6 +1375,7 @@ fn restore_live_sandboxes(guard: &mut DaemonState) {
                     agent: rec.agent.map(|a| a.as_str().to_string()),
                     orca: rec.orca.map(|labels| labels.sanitized()),
                 };
+                let policy_stamp = policy_stamp_for(&record.policy_path, &rec.policy_overlays);
                 guard.sandboxes.insert(
                     rec.sandbox_id.clone(),
                     ManagedSandbox {
@@ -1162,6 +1385,10 @@ fn restore_live_sandboxes(guard: &mut DaemonState) {
                         mcp_gateway: services.mcp_gateway,
                         git_sign: services.git_sign,
                         socket_dir: services.socket_dir,
+                        policy_overlays: rec.policy_overlays,
+                        extra_binary_aliases: rec.extra_binary_aliases,
+                        agent_kind: rec.agent,
+                        policy_stamp,
                     },
                 );
                 tracing::info!(
@@ -1293,6 +1520,7 @@ fn register_sandbox(
         orca: sanitized_orca,
     };
 
+    let policy_stamp = policy_stamp_for(&record.policy_path, &recovery.policy_overlays);
     guard.sandboxes.insert(
         sandbox_id.clone(),
         ManagedSandbox {
@@ -1302,6 +1530,10 @@ fn register_sandbox(
             mcp_gateway: services.mcp_gateway,
             git_sign: services.git_sign,
             socket_dir: services.socket_dir,
+            policy_overlays: recovery.policy_overlays,
+            extra_binary_aliases: extra_binary_aliases.clone(),
+            agent_kind: agent,
+            policy_stamp,
         },
     );
 
@@ -1365,6 +1597,9 @@ mod tests {
                 state_dir: root.join("state"),
                 max_age_secs: 3600,
                 reap_interval_secs: 60,
+                config_path: None,
+                max_age_cli_override: false,
+                reap_interval_cli_override: false,
             },
             control_token: "test-token".to_string(),
             sandboxes: BTreeMap::new(),
@@ -1493,6 +1728,9 @@ mod tests {
                 state_dir: state_dir.clone(),
                 max_age_secs: 3600,
                 reap_interval_secs: 60,
+                config_path: None,
+                max_age_cli_override: false,
+                reap_interval_cli_override: false,
             },
             control_token: "test-token".to_string(),
             sandboxes: BTreeMap::new(),
@@ -1576,6 +1814,9 @@ mod tests {
                 state_dir: root.join("state"),
                 max_age_secs: 3600,
                 reap_interval_secs: 60,
+                config_path: None,
+                max_age_cli_override: false,
+                reap_interval_cli_override: false,
             },
             control_token: "test-token".to_string(),
             sandboxes: BTreeMap::new(),
@@ -1611,6 +1852,105 @@ mod tests {
             "socket_dir must be preserved across daemon proxy shutdown"
         );
 
+        fs::remove_dir_all(&root).expect("cleanup test root");
+    }
+
+    #[test]
+    fn reload_request_hot_swaps_policy_and_daemon_config_without_restart() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "gshelld-reload-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("mkdir test root");
+        let cfg_path = root.join("daemon.toml");
+        fs::write(&cfg_path, "max_age_hours = 10\nreap_interval_secs = 30\n").expect("write cfg");
+        let policy_path = root.join("policy.yaml");
+        let v1_yaml = PolicyManifest {
+            version: 1,
+            ..PolicyManifest::default()
+        }
+        .to_yaml_string()
+        .expect("serialize v1");
+        fs::write(&policy_path, &v1_yaml).expect("write v1 policy");
+
+        let mut state = DaemonState {
+            config: DaemonConfig {
+                socket_path: root.join("gshelld.sock"),
+                state_dir: root.join("state"),
+                max_age_secs: 10 * 3600,
+                reap_interval_secs: 30,
+                config_path: Some(cfg_path.clone()),
+                max_age_cli_override: false,
+                reap_interval_cli_override: false,
+            },
+            control_token: "test-token".to_string(),
+            sandboxes: BTreeMap::new(),
+            audit_events: Arc::new(Mutex::new(Vec::new())),
+            telemetry: TelemetryHandle::init("gshelld-test"),
+            flags: FeatureFlags::load(),
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
+        };
+
+        let reg = register_sandbox(
+            &mut state,
+            Some("sb-reload".to_string()),
+            None,
+            root.to_string_lossy().into_owned(),
+            policy_path.to_string_lossy().into_owned(),
+            None,
+            true,
+            None,
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+        );
+        assert!(matches!(reg, DaemonResponse::SandboxRegistered { .. }));
+
+        // Update daemon.toml and policy.yaml on disk, then dispatch Reload.
+        fs::write(&cfg_path, "max_age_hours = 48\nreap_interval_secs = 120\n")
+            .expect("update cfg");
+        let v2_yaml = r#"version: 1
+network_policies:
+  hf:
+    endpoints:
+      - host: huggingface.co
+        port: 443
+    binaries:
+      - path: /usr/bin/curl
+"#;
+        fs::write(&policy_path, v2_yaml).expect("update policy");
+
+        let state_arc = Arc::new(Mutex::new(state));
+        let reload_resp = dispatch_request(DaemonRequest::Reload, &state_arc);
+        match reload_resp {
+            DaemonResponse::Ok { message } => {
+                assert!(message.contains("config_changed=true"), "{message}");
+                assert!(message.contains("policies_reloaded=1"), "{message}");
+                assert!(message.contains("policies_failed=0"), "{message}");
+            }
+            other => panic!("unexpected reload response: {other:?}"),
+        }
+        {
+            let guard = state_arc.lock().expect("lock state");
+            assert_eq!(guard.config.max_age_secs, 48 * 3600);
+            assert_eq!(guard.config.reap_interval_secs, 120);
+        }
+
+        // Invalid policy update fails safely without breaking the running sandbox.
+        fs::write(&policy_path, "not: [valid: yaml").expect("write bad policy");
+        let bad_resp = dispatch_request(DaemonRequest::Reload, &state_arc);
+        match bad_resp {
+            DaemonResponse::Ok { message } => {
+                assert!(message.contains("policies_failed=1"), "{message}");
+            }
+            other => panic!("unexpected bad reload response: {other:?}"),
+        }
+
+        state_arc.lock().expect("lock state").shutdown_all_proxies();
         fs::remove_dir_all(&root).expect("cleanup test root");
     }
 }

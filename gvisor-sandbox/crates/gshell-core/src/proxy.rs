@@ -21,7 +21,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -84,6 +84,7 @@ pub struct EgressProxyHandle {
     stop: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
     audit_log: Arc<Mutex<Vec<AuditEvent>>>,
+    policy_slot: Arc<RwLock<Arc<PolicyManifest>>>,
 }
 
 impl EgressProxyHandle {
@@ -100,6 +101,15 @@ impl EgressProxyHandle {
     /// Returns a snapshot of all [`AuditEvent`] entries recorded by this proxy.
     pub fn audit_events(&self) -> Vec<AuditEvent> {
         self.audit_log.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Hot-swaps the active [`PolicyManifest`] for subsequent connections without dropping in-flight streams.
+    pub fn update_policy(&self, new_policy: Arc<PolicyManifest>) {
+        let mut guard = self
+            .policy_slot
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = new_policy;
     }
 
     /// Signals the listener loop to exit, wakes blocking `accept()`, and joins the thread.
@@ -228,6 +238,8 @@ pub fn start_uds_proxy(
     let stop_loop = Arc::clone(&stop);
     let audit_log = shared_audit.unwrap_or_else(|| Arc::new(Mutex::new(Vec::new())));
     let audit_loop = Arc::clone(&audit_log);
+    let policy_slot = Arc::new(RwLock::new(Arc::clone(&cfg.policy)));
+    let policy_loop = Arc::clone(&policy_slot);
     let path_owned = uds_path.to_path_buf();
 
     let handle = std::thread::spawn(move || {
@@ -258,7 +270,11 @@ pub fn start_uds_proxy(
                         );
                         continue;
                     }
-                    let cfg_conn = cfg.clone();
+                    let mut cfg_conn = cfg.clone();
+                    cfg_conn.policy = policy_loop
+                        .read()
+                        .map(|g| Arc::clone(&g))
+                        .unwrap_or_else(|e| Arc::clone(&e.into_inner()));
                     let audit_conn = Arc::clone(&audit_loop);
                     std::thread::spawn(move || {
                         handle_raw_connection(stream, &cfg_conn, &audit_conn);
@@ -279,6 +295,7 @@ pub fn start_uds_proxy(
         stop,
         thread: Mutex::new(Some(handle)),
         audit_log,
+        policy_slot,
     })
 }
 
@@ -301,6 +318,8 @@ pub fn start_tcp_proxy(
     let stop_loop = Arc::clone(&stop);
     let audit_log = shared_audit.unwrap_or_else(|| Arc::new(Mutex::new(Vec::new())));
     let audit_loop = Arc::clone(&audit_log);
+    let policy_slot = Arc::new(RwLock::new(Arc::clone(&cfg.policy)));
+    let policy_loop = Arc::clone(&policy_slot);
 
     let handle = std::thread::spawn(move || {
         for incoming in listener.incoming() {
@@ -309,7 +328,11 @@ pub fn start_tcp_proxy(
             }
             match incoming {
                 Ok(stream) => {
-                    let cfg_conn = cfg.clone();
+                    let mut cfg_conn = cfg.clone();
+                    cfg_conn.policy = policy_loop
+                        .read()
+                        .map(|g| Arc::clone(&g))
+                        .unwrap_or_else(|e| Arc::clone(&e.into_inner()));
                     let audit_conn = Arc::clone(&audit_loop);
                     std::thread::spawn(move || {
                         handle_raw_connection(stream, &cfg_conn, &audit_conn);
@@ -330,6 +353,7 @@ pub fn start_tcp_proxy(
         stop,
         thread: Mutex::new(Some(handle)),
         audit_log,
+        policy_slot,
     })
 }
 
