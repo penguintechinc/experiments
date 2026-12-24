@@ -11,7 +11,7 @@ use crate::secure_channel::{
     server_handshake, ChannelPurpose, HandshakeError, SecureReader, SecureWriter,
 };
 use crate::telemetry::{unix_time_ns, unix_time_secs, TelemetryHandle};
-use crate::tls_sni::{extract_tls_client_hello_sni, is_non_global_ip};
+use crate::tls_sni::{extract_tls_client_hello_sni_from_handshake, is_non_global_ip};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -459,42 +459,105 @@ fn resolve_target_ips(host: &str, port: u16, gateway_ip: IpAddr) -> Result<Vec<I
     Ok(ips)
 }
 
-/// Reads a complete TLS record (handling fragmented headers) with a 5s timeout.
+/// Orders candidate IPs with all IPv4 addresses before IPv6 while preserving relative DNS order.
+fn order_candidate_ips_v4_first(ips: &[IpAddr]) -> Vec<IpAddr> {
+    let mut ordered = Vec::with_capacity(ips.len());
+    for &ip in ips {
+        if ip.is_ipv4() {
+            ordered.push(ip);
+        }
+    }
+    for &ip in ips {
+        if ip.is_ipv6() {
+            ordered.push(ip);
+        }
+    }
+    ordered
+}
+
+/// Reads one or more TLS handshake records until a complete `ClientHello` is reassembled.
+///
+/// Preserves every raw wire byte read in `(raw_wire_bytes, handshake_payload)` so
+/// upstream receives the client's exact record framing while SNI inspection handles
+/// multi-record fragmented `ClientHello` messages (capped at 64 KiB total).
 fn read_initial_tls_record<S: ProxyRawStream>(
     stream: &mut SecureReader<S>,
-    mut initial: Vec<u8>,
-) -> Result<Vec<u8>, String> {
+    mut raw_wire_bytes: Vec<u8>,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    const MAX_TOTAL_TLS_BYTES: usize = 64 * 1024;
     let _ = stream
         .inner_mut()
         .set_read_timeout_raw(Some(Duration::from_secs(5)));
     let mut chunk = [0u8; 2048];
-    while initial.len() < 5 {
-        let n = stream
-            .read(&mut chunk)
-            .map_err(|e| format!("tls_read_error:{e}"))?;
-        if n == 0 {
-            return Err("tls_eof_before_record_header".to_string());
+    let mut handshake_payload = Vec::new();
+    let mut offset = 0usize;
+
+    loop {
+        while raw_wire_bytes.len() - offset < 5 {
+            if raw_wire_bytes.len() >= MAX_TOTAL_TLS_BYTES {
+                return Err("tls_client_hello_too_large".to_string());
+            }
+            let n = stream
+                .read(&mut chunk)
+                .map_err(|e| format!("tls_read_error:{e}"))?;
+            if n == 0 {
+                return Err("tls_eof_before_record_header".to_string());
+            }
+            raw_wire_bytes.extend_from_slice(&chunk[..n]);
+            if raw_wire_bytes.len() > MAX_TOTAL_TLS_BYTES {
+                return Err("tls_client_hello_too_large".to_string());
+            }
         }
-        initial.extend_from_slice(&chunk[..n]);
-    }
-    if initial[0] != 0x16 {
-        return Err(format!("non_tls_handshake_record:0x{:02x}", initial[0]));
-    }
-    let rec_len = u16::from_be_bytes([initial[3], initial[4]]) as usize;
-    if !(4..=16384).contains(&rec_len) {
-        return Err(format!("invalid_tls_record_len:{rec_len}"));
-    }
-    let need = 5 + rec_len;
-    while initial.len() < need {
-        let n = stream
-            .read(&mut chunk)
-            .map_err(|e| format!("tls_read_error:{e}"))?;
-        if n == 0 {
-            return Err("tls_eof_before_client_hello_complete".to_string());
+        let rec_type = raw_wire_bytes[offset];
+        if rec_type != 0x16 {
+            return Err(format!("non_tls_handshake_record:0x{rec_type:02x}"));
         }
-        initial.extend_from_slice(&chunk[..n]);
+        let major = raw_wire_bytes[offset + 1];
+        let minor = raw_wire_bytes[offset + 2];
+        if major != 0x03 || minor > 0x04 {
+            return Err(format!(
+                "unsupported_tls_record_version:0x{major:02x}{minor:02x}"
+            ));
+        }
+        let rec_len =
+            u16::from_be_bytes([raw_wire_bytes[offset + 3], raw_wire_bytes[offset + 4]]) as usize;
+        if !(1..=16384).contains(&rec_len) {
+            return Err(format!("invalid_tls_record_len:{rec_len}"));
+        }
+        let need = offset + 5 + rec_len;
+        if need > MAX_TOTAL_TLS_BYTES {
+            return Err("tls_client_hello_too_large".to_string());
+        }
+        while raw_wire_bytes.len() < need {
+            let n = stream
+                .read(&mut chunk)
+                .map_err(|e| format!("tls_read_error:{e}"))?;
+            if n == 0 {
+                return Err("tls_eof_before_client_hello_complete".to_string());
+            }
+            raw_wire_bytes.extend_from_slice(&chunk[..n]);
+            if raw_wire_bytes.len() > MAX_TOTAL_TLS_BYTES {
+                return Err("tls_client_hello_too_large".to_string());
+            }
+        }
+        handshake_payload.extend_from_slice(&raw_wire_bytes[offset + 5..need]);
+        offset = need;
+
+        if handshake_payload.len() >= 4 {
+            if handshake_payload[0] != 0x01 {
+                return Err(format!(
+                    "expected_client_hello:0x{:02x}",
+                    handshake_payload[0]
+                ));
+            }
+            let hs_len = ((handshake_payload[1] as usize) << 16)
+                | ((handshake_payload[2] as usize) << 8)
+                | (handshake_payload[3] as usize);
+            if handshake_payload.len() >= 4 + hs_len {
+                return Ok((raw_wire_bytes, handshake_payload));
+            }
+        }
     }
-    Ok(initial)
 }
 
 /// Records an [`AuditEvent`] and emits OTel counters, histogram, span, and trace log.
@@ -852,8 +915,8 @@ fn handle_raw_connection<S: ProxyRawStream>(
         }
     }
 
-    let chosen_ip = candidate_ips[0];
-    let validated_addr = SocketAddr::new(chosen_ip, port);
+    let ordered_ips = order_candidate_ips_v4_first(&candidate_ips);
+    let initial_resolved_ip = ordered_ips[0];
 
     // Step 5: Acknowledge CONNECT tunnel establishment before inspecting TLS ClientHello.
     if client_writer
@@ -872,9 +935,10 @@ fn handle_raw_connection<S: ProxyRawStream>(
         && !is_ip_literal(&host)
         && !is_host_gateway(&host)
     {
-        let tls_buf = match read_initial_tls_record(&mut client_reader, leftover) {
-            Ok(b) => b,
-            Err(_) => {
+        let (raw_tls_buf, hs_payload) = match read_initial_tls_record(&mut client_reader, leftover)
+        {
+            Ok(pair) => pair,
+            Err(err) => {
                 let _ = client_writer.finish();
                 let _ = client_writer.inner_mut().shutdown_raw(Shutdown::Both);
                 record_audit_and_telemetry(
@@ -885,11 +949,11 @@ fn handle_raw_connection<S: ProxyRawStream>(
                         target_host: host,
                         target_port: port,
                         sni: None,
-                        resolved_ip: Some(chosen_ip.to_string()),
+                        resolved_ip: Some(initial_resolved_ip.to_string()),
                         binary_path: binary_opt.map(ToString::to_string),
                         allowed: false,
                         matched_rule: decision.matched_rule,
-                        reason: "tls_sni_mismatch".to_string(),
+                        reason: format!("tls_sni_read_failed:{err}"),
                     },
                     start_ns,
                     started.elapsed().as_secs_f64() * 1000.0,
@@ -899,7 +963,9 @@ fn handle_raw_connection<S: ProxyRawStream>(
         };
 
         let norm_host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-        let parsed_sni = extract_tls_client_hello_sni(&tls_buf).ok().flatten();
+        let parsed_sni = extract_tls_client_hello_sni_from_handshake(&hs_payload)
+            .ok()
+            .flatten();
         observed_sni = parsed_sni.clone();
         let sni_ok = parsed_sni
             .as_deref()
@@ -916,7 +982,7 @@ fn handle_raw_connection<S: ProxyRawStream>(
                     target_host: host,
                     target_port: port,
                     sni: observed_sni,
-                    resolved_ip: Some(chosen_ip.to_string()),
+                    resolved_ip: Some(initial_resolved_ip.to_string()),
                     binary_path: binary_opt.map(ToString::to_string),
                     allowed: false,
                     matched_rule: decision.matched_rule,
@@ -927,15 +993,34 @@ fn handle_raw_connection<S: ProxyRawStream>(
             );
             return;
         }
-        tls_buf
+        raw_tls_buf
     } else {
         leftover
     };
 
-    // Step 7: Dial validated upstream IP, forward buffered initial bytes, and pump duplex.
-    let mut upstream = match TcpStream::connect_timeout(&validated_addr, Duration::from_secs(10)) {
-        Ok(s) => s,
-        Err(err) => {
+    // Step 7: Dial validated upstream IPs (IPv4-first, up to 6 candidates, 5s timeout each).
+    let mut connected: Option<(TcpStream, IpAddr)> = None;
+    let mut last_err: Option<io::Error> = None;
+    let mut last_ip = initial_resolved_ip;
+    for ip in ordered_ips.into_iter().take(6) {
+        last_ip = ip;
+        let addr = SocketAddr::new(ip, port);
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+            Ok(s) => {
+                connected = Some((s, ip));
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    let (mut upstream, connected_ip) = match connected {
+        Some(pair) => pair,
+        None => {
+            let err_str = last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "no_candidate_ips".to_string());
             let _ = client_writer.finish();
             let _ = client_writer.inner_mut().shutdown_raw(Shutdown::Both);
             record_audit_and_telemetry(
@@ -946,11 +1031,11 @@ fn handle_raw_connection<S: ProxyRawStream>(
                     target_host: host,
                     target_port: port,
                     sni: observed_sni,
-                    resolved_ip: Some(chosen_ip.to_string()),
+                    resolved_ip: Some(last_ip.to_string()),
                     binary_path: binary_opt.map(ToString::to_string),
                     allowed: false,
                     matched_rule: decision.matched_rule,
-                    reason: format!("upstream_connect_failed:{err}"),
+                    reason: format!("upstream_connect_failed:{err_str}"),
                 },
                 start_ns,
                 started.elapsed().as_secs_f64() * 1000.0,
@@ -976,7 +1061,7 @@ fn handle_raw_connection<S: ProxyRawStream>(
             target_host: host,
             target_port: port,
             sni: observed_sni,
-            resolved_ip: Some(chosen_ip.to_string()),
+            resolved_ip: Some(connected_ip.to_string()),
             binary_path: binary_opt.map(ToString::to_string),
             allowed: true,
             matched_rule: decision.matched_rule,
@@ -1282,6 +1367,134 @@ network_policies:
         assert!(!events[0].allowed);
         assert_eq!(events[0].reason, "tls_sni_mismatch");
         assert_eq!(events[0].sni.as_deref(), Some("evil.example.org"));
+
+        clear_test_dns_override(domain);
+        proxy.shutdown();
+    }
+
+    #[test]
+    fn test_order_candidate_ips_v4_first() {
+        let v6_a: IpAddr = "2607:6bc0::10".parse().expect("v6_a");
+        let v4_a: IpAddr = "160.79.104.10".parse().expect("v4_a");
+        let v6_b: IpAddr = "2606:4700:4700::1111".parse().expect("v6_b");
+        let v4_b: IpAddr = "1.1.1.1".parse().expect("v4_b");
+        let ordered = order_candidate_ips_v4_first(&[v6_a, v4_a, v6_b, v4_b]);
+        assert_eq!(ordered, vec![v4_a, v4_b, v6_a, v6_b]);
+    }
+
+    #[test]
+    fn test_tcp_proxy_multi_record_client_hello_sni() {
+        let domain = "multi-rec-sni.example.com";
+        set_test_dns_override(domain, IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        let policy_yaml = r#"
+version: 1
+network_policies:
+  tls_rule:
+    endpoints:
+      - host: multi-rec-sni.example.com
+        port: 443
+        allow_private: true
+    binaries:
+      - path: /usr/bin/curl
+"#;
+        let secret = "multi-rec-secret-0123456789abcdef".to_string();
+        let policy = Arc::new(PolicyManifest::from_yaml_str(policy_yaml).expect("parse"));
+        let cfg = ProxySessionConfig {
+            sandbox_id: "sb-multi-sni".to_string(),
+            policy,
+            hmac_secret: secret.clone(),
+            require_hmac: false,
+            flags: FeatureFlags::default(),
+            host_gateway_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let proxy = start_tcp_proxy(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            cfg,
+            None,
+        )
+        .expect("start tcp proxy");
+        let addr = proxy.local_tcp_addr().expect("addr");
+
+        // Helper wrapping a handshake fragment chunk inside a TLS 0x16 record.
+        let wrap_record = |chunk: &[u8]| -> Vec<u8> {
+            let mut rec = Vec::with_capacity(5 + chunk.len());
+            rec.push(0x16);
+            rec.extend_from_slice(&[0x03, 0x01]);
+            rec.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            rec.extend_from_slice(chunk);
+            rec
+        };
+
+        // 1. Valid multi-record ClientHello with matching SNI passes SNI inspection and reaches Step 7.
+        let good_ch = build_test_client_hello(Some(domain));
+        let good_hs = &good_ch[5..];
+        let split = good_hs.len() / 2;
+        let mut good_wire = wrap_record(&good_hs[..split]);
+        good_wire.extend_from_slice(&wrap_record(&good_hs[split..]));
+        {
+            let c = TcpStream::connect(addr).expect("connect good");
+            let cw = c.try_clone().expect("clone");
+            let (mut crd, mut cwr) =
+                crate::secure_channel::client_handshake(c, cw, &secret, ChannelPurpose::Egress)
+                    .expect("hs");
+            cwr.write_all(
+                format!("CONNECT {domain}:443 HTTP/1.1\r\nHost: {domain}:443\r\nX-GShell-Binary: /usr/bin/curl\r\n\r\n")
+                    .as_bytes(),
+            )
+            .expect("write connect");
+            cwr.flush().expect("flush");
+            let head = read_http_head(&mut crd);
+            assert!(head.starts_with("HTTP/1.1 200"), "got {head}");
+            cwr.write_all(&good_wire).expect("write multi-rec good");
+            cwr.flush().expect("flush multi-rec good");
+            let mut eof = [0u8; 8];
+            let _ = crd.read(&mut eof);
+        }
+
+        // 2. Multi-record ClientHello with mismatched SNI is rejected with tls_sni_mismatch.
+        let bad_ch = build_test_client_hello(Some("evil.example.org"));
+        let bad_hs = &bad_ch[5..];
+        let bad_split = bad_hs.len() / 3;
+        let mut bad_wire = wrap_record(&bad_hs[..bad_split]);
+        bad_wire.extend_from_slice(&wrap_record(&bad_hs[bad_split..]));
+        {
+            let c = TcpStream::connect(addr).expect("connect bad");
+            let cw = c.try_clone().expect("clone");
+            let (mut crd, mut cwr) =
+                crate::secure_channel::client_handshake(c, cw, &secret, ChannelPurpose::Egress)
+                    .expect("hs");
+            cwr.write_all(
+                format!("CONNECT {domain}:443 HTTP/1.1\r\nHost: {domain}:443\r\nX-GShell-Binary: /usr/bin/curl\r\n\r\n")
+                    .as_bytes(),
+            )
+            .expect("write connect");
+            cwr.flush().expect("flush");
+            let head = read_http_head(&mut crd);
+            assert!(head.starts_with("HTTP/1.1 200"), "got {head}");
+            cwr.write_all(&bad_wire).expect("write multi-rec bad");
+            cwr.flush().expect("flush multi-rec bad");
+            let mut eof = [0u8; 8];
+            assert_eq!(crd.read(&mut eof).unwrap_or(0), 0);
+        }
+
+        for _ in 0..40 {
+            if proxy.audit_events().len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let events = proxy.audit_events();
+        assert_eq!(events.len(), 2, "events: {events:?}");
+        assert_eq!(events[0].sni.as_deref(), Some(domain));
+        assert!(
+            events[0].reason != "tls_sni_mismatch"
+                && !events[0].reason.starts_with("tls_sni_read_failed"),
+            "valid multi-record SNI must pass Step 6: {:?}",
+            events[0]
+        );
+        assert_eq!(events[1].reason, "tls_sni_mismatch");
+        assert_eq!(events[1].sni.as_deref(), Some("evil.example.org"));
 
         clear_test_dns_override(domain);
         proxy.shutdown();

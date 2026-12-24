@@ -5,36 +5,15 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-/// Extracts the `server_name` (SNI) hostname from a TLS `ClientHello` record.
+/// Extracts the `server_name` (SNI) hostname from a reassembled TLS `ClientHello` handshake payload.
 ///
+/// Expects `frag` to begin with handshake type `0x01` followed by the 24-bit length.
 /// Returns `Ok(Some(hostname))` when present, `Ok(None)` for a valid
 /// `ClientHello` lacking SNI, or `Err` if malformed or truncated.
-pub fn extract_tls_client_hello_sni(buf: &[u8]) -> Result<Option<String>, String> {
-    if buf.len() < 5 {
-        return Err("truncated TLS record header".to_string());
+pub fn extract_tls_client_hello_sni_from_handshake(frag: &[u8]) -> Result<Option<String>, String> {
+    if frag.len() < 4 {
+        return Err("truncated TLS handshake header".to_string());
     }
-    if buf[0] != 0x16 {
-        return Err(format!(
-            "expected TLS handshake record 0x16, got 0x{:02x}",
-            buf[0]
-        ));
-    }
-    // Accept TLS 1.0..1.3 record versions (0x0300..=0x0304).
-    if buf[1] != 0x03 || buf[2] > 0x04 {
-        return Err(format!(
-            "unsupported TLS record version 0x{:02x}{:02x}",
-            buf[1], buf[2]
-        ));
-    }
-    let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-    if record_len < 4 {
-        return Err("TLS record too short for handshake header".to_string());
-    }
-    if buf.len() < 5 + record_len {
-        return Err("truncated TLS handshake record payload".to_string());
-    }
-
-    let frag = &buf[5..5 + record_len];
     if frag[0] != 0x01 {
         return Err(format!(
             "expected TLS ClientHello handshake 0x01, got 0x{:02x}",
@@ -140,6 +119,38 @@ pub fn extract_tls_client_hello_sni(buf: &[u8]) -> Result<Option<String>, String
     }
 
     Ok(None)
+}
+
+/// Extracts the `server_name` (SNI) hostname from a single TLS `ClientHello` record.
+///
+/// Validates the 5-byte TLS record header (`0x16`, `0x03`, `0x00..=0x04`) and delegates
+/// handshake payload parsing to [`extract_tls_client_hello_sni_from_handshake`].
+pub fn extract_tls_client_hello_sni(buf: &[u8]) -> Result<Option<String>, String> {
+    if buf.len() < 5 {
+        return Err("truncated TLS record header".to_string());
+    }
+    if buf[0] != 0x16 {
+        return Err(format!(
+            "expected TLS handshake record 0x16, got 0x{:02x}",
+            buf[0]
+        ));
+    }
+    // Accept TLS 1.0..1.3 record versions (0x0300..=0x0304).
+    if buf[1] != 0x03 || buf[2] > 0x04 {
+        return Err(format!(
+            "unsupported TLS record version 0x{:02x}{:02x}",
+            buf[1], buf[2]
+        ));
+    }
+    let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    if record_len < 4 {
+        return Err("TLS record too short for handshake header".to_string());
+    }
+    if buf.len() < 5 + record_len {
+        return Err("truncated TLS handshake record payload".to_string());
+    }
+
+    extract_tls_client_hello_sni_from_handshake(&buf[5..5 + record_len])
 }
 
 /// Returns `true` if `ip` belongs to a non-global, private, loopback, or reserved range.
@@ -262,6 +273,24 @@ pub(crate) mod tests {
 
         assert!(extract_tls_client_hello_sni(&with_sni[..10]).is_err());
         assert!(extract_tls_client_hello_sni(b"GET / HTTP/1.1\r\n").is_err());
+    }
+
+    #[test]
+    fn test_extract_tls_client_hello_sni_from_handshake_direct() {
+        let with_sni = build_test_client_hello(Some("api.anthropic.com"));
+        assert_eq!(
+            extract_tls_client_hello_sni_from_handshake(&with_sni[5..]).expect("parse hs sni"),
+            Some("api.anthropic.com".to_string())
+        );
+
+        let no_sni = build_test_client_hello(None);
+        assert_eq!(
+            extract_tls_client_hello_sni_from_handshake(&no_sni[5..]).expect("parse hs no sni"),
+            None
+        );
+
+        assert!(extract_tls_client_hello_sni_from_handshake(&[0x01, 0x00]).is_err());
+        assert!(extract_tls_client_hello_sni_from_handshake(&[0x02, 0x00, 0x00, 0x00]).is_err());
     }
 
     #[test]

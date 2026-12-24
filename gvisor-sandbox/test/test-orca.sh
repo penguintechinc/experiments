@@ -52,15 +52,17 @@ conn.commit()
 conn.close()
 PY
 
-# 1. Refuses to edit when orcad.lock has a live PID.
+# 1. Refuses to edit when orcad.lock has a live PID and prints selected wrapper paths.
 printf '{"pid": %d}\n' "$$" > "$CFG/orcad.lock"
-if ORCA_CONFIG_DIR="$CFG" bash "$SCRIPT" --db "$DB" --install-dir "$BIN" >"$TMP/out1" 2>&1; then
+if ORCA_CONFIG_DIR="$CFG" bash "$SCRIPT" --db "$DB" --install-dir "$BIN" --agents claude,codex >"$TMP/out1" 2>&1; then
   fail "edited DB while Orca lock PID was alive"
 else
-  if grep -q "currently running" "$TMP/out1"; then
+  if grep -q "currently running" "$TMP/out1" \
+    && grep -qF "Claude: ${BIN}/gshell-wrap-claude" "$TMP/out1" \
+    && grep -qF "Codex: ${BIN}/gshell-wrap-codex" "$TMP/out1"; then
     pass
   else
-    fail "running-Orca refusal message missing"
+    fail "running-Orca refusal message or wrapper paths missing"
   fi
 fi
 rm -f "$CFG/orcad.lock"
@@ -101,6 +103,7 @@ data = json.loads(payload)
 ovr = data["agentCmdOverrides"]
 assert ovr["claude"] == f"{bin_dir}/gshell-wrap-claude", ovr
 assert ovr["antigravity"] == f"{bin_dir}/gshell-wrap-agy", ovr
+assert ovr["opencode2"] == f"{bin_dir}/gshell-wrap-opencode", ovr
 assert ovr["opencode"] == f"{bin_dir}/gshell-wrap-opencode", ovr
 assert ovr["codex"] == "/custom/codex", ovr
 assert rev == 6, rev
@@ -187,6 +190,128 @@ PY
 else
   fail "--uninstall exited non-zero"
 fi
+
+# 8. Selective --agents claude,codex --force replaces OpenShell overrides while preserving antigravity & opencode.
+python3 - "$DB" <<'PY'
+import hashlib, json, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+payload, rev = conn.execute("SELECT payload, revision FROM profile_state_documents WHERE domain='settings'").fetchone()
+data = json.loads(payload)
+data["agentCmdOverrides"] = {
+    "claude": "/home/u/.local/bin/openshell-wrap-claude",
+    "codex": "/home/u/.local/bin/openshell-wrap-codex",
+    "antigravity": "/home/u/.local/bin/openshell-wrap-agy",
+    "opencode2": "/home/u/.local/bin/openshell-wrap-opencode",
+    "opencode": "/home/u/.local/bin/openshell-wrap-opencode",
+}
+new_payload = json.dumps(data, separators=(",", ":"))
+chash = hashlib.sha256(new_payload.encode("utf-8")).hexdigest()
+conn.execute(
+    "UPDATE profile_state_documents SET payload=?, revision=?, content_hash=? WHERE domain='settings'",
+    (new_payload, rev + 1, chash),
+)
+conn.commit()
+PY
+
+if ORCA_CONFIG_DIR="$CFG" bash "$SCRIPT" --db "$DB" --install-dir "$BIN" --agents claude,codex >"$TMP/out7_keep" 2>&1 \
+  && grep -q "currently OpenShell" "$TMP/out7_keep" \
+  && ORCA_CONFIG_DIR="$CFG" bash "$SCRIPT" --db "$DB" --install-dir "$BIN" --agents claude,codex --force >"$TMP/out7_sw" 2>&1; then
+  if python3 - "$DB" "$BIN" <<'PY'
+import hashlib, json, sqlite3, sys
+db, bin_dir = sys.argv[1], sys.argv[2]
+conn = sqlite3.connect(db)
+payload, rev, chash = conn.execute(
+    "SELECT payload, revision, content_hash FROM profile_state_documents WHERE domain='settings'"
+).fetchone()
+ovr = json.loads(payload)["agentCmdOverrides"]
+assert ovr["claude"] == f"{bin_dir}/gshell-wrap-claude", ovr
+assert ovr["codex"] == f"{bin_dir}/gshell-wrap-codex", ovr
+assert ovr["antigravity"] == "/home/u/.local/bin/openshell-wrap-agy", ovr
+assert ovr["opencode2"] == "/home/u/.local/bin/openshell-wrap-opencode", ovr
+assert ovr["opencode"] == "/home/u/.local/bin/openshell-wrap-opencode", ovr
+assert rev == 11, rev
+assert chash == hashlib.sha256(payload.encode("utf-8")).hexdigest()
+PY
+  then
+    pass
+  else
+    fail "selective --agents claude,codex --force did not preserve antigravity/opencode"
+  fi
+else
+  fail "selective OpenShell->gshell switch failed"
+fi
+
+# 9. Selective --agents claude,codex,agy --force switches all three while preserving opencode, and --agents antigravity --dry-run works.
+python3 - "$DB" <<'PY'
+import hashlib, json, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+payload, rev = conn.execute("SELECT payload, revision FROM profile_state_documents WHERE domain='settings'").fetchone()
+data = json.loads(payload)
+data["agentCmdOverrides"] = {
+    "claude": "/home/u/.local/bin/openshell-wrap-claude",
+    "codex": "/home/u/.local/bin/openshell-wrap-codex",
+    "antigravity": "/home/u/.local/bin/openshell-wrap-agy",
+    "opencode2": "/home/u/.local/bin/openshell-wrap-opencode",
+    "opencode": "/home/u/.local/bin/openshell-wrap-opencode",
+}
+new_payload = json.dumps(data, separators=(",", ":"))
+chash = hashlib.sha256(new_payload.encode("utf-8")).hexdigest()
+conn.execute(
+    "UPDATE profile_state_documents SET payload=?, revision=?, content_hash=? WHERE domain='settings'",
+    (new_payload, rev + 1, chash),
+)
+conn.commit()
+PY
+
+if ORCA_CONFIG_DIR="$CFG" bash "$SCRIPT" --db "$DB" --install-dir "$BIN" --agents antigravity --dry-run >"$TMP/out8_dry" 2>&1 \
+  && grep -qF "antigravity -> ${BIN}/gshell-wrap-agy" "$TMP/out8_dry" \
+  && ORCA_CONFIG_DIR="$CFG" bash "$SCRIPT" --db "$DB" --install-dir "$BIN" --agents opencode2 --dry-run >"$TMP/out9_oc2" 2>&1 \
+  && grep -qF "gshell-wrap-opencode" "$TMP/out9_oc2" \
+  && ORCA_CONFIG_DIR="$CFG" bash "$SCRIPT" --db "$DB" --install-dir "$BIN" --agents claude,codex,agy --force >"$TMP/out8_sw" 2>&1; then
+  if python3 - "$DB" "$BIN" <<'PY'
+import hashlib, json, sqlite3, sys
+db, bin_dir = sys.argv[1], sys.argv[2]
+conn = sqlite3.connect(db)
+payload, rev, chash = conn.execute(
+    "SELECT payload, revision, content_hash FROM profile_state_documents WHERE domain='settings'"
+).fetchone()
+ovr = json.loads(payload)["agentCmdOverrides"]
+assert ovr["claude"] == f"{bin_dir}/gshell-wrap-claude", ovr
+assert ovr["codex"] == f"{bin_dir}/gshell-wrap-codex", ovr
+assert ovr["antigravity"] == f"{bin_dir}/gshell-wrap-agy", ovr
+assert ovr["opencode2"] == "/home/u/.local/bin/openshell-wrap-opencode", ovr
+assert ovr["opencode"] == "/home/u/.local/bin/openshell-wrap-opencode", ovr
+assert rev == 13, rev
+assert chash == hashlib.sha256(payload.encode("utf-8")).hexdigest()
+PY
+  then
+    pass
+  else
+    fail "selective --agents claude,codex,agy --force did not preserve opencode"
+  fi
+else
+  fail "selective claude,codex,agy or antigravity --dry-run failed"
+fi
+
+# 10. --skip-if-running exits 0 when Orca lock PID is alive, prints wrapper paths, and leaves DB untouched.
+printf '{"pid": %d}\n' "$$" > "$CFG/orcad.lock"
+if ORCA_CONFIG_DIR="$CFG" bash "$SCRIPT" --db "$DB" --install-dir "$BIN" --agents claude,codex,agy --skip-if-running >"$TMP/out9_skip" 2>&1 \
+  && grep -q "currently running" "$TMP/out9_skip" \
+  && grep -qF "Antigravity: ${BIN}/gshell-wrap-agy" "$TMP/out9_skip" \
+  && grep -qF -- "--skip-if-running" "$TMP/out9_skip" \
+  && python3 - "$DB" <<'PY'
+import sqlite3, sys
+rev = sqlite3.connect(sys.argv[1]).execute(
+    "SELECT revision FROM profile_state_documents WHERE domain='settings'"
+).fetchone()[0]
+assert rev == 13, rev
+PY
+then
+  pass
+else
+  fail "--skip-if-running failed or modified DB while Orca was running"
+fi
+rm -f "$CFG/orcad.lock"
 
 echo "setup-orca tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] && [ "$PASS" -ge 6 ] || exit 1

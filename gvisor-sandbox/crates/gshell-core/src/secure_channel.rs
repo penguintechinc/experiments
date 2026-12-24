@@ -25,6 +25,12 @@ pub enum ChannelPurpose {
     Control,
     /// Per-sandbox HTTP `CONNECT` egress proxy (`egress.sock` or TCP).
     Egress,
+    /// Host-side `penguintech-safe-fetch` MCP stdio tunnel (`mcp.sock` or TCP).
+    McpSafeFetch,
+    /// Multiplexed host MCP gateway tunnel (`mcp-gateway.sock` or TCP) for `mcp_servers:`.
+    McpGateway,
+    /// Host-side git commit/tag signing proxy tunnel (`git-sign.sock` or TCP).
+    GitSign,
 }
 
 impl ChannelPurpose {
@@ -33,6 +39,9 @@ impl ChannelPurpose {
         match self {
             Self::Control => 0x01,
             Self::Egress => 0x02,
+            Self::McpSafeFetch => 0x03,
+            Self::McpGateway => 0x04,
+            Self::GitSign => 0x05,
         }
     }
 
@@ -41,6 +50,9 @@ impl ChannelPurpose {
         match self {
             Self::Control => b"gshell-control-ipc-v1",
             Self::Egress => b"gshell-egress-tunnel-v1",
+            Self::McpSafeFetch => b"gshell-mcp-safe-fetch-v1",
+            Self::McpGateway => b"gshell-mcp-gateway-v1",
+            Self::GitSign => b"gshell-git-sign-v1",
         }
     }
 }
@@ -570,5 +582,66 @@ mod tests {
             .read_to_end(&mut out_trunc)
             .expect_err("expected truncation error");
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn test_mcp_safe_fetch_purpose_roundtrip_and_domain_separation() {
+        let secret = generate_capability_token().expect("secret");
+        let (c_sock, s_sock) = UnixStream::pair().expect("pair");
+        let c_secret = secret.clone();
+        let s_secret = secret.clone();
+
+        let srv = std::thread::spawn(move || {
+            let s_wr = s_sock.try_clone().expect("clone s");
+            let (mut rd, mut wr) =
+                server_handshake(s_sock, s_wr, &s_secret, ChannelPurpose::McpSafeFetch)
+                    .expect("mcp server handshake");
+            let mut got = Vec::new();
+            rd.read_to_end(&mut got).expect("mcp read");
+            assert_eq!(got, b"{\"method\":\"initialize\"}\n");
+            wr.write_all(b"{\"result\":\"ok\"}\n").expect("mcp write");
+            wr.finish().expect("mcp finish");
+            let _ = wr.inner_mut().shutdown(Shutdown::Write);
+        });
+
+        let c_wr = c_sock.try_clone().expect("clone c");
+        let (mut rd, mut wr) =
+            client_handshake(c_sock, c_wr, &c_secret, ChannelPurpose::McpSafeFetch)
+                .expect("mcp client handshake");
+        wr.write_all(b"{\"method\":\"initialize\"}\n")
+            .expect("client write");
+        wr.finish().expect("client finish");
+        let _ = wr.inner_mut().shutdown(Shutdown::Write);
+
+        let mut reply = String::new();
+        rd.read_to_string(&mut reply).expect("client read");
+        assert_eq!(reply, "{\"result\":\"ok\"}\n");
+        srv.join().expect("join");
+
+        // Egress purpose must be rejected by an McpSafeFetch server listener.
+        let (c2, s2) = UnixStream::pair().expect("pair2");
+        let srv_secret = secret.clone();
+        let srv2 = std::thread::spawn(move || {
+            let s_wr = s2.try_clone().expect("clone s2");
+            let res = server_handshake(s2, s_wr, &srv_secret, ChannelPurpose::McpSafeFetch);
+            assert!(matches!(res, Err(HandshakeError::AuthFailed(_))));
+        });
+        let c2_wr = c2.try_clone().expect("clone c2");
+        let err = client_handshake(c2, c2_wr, &secret, ChannelPurpose::Egress);
+        assert!(matches!(err, Err(HandshakeError::InvalidMagic(ERR_MAGIC))));
+        srv2.join().expect("join2");
+
+        // McpSafeFetch must also be rejected by an McpGateway server listener.
+        let (c3, s3) = UnixStream::pair().expect("pair3");
+        let srv_secret3 = secret.clone();
+        let srv3 = std::thread::spawn(move || {
+            let s_wr = s3.try_clone().expect("clone s3");
+            let res = server_handshake(s3, s_wr, &srv_secret3, ChannelPurpose::McpGateway);
+            assert!(matches!(res, Err(HandshakeError::AuthFailed(_))));
+        });
+        let c3_wr = c3.try_clone().expect("clone c3");
+        let err3 = client_handshake(c3, c3_wr, &secret, ChannelPurpose::McpSafeFetch);
+        assert!(matches!(err3, Err(HandshakeError::InvalidMagic(ERR_MAGIC))));
+        srv3.join().expect("join3");
     }
 }

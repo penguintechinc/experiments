@@ -47,6 +47,7 @@ resources:
   nofile: 65536
 
 gvisor:
+  rootfs_mode: auto
   linux_platform: systrap
   macos_platform: hvf
   overlay: memory
@@ -59,15 +60,28 @@ gvisor:
 env:
   pass_through:
     - TERM
+    - TERM_PROGRAM
+    - TERM_PROGRAM_VERSION
     - COLORTERM
     - LANG
     - LC_ALL
+    - LC_CTYPE
     - NO_COLOR
     - FORCE_COLOR
+    - COLUMNS
+    - LINES
     - TZ
     - EDITOR
     - VISUAL
-  set: {}
+    - CLAUDE_CODE_NO_FLICKER
+    - CLAUDE_CODE_FORCE_SYNC_OUTPUT
+    - CLAUDE_CODE_DISABLE_MOUSE
+    - CLAUDE_CODE_ALT_SCREEN_FULL_REPAINT
+  set:
+    DO_NOT_TRACK: "1"
+    DISABLE_TELEMETRY: "1"
+    DISABLE_ERROR_REPORTING: "1"
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
 
 network_policies:
   model_providers:
@@ -130,6 +144,8 @@ network_policies:
       - path: /usr/local/bin/claude
       - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
       - path: /usr/local/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
       - path: /usr/local/bin/opencode
       - path: /usr/bin/node
       - path: /usr/bin/curl
@@ -153,9 +169,15 @@ network_policies:
       - path: /usr/local/bin/claude
       - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
       - path: /usr/local/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
       - path: /usr/local/bin/opencode
       - path: /usr/bin/node
       - path: /usr/bin/git
+      - path: /usr/lib/git-core/git-remote-http
+      - path: /usr/lib/git-core/git-remote-https
+      - path: /usr/libexec/git-core/git-remote-http
+      - path: /usr/libexec/git-core/git-remote-https
       - path: /usr/bin/gh
       - path: /usr/bin/curl
       - path: /usr/bin/python3
@@ -186,6 +208,8 @@ network_policies:
       - path: /usr/local/bin/claude
       - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
       - path: /usr/local/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
       - path: /usr/local/bin/opencode
       - path: /usr/local/bin/uv
       - path: /usr/bin/node
@@ -210,6 +234,8 @@ network_policies:
       - path: /usr/local/bin/claude
       - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
       - path: /usr/local/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
       - path: /usr/local/bin/opencode
       - path: /usr/bin/gh
       - path: /usr/bin/curl
@@ -249,6 +275,8 @@ network_policies:
       - path: /usr/local/bin/claude
       - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
       - path: /usr/local/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
       - path: /usr/local/bin/opencode
       - path: /usr/bin/curl
       - path: /usr/bin/python3
@@ -275,6 +303,10 @@ network_policies:
       - host: "*.antigravity.google"
         port: 443
       - host: codeassist.google.com
+        port: 443
+      - host: www.gstatic.com
+        port: 443
+      - host: lh3.googleusercontent.com
         port: 443
     binaries:
       - path: /usr/local/bin/agy
@@ -326,6 +358,8 @@ network_policies:
         port: 443
     binaries:
       - path: /usr/local/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
       - path: /usr/bin/node
       - path: /usr/bin/curl
 
@@ -338,6 +372,72 @@ network_policies:
         port: 443
       - host: models.dev
         port: 443
+    binaries:
+      - path: /usr/local/bin/opencode
+      - path: /usr/bin/node
+      - path: /usr/bin/curl
+
+  opencode_local_llm:
+    name: opencode-local-llm
+    endpoints:
+      # FastFlowLM (default 52625, NPU serve 62625)
+      - host: host.gshell.internal
+        port: 52625
+        allow_private: true
+      - host: host.openshell.internal
+        port: 52625
+        allow_private: true
+      - host: 127.0.0.1
+        port: 52625
+        allow_private: true
+      - host: host.gshell.internal
+        port: 62625
+        allow_private: true
+      - host: host.openshell.internal
+        port: 62625
+        allow_private: true
+      - host: 127.0.0.1
+        port: 62625
+        allow_private: true
+      # Lemonade Server (default 8000, snap daemon 13305)
+      - host: host.gshell.internal
+        port: 8000
+        allow_private: true
+      - host: host.openshell.internal
+        port: 8000
+        allow_private: true
+      - host: 127.0.0.1
+        port: 8000
+        allow_private: true
+      - host: host.gshell.internal
+        port: 13305
+        allow_private: true
+      - host: host.openshell.internal
+        port: 13305
+        allow_private: true
+      - host: 127.0.0.1
+        port: 13305
+        allow_private: true
+      # Unsloth Studio (local GPU 8888)
+      - host: host.gshell.internal
+        port: 8888
+        allow_private: true
+      - host: host.openshell.internal
+        port: 8888
+        allow_private: true
+      - host: 127.0.0.1
+        port: 8888
+        allow_private: true
+      # Ollama (local 11434)
+      - host: host.gshell.internal
+        port: 11434
+        allow_private: true
+      - host: host.openshell.internal
+        port: 11434
+        allow_private: true
+      - host: 127.0.0.1
+        port: 11434
+        allow_private: true
     binaries:
       - path: /usr/local/bin/opencode
       - path: /usr/bin/node
@@ -375,6 +475,8 @@ credentials:
       - path: /usr/local/bin/claude
       - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
       - path: /usr/local/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
       - path: /usr/local/bin/opencode
       - path: /usr/bin/node
       - path: /usr/bin/curl
@@ -410,9 +512,22 @@ credentials:
       - path: /usr/local/bin/claude
       - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
       - path: /usr/local/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
       - path: /usr/local/bin/opencode
       - path: /usr/bin/node
       - path: /usr/bin/git
+      - path: /usr/lib/git-core/git-remote-http
+      - path: /usr/lib/git-core/git-remote-https
+      - path: /usr/libexec/git-core/git-remote-http
+      - path: /usr/libexec/git-core/git-remote-https
       - path: /usr/bin/gh
       - path: /usr/bin/curl
       - path: /usr/bin/python3
+
+mcp_servers:
+  github:
+    transport: http
+    url: https://api.githubcopilot.com/mcp/
+    auth:
+      mode: github_oauth2

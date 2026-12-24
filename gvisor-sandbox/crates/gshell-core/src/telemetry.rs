@@ -8,14 +8,67 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing_core::field::{Field, Visit};
 use tracing_core::span::{Attributes, Id, Record};
 use tracing_core::{Event, Interest, Metadata, Subscriber};
 
+/// OTel severity number for DEBUG log records.
+pub const SEVERITY_DEBUG: u8 = 5;
+/// OTel severity number for INFO log records.
+pub const SEVERITY_INFO: u8 = 9;
+/// OTel severity number for WARN log records.
+pub const SEVERITY_WARN: u8 = 13;
+/// OTel severity number for ERROR log records.
+pub const SEVERITY_ERROR: u8 = 17;
+/// Sentinel severity threshold suppressing all stderr JSON log lines.
+pub const SEVERITY_OFF: u8 = 255;
+
 static GLOBAL_TELEMETRY: OnceLock<Arc<TelemetryState>> = OnceLock::new();
+
+/// Returns `true` when `GSHELL_DEBUG` enables verbose stderr diagnostics (`1` or `true`).
+pub fn env_debug_enabled() -> bool {
+    parse_debug_flag(std::env::var("GSHELL_DEBUG").ok().as_deref())
+}
+
+fn parse_debug_flag(raw: Option<&str>) -> bool {
+    raw.map(|v| {
+        let norm = v.trim().to_ascii_lowercase();
+        norm == "1" || norm == "true"
+    })
+    .unwrap_or(false)
+}
+
+fn resolve_stderr_min_severity_from(
+    default_min: u8,
+    gshell_debug: Option<&str>,
+    rust_log: Option<&str>,
+) -> u8 {
+    if parse_debug_flag(gshell_debug) {
+        return SEVERITY_DEBUG;
+    }
+    if let Some(level) = rust_log.map(|s| s.trim().to_ascii_lowercase()) {
+        return match level.as_str() {
+            "trace" | "debug" => SEVERITY_DEBUG,
+            "info" => SEVERITY_INFO,
+            "warn" | "warning" => SEVERITY_WARN,
+            "error" => SEVERITY_ERROR,
+            "off" => SEVERITY_OFF,
+            _ => default_min,
+        };
+    }
+    default_min
+}
+
+fn resolve_stderr_min_severity(default_min: u8) -> u8 {
+    resolve_stderr_min_severity_from(
+        default_min,
+        std::env::var("GSHELL_DEBUG").ok().as_deref(),
+        std::env::var("RUST_LOG").ok().as_deref(),
+    )
+}
 
 /// Shared telemetry state backing both the `tracing` subscriber and OTLP flushes.
 ///
@@ -24,6 +77,7 @@ static GLOBAL_TELEMETRY: OnceLock<Arc<TelemetryState>> = OnceLock::new();
 pub struct TelemetryState {
     service_name: String,
     otlp_endpoint: Option<String>,
+    stderr_min_severity: AtomicU8,
     next_span_id: AtomicU64,
     egress_allowed: AtomicU64,
     egress_denied: AtomicU64,
@@ -55,11 +109,20 @@ pub struct TelemetryHandle {
 }
 
 impl TelemetryHandle {
-    /// Initializes global structured logging and OTel collection for `service_name`.
+    /// Initializes global structured logging and OTel collection for `service_name`
+    /// with default `INFO` stderr severity (overridable via `GSHELL_DEBUG`/`RUST_LOG`).
     ///
     /// Safe to call multiple times; subsequent calls return a handle bound to
     /// the existing global [`TelemetryState`].
     pub fn init(service_name: &str) -> Self {
+        Self::init_with_stderr_severity(service_name, SEVERITY_INFO)
+    }
+
+    /// Initializes global structured logging and OTel collection for `service_name`
+    /// using `default_min_severity` for stderr output (OTLP capture always records all levels).
+    ///
+    /// `GSHELL_DEBUG=1`/`true` and `RUST_LOG` override `default_min_severity`.
+    pub fn init_with_stderr_severity(service_name: &str, default_min_severity: u8) -> Self {
         let state = GLOBAL_TELEMETRY
             .get_or_init(|| {
                 let endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
@@ -70,9 +133,11 @@ impl TelemetryHandle {
                     .ok()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| service_name.to_string());
+                let min_sev = resolve_stderr_min_severity(default_min_severity);
                 let st = Arc::new(TelemetryState {
                     service_name: svc,
                     otlp_endpoint: endpoint,
+                    stderr_min_severity: AtomicU8::new(min_sev),
                     next_span_id: AtomicU64::new(1),
                     egress_allowed: AtomicU64::new(0),
                     egress_denied: AtomicU64::new(0),
@@ -96,6 +161,15 @@ impl TelemetryHandle {
             })
             .clone();
         Self { state }
+    }
+
+    /// Updates the minimum OTel severity number printed as JSON lines to stderr.
+    ///
+    /// Does not filter OTLP log buffering, which always captures all severities.
+    pub fn set_stderr_min_severity(&self, min_severity: u8) {
+        self.state
+            .stderr_min_severity
+            .store(min_severity, Ordering::Relaxed);
     }
 
     /// Returns the shared telemetry handle if [`init`](Self::init) was called.
@@ -537,24 +611,24 @@ impl Subscriber for GshellSubscriber {
         let meta = event.metadata();
         let level = meta.level().as_str();
         let now_ns = unix_time_ns();
-        let log_line = json!({
-            "ts_ns": now_ns.to_string(),
-            "level": level,
-            "target": meta.target(),
-            "message": visitor.message,
-            "fields": visitor.fields,
-        });
-        let mut stderr = std::io::stderr().lock();
-        let _ = writeln!(stderr, "{log_line}");
-        drop(stderr);
-
         let severity_num = match level {
-            "ERROR" => 17,
-            "WARN" => 13,
-            "INFO" => 9,
-            "DEBUG" => 5,
+            "ERROR" => SEVERITY_ERROR,
+            "WARN" => SEVERITY_WARN,
+            "INFO" => SEVERITY_INFO,
+            "DEBUG" => SEVERITY_DEBUG,
             _ => 1,
         };
+        if severity_num >= self.state.stderr_min_severity.load(Ordering::Relaxed) {
+            let log_line = json!({
+                "ts_ns": now_ns.to_string(),
+                "level": level,
+                "target": meta.target(),
+                "message": visitor.message,
+                "fields": visitor.fields,
+            });
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "{log_line}");
+        }
         let attrs: Vec<Value> = visitor
             .fields
             .into_iter()
@@ -647,5 +721,63 @@ mod tests {
         assert!(received.contains("{\"ok\":1}"));
         // Dead endpoint returns None without panicking.
         assert!(post_otlp_json("http://127.0.0.1:1", "/v1/logs", "{}").is_none());
+    }
+
+    #[test]
+    fn test_resolve_stderr_min_severity_and_setter() {
+        assert_eq!(
+            resolve_stderr_min_severity_from(SEVERITY_ERROR, None, None),
+            SEVERITY_ERROR
+        );
+        assert_eq!(
+            resolve_stderr_min_severity_from(SEVERITY_ERROR, Some("1"), None),
+            SEVERITY_DEBUG
+        );
+        assert_eq!(
+            resolve_stderr_min_severity_from(SEVERITY_ERROR, Some(" true "), Some("error")),
+            SEVERITY_DEBUG
+        );
+        assert_eq!(
+            resolve_stderr_min_severity_from(SEVERITY_ERROR, Some("0"), Some("trace")),
+            SEVERITY_DEBUG
+        );
+        assert_eq!(
+            resolve_stderr_min_severity_from(SEVERITY_ERROR, None, Some("debug")),
+            SEVERITY_DEBUG
+        );
+        assert_eq!(
+            resolve_stderr_min_severity_from(SEVERITY_ERROR, None, Some("info")),
+            SEVERITY_INFO
+        );
+        assert_eq!(
+            resolve_stderr_min_severity_from(SEVERITY_ERROR, None, Some("warning")),
+            SEVERITY_WARN
+        );
+        assert_eq!(
+            resolve_stderr_min_severity_from(SEVERITY_INFO, None, Some("error")),
+            SEVERITY_ERROR
+        );
+        assert_eq!(
+            resolve_stderr_min_severity_from(SEVERITY_INFO, None, Some("off")),
+            SEVERITY_OFF
+        );
+        assert_eq!(
+            resolve_stderr_min_severity_from(SEVERITY_ERROR, None, Some("bogus")),
+            SEVERITY_ERROR
+        );
+
+        let handle = TelemetryHandle::init_with_stderr_severity("gshell-test", SEVERITY_ERROR);
+        let prev = handle.state.stderr_min_severity.load(Ordering::Relaxed);
+        handle.set_stderr_min_severity(SEVERITY_DEBUG);
+        assert_eq!(
+            handle.state.stderr_min_severity.load(Ordering::Relaxed),
+            SEVERITY_DEBUG
+        );
+        handle.set_stderr_min_severity(SEVERITY_OFF);
+        assert_eq!(
+            handle.state.stderr_min_severity.load(Ordering::Relaxed),
+            SEVERITY_OFF
+        );
+        handle.set_stderr_min_severity(prev);
     }
 }

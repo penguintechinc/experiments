@@ -31,7 +31,9 @@ apt:
 
 pip: []
 
-npm: []
+npm:
+  - "@anthropic-ai/claude-code"
+  - "@openai/codex"
 
 binaries: []
 
@@ -44,21 +46,13 @@ host_overlays:
   - name: gshell-safe-fetch-mcp
     target_path: /usr/local/bin/gshell-safe-fetch-mcp
     required: false
+  - name: agy
+    target_path: /usr/local/bin/agy
+    required: false
+  - name: opencode
+    target_path: /usr/local/bin/opencode
+    required: false
 
-agents:
-  claude:
-    npm:
-      - "@anthropic-ai/claude-code"
-  codex:
-    npm:
-      - "@openai/codex"
-  agy:
-    host_overlays:
-      - name: agy
-        target_path: /bin/agy
-        required: false
-  opencode:
-    host_overlays:
-      - name: opencode
-        target_path: /bin/opencode
-        required: false
+# All 4 agents are bundled into the singular rootfs by default.
+# Per-agent staging via `agents:` remains supported for custom overlays.
+agents: {}

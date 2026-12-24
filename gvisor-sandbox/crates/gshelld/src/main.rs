@@ -167,12 +167,14 @@ fn run_healthcheck(socket_path: &PathBuf, telemetry: &TelemetryHandle) -> i32 {
             version,
             pid,
             active_sandboxes,
+            exe_path,
         }) => {
             tracing::info!(
                 socket = %socket_path.display(),
                 %version,
                 pid,
                 active_sandboxes,
+                exe_path = exe_path.as_deref().unwrap_or("unknown"),
                 "gshelld healthcheck ok"
             );
             telemetry.flush_otlp();

@@ -1,5 +1,21 @@
 # gVisor Agent Sandbox (`gshell`) — Changelog
 
+## Unreleased — Optional Safe Docker (Linux, Local Only)
+
+- **Safe Docker module (`mcp/safe-fetch/safe_docker.py`)**: `docker_build`, `docker_run`, `docker_exec`, `docker_logs`, `docker_stop`, and `docker_list` tools in the safe-fetch MCP. Installed as `gshell_safe_docker.py`. Containers run under gVisor (`runsc`) on a rootless engine. The build context is a read-only snapshot of one project root with secret files excluded. Internet access is off unless `internet=true`, which uses an egress proxy (public addresses, ports 80/443). Published ports bind to loopback only.
+- **Setup (`make safe-docker SAFE_DOCKER_ROOT=/abs/path`)**: separate opt-in target, never run by `make setup`. Auto-detects a qualifying rootless docker or nerdctl engine, pins the base images, runs a selftest, and writes `~/.config/gshell/safe-docker.json` only on success. `SAFE_DOCKER_ENGINE`, `SAFE_DOCKER_ARGS=--dry-run`, `make safe-docker-off`, and `make live-test-safe-docker` are also available.
+- **Prerequisite diagnostics**: read-only checks for AppArmor userns restriction (exact rootlesskit path profile), cgroup v2 and controller delegation, and the `containerd-shim-runsc-v1` fetch and PATH. Each failure prints a fix; nothing runs `sudo` or changes system settings.
+- **Tests (`test/test-safe-docker-setup.sh`)**: 47 offline checks with fake engines and fake system files. Added to `make test` and the pre-commit gate (now 10 gates).
+- **Packaging**: `scripts/package-gshell.sh` ships `gshell_safe_docker.py` and `setup-safe-docker.sh`.
+- **Status**: Linux only (Ubuntu 24.04 and 26.04 targets). macOS is planned and stops with "macOS support is coming; not available yet". Not yet run against a real engine.
+
+## Unreleased — Optional Firecrawl Rendering
+
+- **Safe-Fetch MCP (`mcp/safe-fetch/`)**: `safe_fetch` accepts `render: true` to request JavaScript rendering through a self-hosted Firecrawl service. Configured by `GSHELL_SAFE_FETCH_FIRECRAWL_URL` (https unless loopback) and `GSHELL_SAFE_FETCH_FIRECRAWL_API_KEY`. The MCP checks on first render that Firecrawl egresses through the proxy, and returns an error instead of falling back to a plain fetch when Firecrawl is unavailable or fails the check.
+- **Setup (`make firecrawl`)**: separate opt-in target, never run by `make setup`. Deploys Compose project `penguintech-firecrawl` under `${GSHELL_CONFIG_DIR:-~/.config/gshell}/firecrawl/`, with Firecrawl's backend on an internal network without an outbound route and the only published port at `127.0.0.1:18889`.
+- **Docs**: `README.md` and `skills/safe-web-fetch/SKILL.md` describe the Firecrawl path, env vars, and resource needs. Firecrawl (AGPL-3.0) runs as a separate, unmodified service.
+- **Status**: the full Firecrawl container stack has not yet been run end to end.
+
 ## v0.1.0 — Initial gVisor Sandbox & Safe-Fetch MCP Implementation
 
 - **Rust Workspace (`crates/gshell-core`, `gshelld`, `gshell`, `gshell-guest`)**:

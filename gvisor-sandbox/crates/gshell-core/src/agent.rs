@@ -131,6 +131,17 @@ impl AgentKind {
                 .is_ok()
     }
 
+    /// Returns `true` when `rootfs/usr/local/bin/<agent>` exists on disk (file or symlink).
+    ///
+    /// Uses `symlink_metadata()` so guest-absolute npm symlinks count as bundled.
+    pub fn is_bundled_in(self, rootfs: &std::path::Path) -> bool {
+        rootfs
+            .join("usr/local/bin")
+            .join(self.binary_name())
+            .symlink_metadata()
+            .is_ok()
+    }
+
     /// Returns guest binary paths inside the read-only `/opt/gshell-agent` mount.
     pub fn staged_binary_paths(self) -> &'static [&'static str] {
         match self {
@@ -138,7 +149,13 @@ impl AgentKind {
                 "/opt/gshell-agent/bin/claude",
                 "/opt/gshell-agent/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
             ],
-            Self::Codex => &["/opt/gshell-agent/bin/codex"],
+            Self::Codex => &[
+                "/opt/gshell-agent/bin/codex",
+                "/opt/gshell-agent/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+                "/opt/gshell-agent/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex",
+                "/opt/gshell-agent/lib/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+                "/opt/gshell-agent/lib/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex",
+            ],
             Self::Agy => &["/opt/gshell-agent/bin/agy"],
             Self::Opencode => &["/opt/gshell-agent/bin/opencode"],
         }
@@ -151,7 +168,13 @@ impl AgentKind {
                 "/usr/local/bin/claude",
                 "/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
             ],
-            Self::Codex => &["/usr/local/bin/codex"],
+            Self::Codex => &[
+                "/usr/local/bin/codex",
+                "/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+                "/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex",
+                "/usr/local/lib/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+                "/usr/local/lib/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex",
+            ],
             Self::Agy => &["/usr/local/bin/agy"],
             Self::Opencode => &["/usr/local/bin/opencode"],
         }
@@ -220,7 +243,7 @@ impl AgentKind {
             "claude_auth" => self == Self::Claude,
             "codex_openai" => self == Self::Codex,
             "gemini_google" => self == Self::Agy,
-            "opencode_upstream" => self == Self::Opencode,
+            "opencode_upstream" | "opencode_local_llm" => self == Self::Opencode,
             _ => true,
         }
     }
@@ -313,6 +336,18 @@ mod tests {
             Some(AgentKind::Codex)
         );
         assert_eq!(
+            AgentKind::owner_of_binary_path(
+                "/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"
+            ),
+            Some(AgentKind::Codex)
+        );
+        assert_eq!(
+            AgentKind::owner_of_binary_path(
+                "/opt/gshell-agent/lib/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex"
+            ),
+            Some(AgentKind::Codex)
+        );
+        assert_eq!(
             AgentKind::owner_of_binary_path("/bin/agy"),
             Some(AgentKind::Agy)
         );
@@ -335,12 +370,16 @@ mod tests {
         assert!(!AgentKind::Claude.allows_network_rule_key("codex_openai"));
         assert!(!AgentKind::Claude.allows_network_rule_key("gemini_google"));
         assert!(!AgentKind::Claude.allows_network_rule_key("opencode_upstream"));
+        assert!(!AgentKind::Claude.allows_network_rule_key("opencode_local_llm"));
         assert!(AgentKind::Codex.allows_network_rule_key("codex_openai"));
         assert!(!AgentKind::Codex.allows_network_rule_key("opencode_upstream"));
+        assert!(!AgentKind::Codex.allows_network_rule_key("opencode_local_llm"));
         assert!(AgentKind::Agy.allows_network_rule_key("gemini_google"));
         assert!(!AgentKind::Agy.allows_network_rule_key("opencode_upstream"));
+        assert!(!AgentKind::Agy.allows_network_rule_key("opencode_local_llm"));
         assert!(!AgentKind::Opencode.allows_network_rule_key("claude_auth"));
         assert!(AgentKind::Opencode.allows_network_rule_key("opencode_upstream"));
+        assert!(AgentKind::Opencode.allows_network_rule_key("opencode_local_llm"));
         assert!(AgentKind::Opencode.allows_network_rule_key("model_providers"));
 
         assert!(AgentKind::Claude.allows_model_provider_host("api.anthropic.com"));
@@ -375,9 +414,13 @@ mod tests {
 
         let deny = AgentKind::Claude.other_agents_legacy_deny_paths();
         assert!(deny.contains(&"/usr/local/bin/codex".to_string()));
-        assert!(deny.contains(&"/usr/local/bin/agy".to_string()));
-        assert!(deny.contains(&"/usr/local/bin/opencode".to_string()));
         assert!(deny.contains(&"/usr/local/lib/node_modules/@openai/codex".to_string()));
+        assert!(deny.contains(
+            &"/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex".to_string()
+        ));
+        assert!(deny.contains(
+            &"/usr/local/lib/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex".to_string()
+        ));
         assert!(!deny.contains(&"/usr/local/bin/claude".to_string()));
     }
 
@@ -418,5 +461,40 @@ mod tests {
         assert!(AgentKind::Codex.is_staged_in(&base));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_is_bundled_in() {
+        use crate::crypto::generate_capability_token;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let rootfs = std::env::temp_dir().join(format!(
+            "gshell-agent-bundled-{}",
+            generate_capability_token().expect("rand")
+        ));
+        let _ = fs::remove_dir_all(&rootfs);
+
+        // Missing rootfs/bin -> false.
+        assert!(!AgentKind::Claude.is_bundled_in(&rootfs));
+
+        let bin_dir = rootfs.join("usr/local/bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir usr/local/bin");
+        assert!(!AgentKind::Agy.is_bundled_in(&rootfs));
+
+        // Regular binary -> true.
+        fs::write(bin_dir.join("agy"), b"elf").expect("write agy");
+        assert!(AgentKind::Agy.is_bundled_in(&rootfs));
+
+        // Guest-absolute symlink (dangling on host) -> true.
+        symlink(
+            "/usr/local/lib/node_modules/@openai/codex/bin/codex.js",
+            bin_dir.join("codex"),
+        )
+        .expect("create codex symlink");
+        assert!(AgentKind::Codex.is_bundled_in(&rootfs));
+        assert!(!AgentKind::Opencode.is_bundled_in(&rootfs));
+
+        let _ = fs::remove_dir_all(&rootfs);
     }
 }

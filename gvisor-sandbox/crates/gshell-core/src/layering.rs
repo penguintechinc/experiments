@@ -859,6 +859,61 @@ pub fn merge_policy_values(mut base: Value, mut overlay: Value) -> Result<Value,
         }
     }
 
+    if let Some(mcp_val) = ov_obj.remove("mcp_servers") {
+        let mcp_ov = mcp_val
+            .as_object()
+            .ok_or_else(|| "policy overlay mcp_servers must be a mapping".to_string())?;
+        let mcp_entry = base_obj
+            .entry("mcp_servers".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        let mcp_base = as_object_mut(mcp_entry, "policy.mcp_servers")?;
+        for (srv_key, srv_val) in mcp_ov {
+            if srv_val.is_null() {
+                mcp_base.remove(srv_key);
+                continue;
+            }
+            let mut srv_owned = srv_val.clone();
+            let ctx = format!("policy.mcp_servers.{srv_key}");
+            let srv_ov = as_object_mut(&mut srv_owned, &ctx)?;
+            let replace = srv_ov
+                .remove("replace")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if replace || !mcp_base.contains_key(srv_key) {
+                mcp_base.insert(srv_key.clone(), srv_owned);
+                continue;
+            }
+            let add_headers = srv_ov.remove("headers");
+            let add_auth = srv_ov.remove("auth");
+            let dst_entry = mcp_base
+                .entry(srv_key.clone())
+                .or_insert_with(|| Value::Object(Map::new()));
+            let dst_srv = as_object_mut(dst_entry, &ctx)?;
+            if let Some(hdr_val) = add_headers {
+                let hdr_ov = hdr_val
+                    .as_object()
+                    .ok_or_else(|| format!("{ctx}.headers overlay must be a mapping"))?;
+                let dst_hdr_entry = dst_srv
+                    .entry("headers".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                let dst_hdrs = as_object_mut(dst_hdr_entry, &format!("{ctx}.headers"))?;
+                for (k, v) in hdr_ov {
+                    if v.is_null() {
+                        dst_hdrs.remove(k);
+                    } else {
+                        dst_hdrs.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            if let Some(auth_val) = add_auth {
+                merge_shallow_object_field(dst_srv, "auth", auth_val, &ctx)?;
+            }
+            for (k, v) in srv_ov.iter() {
+                dst_srv.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
     for (k, v) in ov_obj.iter() {
         base_obj.insert(k.clone(), v.clone());
     }
@@ -1078,5 +1133,66 @@ network_policies:
             .contains("circular extends"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_merge_policy_mcp_servers_add_override_and_remove() {
+        let base = parse_yaml(
+            r#"
+version: 1
+mcp_servers:
+  github:
+    transport: http
+    url: https://api.githubcopilot.com/mcp/
+    readonly: false
+    headers:
+      X-MCP-Toolsets: repos,issues
+      X-Drop-Me: "1"
+    auth:
+      mode: github_oauth2
+  obsolete:
+    transport: http
+    url: https://old.example.com/mcp
+"#,
+        )
+        .expect("parse base");
+        let ov = parse_yaml(
+            r#"
+mcp_servers:
+  github:
+    readonly: true
+    headers:
+      X-MCP-Toolsets: repos,pull_requests
+      X-Drop-Me: null
+    auth:
+      secret_key: CUSTOM_GH_TOKEN
+  local_api:
+    transport: http
+    url: http://127.0.0.1:8088/mcp
+    allow_private: true
+  obsolete: null
+"#,
+        )
+        .expect("parse overlay");
+        let merged = merge_policy_values(base, ov).expect("merge mcp_servers");
+        assert_eq!(merged["mcp_servers"]["github"]["readonly"], true);
+        assert_eq!(
+            merged["mcp_servers"]["github"]["url"],
+            "https://api.githubcopilot.com/mcp/"
+        );
+        assert_eq!(
+            merged["mcp_servers"]["github"]["headers"],
+            serde_json::json!({"X-MCP-Toolsets": "repos,pull_requests"})
+        );
+        assert_eq!(
+            merged["mcp_servers"]["github"]["auth"]["mode"],
+            "github_oauth2"
+        );
+        assert_eq!(
+            merged["mcp_servers"]["github"]["auth"]["secret_key"],
+            "CUSTOM_GH_TOKEN"
+        );
+        assert_eq!(merged["mcp_servers"]["local_api"]["allow_private"], true);
+        assert!(merged["mcp_servers"].get("obsolete").is_none());
     }
 }

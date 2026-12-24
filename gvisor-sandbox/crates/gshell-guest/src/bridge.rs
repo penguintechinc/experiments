@@ -52,6 +52,44 @@ pub struct BridgeConfig {
     pub sandbox_id: String,
     /// Shared secret read from `GSHELL_HMAC_SECRET`.
     pub hmac_secret: String,
+    /// Emit non-fatal bridge errors and proxy rejection lines to stderr.
+    pub debug: bool,
+}
+
+/// Configuration for the local in-guest MCP loopback bridge.
+#[derive(Debug, Clone)]
+pub struct McpLocalBridgeConfig {
+    /// Local loopback `ip:port` to bind (`127.0.0.1:0`).
+    pub listen_addr: String,
+    /// Upstream host MCP bridge endpoint (`UnixStream` or `TcpStream`).
+    pub upstream: UpstreamTarget,
+    /// Shared secret read from `GSHELL_HMAC_SECRET`.
+    pub hmac_secret: String,
+    /// `GSHELL_ENC_V1` domain purpose (`PURPOSE_MCP` or `PURPOSE_MCP_GATEWAY`).
+    pub purpose: u8,
+    /// Emit non-fatal MCP bridge errors to stderr when `true`.
+    pub debug: bool,
+}
+
+/// Configuration for a policy-scoped in-guest loopback port forwarder.
+///
+/// Binds `listen_addr` inside the sandbox and tunnels raw TCP connections through
+/// the encrypted host egress proxy as HMAC-signed `CONNECT host.gshell.internal:<target_port>`
+/// requests with `/proc` binary attribution.
+#[derive(Debug, Clone)]
+pub struct LocalPortForwardConfig {
+    /// Local loopback `ip:port` to bind inside the sandbox (e.g. `127.0.0.1:62625`).
+    pub listen_addr: String,
+    /// Target host loopback port forwarded to `host.gshell.internal:<target_port>`.
+    pub target_port: u16,
+    /// Upstream host proxy transport (`UnixStream` or `TcpStream`).
+    pub upstream: UpstreamTarget,
+    /// Sandbox identifier injected into `X-GShell-Sandbox`.
+    pub sandbox_id: String,
+    /// Shared secret read from `GSHELL_HMAC_SECRET`.
+    pub hmac_secret: String,
+    /// Emit non-fatal forwarder errors and proxy rejection lines to stderr.
+    pub debug: bool,
 }
 
 /// Handle to a background local `CONNECT` bridge listener thread.
@@ -244,6 +282,264 @@ pub fn run_bridge(config: BridgeConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Binds the MCP loopback bridge and relays raw stdio-framed streams over `GSHELL_ENC_V1`.
+///
+/// Uses `secure_channel::PURPOSE_MCP` so traffic cannot be replayed against the egress proxy.
+pub fn spawn_mcp_bridge(config: McpLocalBridgeConfig) -> Result<BridgeHandle, String> {
+    if config.hmac_secret.is_empty() {
+        return Err("GSHELL_HMAC_SECRET must not be empty".to_string());
+    }
+    let listener = TcpListener::bind(&config.listen_addr)
+        .map_err(|e| format!("failed to bind MCP bridge on {}: {e}", config.listen_addr))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| format!("failed to read MCP bridge local_addr: {e}"))?;
+    let shared = Arc::new(config);
+    let accept_thread = thread::spawn(move || mcp_accept_loop(listener, shared));
+    Ok(BridgeHandle {
+        local_addr,
+        _accept_thread: accept_thread,
+    })
+}
+
+/// Binds a policy-scoped loopback port forwarder and relays raw TCP via signed `CONNECT`.
+///
+/// Every accepted connection undergoes `/proc` binary attribution, `GSHELL_ENC_V1`
+/// encryption, HMAC-SHA256 signing, and host egress policy enforcement.
+pub fn spawn_local_port_forward(config: LocalPortForwardConfig) -> Result<BridgeHandle, String> {
+    if config.sandbox_id.trim().is_empty() {
+        return Err("GSHELL_SANDBOX_ID must not be empty".to_string());
+    }
+    if config.hmac_secret.is_empty() {
+        return Err("GSHELL_HMAC_SECRET must not be empty".to_string());
+    }
+    if config.target_port == 0 {
+        return Err("local forward target_port must be non-zero".to_string());
+    }
+    let listener = TcpListener::bind(&config.listen_addr).map_err(|e| {
+        format!(
+            "failed to bind local forward on {}: {e}",
+            config.listen_addr
+        )
+    })?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| format!("failed to read local forward local_addr: {e}"))?;
+    let shared = Arc::new(config);
+    let accept_thread = thread::spawn(move || local_forward_accept_loop(listener, shared));
+    Ok(BridgeHandle {
+        local_addr,
+        _accept_thread: accept_thread,
+    })
+}
+
+/// Accepts local loopback connections and spawns one thread per forwarded TCP tunnel.
+fn local_forward_accept_loop(listener: TcpListener, config: Arc<LocalPortForwardConfig>) {
+    for conn in listener.incoming() {
+        match conn {
+            Ok(stream) => {
+                let cfg = Arc::clone(&config);
+                thread::spawn(move || {
+                    if let Err(err) = handle_local_forward_client(stream, &cfg) {
+                        if cfg.debug {
+                            eprintln!("gshell-guest local forward error: {err}");
+                        }
+                    }
+                });
+            }
+            Err(err) => {
+                if config.debug {
+                    eprintln!("gshell-guest local forward accept error: {err}");
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+/// Tunnels a raw loopback TCP client through an authenticated host egress `CONNECT` stream.
+fn handle_local_forward_client(
+    mut client: TcpStream,
+    config: &LocalPortForwardConfig,
+) -> Result<(), String> {
+    let _ = client.set_nodelay(true);
+    let peer = client
+        .peer_addr()
+        .map_err(|e| format!("failed reading local forward peer_addr: {e}"))?;
+    let exe_path = proc_ident::identify_peer_binary(peer)
+        .map_err(|err| format!("binary attribution failed for {peer}: {err}"))?;
+    let target = format!("host.gshell.internal:{}", config.target_port);
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let sig_payload = format!(
+        "{}\n{}\n{}\n{}",
+        config.sandbox_id, target, exe_path, timestamp
+    );
+    let signature = hmac_sha256_hex(config.hmac_secret.as_bytes(), sig_payload.as_bytes());
+    let outbound = format!(
+        "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nX-GShell-Sandbox: {}\r\nX-GShell-Binary: {exe_path}\r\nX-GShell-Timestamp: {timestamp}\r\nX-GShell-Signature: {signature}\r\n\r\n",
+        config.sandbox_id
+    );
+
+    match &config.upstream {
+        UpstreamTarget::Uds(path) => {
+            let upstream = UnixStream::connect(path)
+                .map_err(|e| format!("upstream UDS {} failed: {e}", path.display()))?;
+            let up_writer = upstream
+                .try_clone()
+                .map_err(|e| format!("clone upstream uds failed: {e}"))?;
+            let (mut up_rd, mut up_wr) = secure_channel::client_handshake(
+                upstream,
+                up_writer,
+                &config.hmac_secret,
+                secure_channel::PURPOSE_EGRESS,
+            )
+            .map_err(|e| {
+                format!(
+                    "upstream UDS {} secure handshake failed: {e}",
+                    path.display()
+                )
+            })?;
+            up_wr
+                .write_all(outbound.as_bytes())
+                .and_then(|_| up_wr.flush())
+                .map_err(|e| format!("failed writing CONNECT head to upstream UDS: {e}"))?;
+            let (resp_head, resp_trailing) = read_upstream_http_head(&mut up_rd)
+                .map_err(|e| format!("failed reading CONNECT response from upstream UDS: {e}"))?;
+            let (status_code, status_line, reason) = parse_http_response_meta(&resp_head);
+            if status_code != 200 {
+                if config.debug {
+                    eprintln!(
+                        "gshell-guest: local forward rejected CONNECT {target} ({status_line}, reason={}, binary={exe_path})",
+                        reason.as_deref().unwrap_or("unknown")
+                    );
+                }
+                let _ = client.shutdown(Shutdown::Both);
+                let _ = up_wr.finish();
+                let _ = up_wr.inner_mut().shutdown(Shutdown::Write);
+                return Ok(());
+            }
+            if !resp_trailing.is_empty() {
+                client
+                    .write_all(&resp_trailing)
+                    .and_then(|_| client.flush())
+                    .map_err(|e| format!("failed writing trailing bytes to client: {e}"))?;
+            }
+            relay_uds_bidirectional(client, up_rd, up_wr)
+        }
+        UpstreamTarget::Tcp(addr) => {
+            let upstream =
+                TcpStream::connect(addr).map_err(|e| format!("upstream TCP {addr} failed: {e}"))?;
+            let _ = upstream.set_nodelay(true);
+            let up_writer = upstream
+                .try_clone()
+                .map_err(|e| format!("clone upstream tcp failed: {e}"))?;
+            let (mut up_rd, mut up_wr) = secure_channel::client_handshake(
+                upstream,
+                up_writer,
+                &config.hmac_secret,
+                secure_channel::PURPOSE_EGRESS,
+            )
+            .map_err(|e| format!("upstream TCP {addr} secure handshake failed: {e}"))?;
+            up_wr
+                .write_all(outbound.as_bytes())
+                .and_then(|_| up_wr.flush())
+                .map_err(|e| format!("failed writing CONNECT head to upstream TCP: {e}"))?;
+            let (resp_head, resp_trailing) = read_upstream_http_head(&mut up_rd)
+                .map_err(|e| format!("failed reading CONNECT response from upstream TCP: {e}"))?;
+            let (status_code, status_line, reason) = parse_http_response_meta(&resp_head);
+            if status_code != 200 {
+                if config.debug {
+                    eprintln!(
+                        "gshell-guest: local forward rejected CONNECT {target} ({status_line}, reason={}, binary={exe_path})",
+                        reason.as_deref().unwrap_or("unknown")
+                    );
+                }
+                let _ = client.shutdown(Shutdown::Both);
+                let _ = up_wr.finish();
+                let _ = up_wr.inner_mut().shutdown(Shutdown::Write);
+                return Ok(());
+            }
+            if !resp_trailing.is_empty() {
+                client
+                    .write_all(&resp_trailing)
+                    .and_then(|_| client.flush())
+                    .map_err(|e| format!("failed writing trailing bytes to client: {e}"))?;
+            }
+            relay_tcp_bidirectional(client, up_rd, up_wr)
+        }
+    }
+}
+
+/// Accepts local MCP loopback connections and relays each through an encrypted upstream channel.
+fn mcp_accept_loop(listener: TcpListener, config: Arc<McpLocalBridgeConfig>) {
+    for conn in listener.incoming() {
+        match conn {
+            Ok(stream) => {
+                let cfg = Arc::clone(&config);
+                thread::spawn(move || {
+                    if let Err(err) = handle_mcp_client(stream, &cfg) {
+                        if cfg.debug {
+                            eprintln!("gshell-guest MCP bridge error: {err}");
+                        }
+                    }
+                });
+            }
+            Err(err) => {
+                if config.debug {
+                    eprintln!("gshell-guest MCP bridge accept error: {err}");
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+/// Bridges a single loopback MCP client stream to the encrypted host MCP UDS/TCP upstream.
+fn handle_mcp_client(client: TcpStream, config: &McpLocalBridgeConfig) -> Result<(), String> {
+    let _ = client.set_nodelay(true);
+    match &config.upstream {
+        UpstreamTarget::Uds(path) => {
+            let upstream = UnixStream::connect(path)
+                .map_err(|e| format!("upstream MCP UDS {} failed: {e}", path.display()))?;
+            let up_writer = upstream
+                .try_clone()
+                .map_err(|e| format!("clone upstream MCP uds failed: {e}"))?;
+            let (up_rd, up_wr) = secure_channel::client_handshake(
+                upstream,
+                up_writer,
+                &config.hmac_secret,
+                config.purpose,
+            )
+            .map_err(|e| {
+                format!(
+                    "upstream MCP UDS {} secure handshake failed: {e}",
+                    path.display()
+                )
+            })?;
+            relay_uds_bidirectional(client, up_rd, up_wr)
+        }
+        UpstreamTarget::Tcp(addr) => {
+            let upstream = TcpStream::connect(addr)
+                .map_err(|e| format!("upstream MCP TCP {addr} failed: {e}"))?;
+            let _ = upstream.set_nodelay(true);
+            let up_writer = upstream
+                .try_clone()
+                .map_err(|e| format!("clone upstream MCP tcp failed: {e}"))?;
+            let (up_rd, up_wr) = secure_channel::client_handshake(
+                upstream,
+                up_writer,
+                &config.hmac_secret,
+                config.purpose,
+            )
+            .map_err(|e| format!("upstream MCP TCP {addr} secure handshake failed: {e}"))?;
+            relay_tcp_bidirectional(client, up_rd, up_wr)
+        }
+    }
+}
+
 /// Accepts incoming loopback proxy connections and spawns one thread per tunnel.
 ///
 /// Logs accept errors to stderr and continues serving remaining clients.
@@ -254,12 +550,16 @@ fn accept_loop(listener: TcpListener, config: Arc<BridgeConfig>) {
                 let cfg = Arc::clone(&config);
                 thread::spawn(move || {
                     if let Err(err) = handle_client(stream, &cfg) {
-                        eprintln!("gshell-guest bridge connection error: {err}");
+                        if cfg.debug {
+                            eprintln!("gshell-guest bridge connection error: {err}");
+                        }
                     }
                 });
             }
             Err(err) => {
-                eprintln!("gshell-guest bridge accept error: {err}");
+                if config.debug {
+                    eprintln!("gshell-guest bridge accept error: {err}");
+                }
                 thread::sleep(Duration::from_millis(50));
             }
         }
@@ -376,7 +676,7 @@ fn handle_client(mut client: TcpStream, config: &BridgeConfig) -> Result<(), Str
             let up_writer = upstream
                 .try_clone()
                 .map_err(|e| format!("clone upstream uds failed: {e}"))?;
-            let (up_rd, mut up_wr) = match secure_channel::client_handshake(
+            let (mut up_rd, mut up_wr) = match secure_channel::client_handshake(
                 upstream,
                 up_writer,
                 &config.hmac_secret,
@@ -400,6 +700,26 @@ fn handle_client(mut client: TcpStream, config: &BridgeConfig) -> Result<(), Str
                 .and_then(|_| up_wr.write_all(&trailing))
                 .and_then(|_| up_wr.flush())
                 .map_err(|e| format!("failed writing CONNECT head to upstream UDS: {e}"))?;
+            let (resp_head, resp_trailing) = read_upstream_http_head(&mut up_rd)
+                .map_err(|e| format!("failed reading CONNECT response from upstream UDS: {e}"))?;
+            client
+                .write_all(&resp_head)
+                .and_then(|_| client.write_all(&resp_trailing))
+                .and_then(|_| client.flush())
+                .map_err(|e| format!("failed forwarding CONNECT response to client: {e}"))?;
+            let (status_code, status_line, reason) = parse_http_response_meta(&resp_head);
+            if status_code != 200 {
+                if config.debug {
+                    eprintln!(
+                        "gshell-guest: proxy rejected CONNECT {validated_target} ({status_line}, reason={}, binary={exe_path})",
+                        reason.as_deref().unwrap_or("unknown")
+                    );
+                }
+                let _ = client.shutdown(Shutdown::Both);
+                let _ = up_wr.finish();
+                let _ = up_wr.inner_mut().shutdown(Shutdown::Write);
+                return Ok(());
+            }
             relay_uds_bidirectional(client, up_rd, up_wr)
         }
         UpstreamTarget::Tcp(addr) => {
@@ -417,7 +737,7 @@ fn handle_client(mut client: TcpStream, config: &BridgeConfig) -> Result<(), Str
             let up_writer = upstream
                 .try_clone()
                 .map_err(|e| format!("clone upstream tcp failed: {e}"))?;
-            let (up_rd, mut up_wr) = match secure_channel::client_handshake(
+            let (mut up_rd, mut up_wr) = match secure_channel::client_handshake(
                 upstream,
                 up_writer,
                 &config.hmac_secret,
@@ -440,6 +760,26 @@ fn handle_client(mut client: TcpStream, config: &BridgeConfig) -> Result<(), Str
                 .and_then(|_| up_wr.write_all(&trailing))
                 .and_then(|_| up_wr.flush())
                 .map_err(|e| format!("failed writing CONNECT head to upstream TCP: {e}"))?;
+            let (resp_head, resp_trailing) = read_upstream_http_head(&mut up_rd)
+                .map_err(|e| format!("failed reading CONNECT response from upstream TCP: {e}"))?;
+            client
+                .write_all(&resp_head)
+                .and_then(|_| client.write_all(&resp_trailing))
+                .and_then(|_| client.flush())
+                .map_err(|e| format!("failed forwarding CONNECT response to client: {e}"))?;
+            let (status_code, status_line, reason) = parse_http_response_meta(&resp_head);
+            if status_code != 200 {
+                if config.debug {
+                    eprintln!(
+                        "gshell-guest: proxy rejected CONNECT {validated_target} ({status_line}, reason={}, binary={exe_path})",
+                        reason.as_deref().unwrap_or("unknown")
+                    );
+                }
+                let _ = client.shutdown(Shutdown::Both);
+                let _ = up_wr.finish();
+                let _ = up_wr.inner_mut().shutdown(Shutdown::Write);
+                return Ok(());
+            }
             relay_tcp_bidirectional(client, up_rd, up_wr)
         }
     }
@@ -519,6 +859,69 @@ fn write_http_error(stream: &mut TcpStream, status: &str, body: &str) -> io::Res
     stream.flush()
 }
 
+/// Reads an upstream HTTP response head up to `\r\n\r\n` (capped at 16 KiB).
+///
+/// Returns `(raw_head_including_crlfcrlf, trailing_bytes)` so responses can be
+/// inspected for status/reason and forwarded verbatim to the local client.
+fn read_upstream_http_head<R: Read>(upstream: &mut R) -> Result<(Vec<u8>, Vec<u8>), String> {
+    const MAX_RESP_HEAD_BYTES: usize = 16 * 1024;
+    let mut buf = Vec::with_capacity(512);
+    let mut byte = [0u8; 1];
+    loop {
+        if let Some(pos) = find_header_end(&buf) {
+            let head_end = pos + 4;
+            let raw_head = buf[..head_end].to_vec();
+            let trailing = buf[head_end..].to_vec();
+            return Ok((raw_head, trailing));
+        }
+        if buf.len() >= MAX_RESP_HEAD_BYTES {
+            return Err("upstream HTTP response headers exceeded 16 KiB".to_string());
+        }
+        let n = upstream
+            .read(&mut byte)
+            .map_err(|e| format!("failed reading upstream HTTP response: {e}"))?;
+        if n == 0 {
+            return Err("unexpected EOF before end of upstream HTTP headers".to_string());
+        }
+        buf.push(byte[0]);
+    }
+}
+
+/// Parses `(status_code, status_line, x_gshell_reason)` from a raw HTTP response head.
+fn parse_http_response_meta(raw_head: &[u8]) -> (u16, String, Option<String>) {
+    let text = String::from_utf8_lossy(raw_head);
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next().unwrap_or("").trim().to_string();
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let mut reason = None;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("x-gshell-reason") {
+                let val = v.trim();
+                if !val.is_empty() {
+                    reason = Some(val.to_string());
+                }
+            }
+        }
+    }
+    (status_code, status_line, reason)
+}
+
+/// Returns `true` for expected peer disconnect errors during tunnel teardown.
+fn is_benign_close_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
+    )
+}
+
 /// Relays bytes bidirectionally between a client `TcpStream` and encrypted TCP upstream.
 ///
 /// Emits an authenticated EOF frame upstream via `SecureWriter::finish` and
@@ -542,8 +945,18 @@ fn relay_tcp_bidirectional(
     let c2u_res = c2u
         .join()
         .map_err(|_| "client->upstream relay thread panicked".to_string())?;
-    u2c.map_err(|e| format!("upstream->client relay error: {e}"))?;
-    c2u_res.map_err(|e| format!("client->upstream relay error: {e}"))?;
+    let u2c_ok = u2c.is_ok();
+    let c2u_ok = c2u_res.is_ok();
+    if let Err(e) = u2c {
+        if !(c2u_ok && is_benign_close_error(&e)) {
+            return Err(format!("upstream->client relay error: {e}"));
+        }
+    }
+    if let Err(e) = c2u_res {
+        if !(u2c_ok && is_benign_close_error(&e)) {
+            return Err(format!("client->upstream relay error: {e}"));
+        }
+    }
     Ok(())
 }
 
@@ -570,8 +983,18 @@ fn relay_uds_bidirectional(
     let c2u_res = c2u
         .join()
         .map_err(|_| "client->upstream UDS relay thread panicked".to_string())?;
-    u2c.map_err(|e| format!("upstream UDS->client relay error: {e}"))?;
-    c2u_res.map_err(|e| format!("client->upstream UDS relay error: {e}"))?;
+    let u2c_ok = u2c.is_ok();
+    let c2u_ok = c2u_res.is_ok();
+    if let Err(e) = u2c {
+        if !(c2u_ok && is_benign_close_error(&e)) {
+            return Err(format!("upstream UDS->client relay error: {e}"));
+        }
+    }
+    if let Err(e) = c2u_res {
+        if !(u2c_ok && is_benign_close_error(&e)) {
+            return Err(format!("client->upstream UDS relay error: {e}"));
+        }
+    }
     Ok(())
 }
 
@@ -628,6 +1051,7 @@ mod tests {
             upstream: UpstreamTarget::Tcp(upstream_addr.to_string()),
             sandbox_id: "gs-test123".to_string(),
             hmac_secret: secret,
+            debug: false,
         })
         .expect("spawn bridge");
         let bridge_addr = bridge.local_addr();
@@ -731,6 +1155,7 @@ mod tests {
             upstream: UpstreamTarget::Uds(sock_path.clone()),
             sandbox_id: "gs-uds".to_string(),
             hmac_secret: "uds-secret".to_string(),
+            debug: false,
         })
         .expect("spawn uds bridge");
 
@@ -775,6 +1200,7 @@ mod tests {
             upstream: UpstreamTarget::Tcp(upstream_addr.to_string()),
             sandbox_id: "gs-badpsk".to_string(),
             hmac_secret: "client-secret".to_string(),
+            debug: false,
         })
         .expect("spawn bridge");
 
@@ -797,6 +1223,208 @@ mod tests {
         let mut resp = String::new();
         client.read_to_string(&mut resp).expect("read 502");
         assert!(resp.starts_with("HTTP/1.1 502"), "got: {resp}");
+        srv.join().expect("join srv");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_bridge_forwards_403_cleanly_without_relay_error() {
+        let sock_path =
+            std::env::temp_dir().join(format!("gshell-guest-403-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let uds_listener = UnixListener::bind(&sock_path).expect("bind uds");
+
+        let srv = thread::spawn(move || {
+            let (sock, _) = uds_listener.accept().expect("accept uds");
+            let sock_wr = sock.try_clone().expect("clone uds");
+            let (mut s_rd, mut s_wr) = secure_channel::server_handshake(
+                sock,
+                sock_wr,
+                "deny-secret",
+                secure_channel::PURPOSE_EGRESS,
+            )
+            .expect("uds server handshake");
+            let mut buf = [0u8; 2048];
+            let _ = s_rd.read(&mut buf).expect("read CONNECT");
+            let deny = b"HTTP/1.1 403 Forbidden\r\nX-GShell-Reason: binary_not_allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            s_wr.write_all(deny).expect("write 403");
+            s_wr.finish().expect("finish 403");
+        });
+
+        let bridge = TcpListener::bind("127.0.0.1:0").expect("bind bridge");
+        let bridge_addr = bridge.local_addr().expect("bridge addr");
+        let cfg = BridgeConfig {
+            listen_addr: bridge_addr.to_string(),
+            upstream: UpstreamTarget::Uds(sock_path.clone()),
+            sandbox_id: "gs-403".to_string(),
+            hmac_secret: "deny-secret".to_string(),
+            debug: false,
+        };
+        let handle_thread = thread::spawn(move || {
+            let (client_sock, _) = bridge.accept().expect("accept client");
+            handle_client(client_sock, &cfg)
+        });
+
+        let mut client = TcpStream::connect(bridge_addr).expect("connect");
+        client
+            .write_all(
+                b"CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n",
+            )
+            .expect("write CONNECT");
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).expect("read 403");
+        drop(client);
+
+        let res = handle_thread.join().expect("join handle_client");
+        assert!(res.is_ok(), "403 must return cleanly: {res:?}");
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "got: {resp}");
+        assert!(
+            resp.contains("X-GShell-Reason: binary_not_allowed"),
+            "got: {resp}"
+        );
+
+        srv.join().expect("join srv");
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_mcp_bridge_roundtrip_over_uds() {
+        let sock_path =
+            std::env::temp_dir().join(format!("gshell-guest-mcp-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let uds_listener = UnixListener::bind(&sock_path).expect("bind mcp uds");
+
+        let bridge = spawn_mcp_bridge(McpLocalBridgeConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            upstream: UpstreamTarget::Uds(sock_path.clone()),
+            hmac_secret: "mcp-secret".to_string(),
+            purpose: secure_channel::PURPOSE_MCP,
+            debug: false,
+        })
+        .expect("spawn mcp bridge");
+
+        let srv = thread::spawn(move || {
+            let (sock, _) = uds_listener.accept().expect("accept mcp uds");
+            let sock_wr = sock.try_clone().expect("clone mcp uds");
+            let (mut s_rd, mut s_wr) = secure_channel::server_handshake(
+                sock,
+                sock_wr,
+                "mcp-secret",
+                secure_channel::PURPOSE_MCP,
+            )
+            .expect("mcp server handshake");
+            let mut buf = [0u8; 256];
+            let n = s_rd.read(&mut buf).expect("read req");
+            assert_eq!(&buf[..n], b"{\"method\":\"initialize\"}\n");
+            s_wr.write_all(b"{\"ok\":true}\n").expect("write resp");
+            s_wr.finish().expect("finish resp");
+        });
+
+        let mut client = TcpStream::connect(bridge.local_addr()).expect("connect mcp bridge");
+        client
+            .write_all(b"{\"method\":\"initialize\"}\n")
+            .expect("write client req");
+        client.flush().expect("flush client req");
+        client.shutdown(Shutdown::Write).expect("shutdown write");
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).expect("read client resp");
+        assert_eq!(resp, "{\"ok\":true}\n");
+        srv.join().expect("join mcp srv");
+
+        // Wrong PSK must fail handshake cleanly without returning server data.
+        let bad_listener = UnixListener::bind(
+            std::env::temp_dir().join(format!("gshell-guest-mcp-bad-{}.sock", std::process::id())),
+        )
+        .expect("bind bad uds");
+        let bad_sock =
+            std::env::temp_dir().join(format!("gshell-guest-mcp-bad-{}.sock", std::process::id()));
+        let bad_bridge = spawn_mcp_bridge(McpLocalBridgeConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            upstream: UpstreamTarget::Uds(bad_sock.clone()),
+            hmac_secret: "wrong-mcp-secret".to_string(),
+            purpose: secure_channel::PURPOSE_MCP,
+            debug: false,
+        })
+        .expect("spawn bad mcp bridge");
+        let bad_srv = thread::spawn(move || {
+            let (sock, _) = bad_listener.accept().expect("accept bad uds");
+            let sock_wr = sock.try_clone().expect("clone bad uds");
+            assert!(secure_channel::server_handshake(
+                sock,
+                sock_wr,
+                "right-mcp-secret",
+                secure_channel::PURPOSE_MCP,
+            )
+            .is_err());
+        });
+        let mut bad_client = TcpStream::connect(bad_bridge.local_addr()).expect("connect bad");
+        let _ = bad_client.write_all(b"hello\n");
+        let _ = bad_client.shutdown(Shutdown::Write);
+        let mut bad_resp = String::new();
+        let _ = bad_client.read_to_string(&mut bad_resp);
+        assert!(bad_resp.is_empty(), "got unexpected data: {bad_resp:?}");
+        bad_srv.join().expect("join bad srv");
+
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_file(&bad_sock);
+    }
+
+    #[test]
+    fn test_local_port_forward_signs_connect_and_relays() {
+        let upstream = TcpListener::bind("127.0.0.1:0").expect("bind mock proxy");
+        let up_addr = upstream.local_addr().expect("up addr").to_string();
+        let fwd = spawn_local_port_forward(LocalPortForwardConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            target_port: 62625,
+            upstream: UpstreamTarget::Tcp(up_addr),
+            sandbox_id: "sb-fwd-1".to_string(),
+            hmac_secret: "fwd-secret".to_string(),
+            debug: false,
+        })
+        .expect("spawn local forward");
+
+        let srv = thread::spawn(move || {
+            let (sock, _) = upstream.accept().expect("accept upstream");
+            let sock_wr = sock.try_clone().expect("clone upstream");
+            let (mut s_rd, mut s_wr) = secure_channel::server_handshake(
+                sock,
+                sock_wr,
+                "fwd-secret",
+                secure_channel::PURPOSE_EGRESS,
+            )
+            .expect("server handshake");
+            let mut req_buf = [0u8; 2048];
+            let n = s_rd.read(&mut req_buf).expect("read CONNECT");
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            assert!(
+                req.starts_with("CONNECT host.gshell.internal:62625 HTTP/1.1\r\n"),
+                "unexpected CONNECT line: {req:?}"
+            );
+            assert!(req.contains("X-GShell-Sandbox: sb-fwd-1\r\n"));
+            assert!(req.contains("X-GShell-Binary: /"));
+            assert!(req.contains("X-GShell-Signature: "));
+            s_wr.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .expect("write 200");
+            s_wr.flush().expect("flush 200");
+
+            let mut body = [0u8; 128];
+            let bn = s_rd.read(&mut body).expect("read tunneled body");
+            assert_eq!(&body[..bn], b"GET /v1/models HTTP/1.1\r\n\r\n");
+            s_wr.write_all(b"HTTP/1.1 200 OK\r\n\r\n{}")
+                .expect("write tunneled resp");
+            s_wr.finish().expect("finish");
+        });
+
+        let mut client = TcpStream::connect(fwd.local_addr()).expect("connect forward");
+        client
+            .write_all(b"GET /v1/models HTTP/1.1\r\n\r\n")
+            .expect("write req");
+        client.flush().expect("flush req");
+        client.shutdown(Shutdown::Write).expect("shutdown write");
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).expect("read resp");
+        assert_eq!(resp, "HTTP/1.1 200 OK\r\n\r\n{}");
         srv.join().expect("join srv");
     }
 }

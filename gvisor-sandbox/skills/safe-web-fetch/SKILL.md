@@ -31,6 +31,16 @@ description: Use the host-side Safe Read-Only Web Fetch MCP server (`safe_fetch`
 - `GSHELL_SAFE_FETCH_SKIP_REPUTATION=1` (disable DNSBL/DoH/URLhaus for air-gapped tests)
 - `GSHELL_SAFE_FETCH_URLHAUS` / `GSHELL_SAFE_FETCH_CLOUDFLARE_DNS` (`1` default, `0` to disable)
 - `GSHELL_SANDBOX=1` (defaults SearXNG URL to `http://host.gshell.internal:18888`)
+- `GSHELL_SAFE_FETCH_FIRECRAWL_URL` (must be `https` unless loopback, e.g. `http://127.0.0.1:18889`) and `GSHELL_SAFE_FETCH_FIRECRAWL_API_KEY` (used only by `render: true`)
+
+## Rendering with Firecrawl (`render: true`)
+
+- `safe_fetch` with `render: true` requests JavaScript rendering through the opt-in self-hosted Firecrawl service. The option is hidden from agents unless `GSHELL_SAFE_FETCH_FIRECRAWL_URL` is set. Omitting `render` keeps the plain fetch path unchanged.
+- Request path: agent -> `safe_fetch` MCP -> Firecrawl -> egress proxy -> internet. Firecrawl's backend has no direct route out; only the egress proxy does.
+- Enable with `make firecrawl` (separate opt-in step, never part of `make setup`), then export `GSHELL_SAFE_FETCH_FIRECRAWL_URL=http://127.0.0.1:18889` in the environment that launches the MCP.
+- On the first render, the MCP verifies that Firecrawl egresses through the proxy and refuses otherwise. Firecrawl's hosted cloud is not supported.
+- No silent fallback: if Firecrawl is unavailable or fails the check, `render: true` returns an error instead of a plain fetch.
+- The full container stack has not yet been run end to end.
 
 ## Host Installation
 

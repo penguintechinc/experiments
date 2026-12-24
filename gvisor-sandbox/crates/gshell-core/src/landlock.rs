@@ -107,6 +107,9 @@ impl LandlockPlan {
         if let Some(ref bin_dir) = input.runtime_bin_dir {
             insert_rule(&mut map, bin_dir.clone(), true);
         }
+        if let Some(ref host_shim) = input.guest_shim_host {
+            insert_rule(&mut map, host_shim.clone(), true);
+        }
         insert_rule(&mut map, input.rootfs_dir.clone(), true);
 
         insert_rule(&mut map, input.bundle_dir.clone(), false);
@@ -128,6 +131,15 @@ impl LandlockPlan {
         }
         if let Some(ref uds) = input.egress_uds_host {
             insert_rule(&mut map, uds.clone(), false);
+        }
+        if let Some(ref mcp_uds) = input.mcp_uds_host {
+            insert_rule(&mut map, mcp_uds.clone(), false);
+        }
+        if let Some(ref gw_uds) = input.mcp_gateway_uds_host {
+            insert_rule(&mut map, gw_uds.clone(), false);
+        }
+        if let Some(ref gs_uds) = input.git_sign_uds_host {
+            insert_rule(&mut map, gs_uds.clone(), false);
         }
         if let Some(bus) = systemd_bus_path {
             insert_rule(&mut map, bus.to_path_buf(), false);
@@ -528,6 +540,12 @@ mod tests {
             ],
             egress_uds_host: Some(base.join("egress.sock")),
             macos_proxy_addr: None,
+            mcp_uds_host: Some(base.join("mcp.sock")),
+            macos_mcp_addr: None,
+            mcp_gateway_uds_host: Some(base.join("mcp-gateway.sock")),
+            macos_mcp_gateway_addr: None,
+            git_sign_uds_host: Some(base.join("git-sign.sock")),
+            macos_git_sign_addr: None,
             guest_proxy_port: 3128,
             hmac_secret: "secret".to_string(),
             extra_deny_paths: Vec::new(),
@@ -535,6 +553,10 @@ mod tests {
             host_home_dir: None,
             systemd_bus_path: Some(base.join("bus")),
             active_agent: None,
+            host_rootfs_mode: false,
+            guest_shim_host: None,
+            terminal: false,
+            console_size: None,
         }
     }
 
@@ -599,6 +621,7 @@ mod tests {
         assert_eq!(find(base.join("runtime-bin")), Some(true));
         assert_eq!(find(base.join("bundle")), Some(false));
         assert_eq!(find(base.join("egress.sock")), Some(false));
+        assert_eq!(find(base.join("mcp.sock")), Some(false));
         assert_eq!(find(base.join("bus")), Some(false));
         assert_eq!(find(base.join("rw-mount")), Some(false));
         assert_eq!(find(base.join("ro-mount")), Some(false));
@@ -763,14 +786,83 @@ mod tests {
         fs::write(ro_dir.join("ok.txt"), b"readable").expect("write ro");
         fs::write(secret_dir.join("secret.txt"), b"hidden").expect("write secret");
 
-        // Probe whether unprivileged CLONE_NEWUSER is available in this test environment.
+        // Write uid/gid map helper lines before fork so both the probe child and
+        // pre_exec closure avoid heap allocations.
         let uid = unsafe { libc::geteuid() };
         let gid = unsafe { libc::getegid() };
+        let uid_map = format!("0 {uid} 1\n");
+        let gid_map = format!("0 {gid} 1\n");
+        let uid_bytes = uid_map.into_bytes();
+        let gid_bytes = gid_map.into_bytes();
+
+        // Probe the full userns + uid/gid map + mountns capability chain required by
+        // the test; Ubuntu 24.04 AppArmor unprivileged_userns allows CLONE_NEWUSER
+        // itself to succeed while denying subsequent capabilities with EPERM.
         let can_userns = {
             let pid = unsafe { libc::fork() };
             if pid == 0 {
-                let rc = unsafe { libc::unshare(libc::CLONE_NEWUSER) };
-                unsafe { libc::_exit(if rc == 0 { 0 } else { 1 }) };
+                let mut ok = unsafe { libc::unshare(libc::CLONE_NEWUSER) } == 0;
+                if ok {
+                    let sg = unsafe {
+                        libc::open(
+                            b"/proc/self/setgroups\0".as_ptr().cast::<libc::c_char>(),
+                            libc::O_WRONLY | libc::O_CLOEXEC,
+                        )
+                    };
+                    if sg >= 0 {
+                        let _ =
+                            unsafe { libc::write(sg, b"deny".as_ptr().cast::<libc::c_void>(), 4) };
+                        let _ = unsafe { libc::close(sg) };
+                    }
+                    let uf = unsafe {
+                        libc::open(
+                            b"/proc/self/uid_map\0".as_ptr().cast::<libc::c_char>(),
+                            libc::O_WRONLY | libc::O_CLOEXEC,
+                        )
+                    };
+                    if uf < 0 {
+                        ok = false;
+                    } else {
+                        let uw = unsafe {
+                            libc::write(
+                                uf,
+                                uid_bytes.as_ptr().cast::<libc::c_void>(),
+                                uid_bytes.len(),
+                            )
+                        };
+                        let _ = unsafe { libc::close(uf) };
+                        if uw != uid_bytes.len() as isize {
+                            ok = false;
+                        }
+                    }
+                }
+                if ok {
+                    let gf = unsafe {
+                        libc::open(
+                            b"/proc/self/gid_map\0".as_ptr().cast::<libc::c_char>(),
+                            libc::O_WRONLY | libc::O_CLOEXEC,
+                        )
+                    };
+                    if gf < 0 {
+                        ok = false;
+                    } else {
+                        let gw = unsafe {
+                            libc::write(
+                                gf,
+                                gid_bytes.as_ptr().cast::<libc::c_void>(),
+                                gid_bytes.len(),
+                            )
+                        };
+                        let _ = unsafe { libc::close(gf) };
+                        if gw != gid_bytes.len() as isize {
+                            ok = false;
+                        }
+                    }
+                }
+                if ok {
+                    ok = unsafe { libc::unshare(libc::CLONE_NEWNS) } == 0;
+                }
+                unsafe { libc::_exit(if ok { 0 } else { 1 }) };
             } else if pid > 0 {
                 let mut st: libc::c_int = 0;
                 unsafe {
@@ -824,12 +916,6 @@ mod tests {
             panic!("expected Ready ruleset when Landlock ABI is present");
         };
         let ll_fd = ruleset.raw_fd();
-
-        // Write uid/gid map helper lines using stack buffers for pre_exec safety.
-        let uid_map = format!("0 {uid} 1\n");
-        let gid_map = format!("0 {gid} 1\n");
-        let uid_bytes = uid_map.into_bytes();
-        let gid_bytes = gid_map.into_bytes();
 
         let script = format!(
             "grep -q '^NoNewPrivs:\t0$' /proc/self/status \

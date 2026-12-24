@@ -12,6 +12,7 @@ use crate::peer_cred::{
 use crate::proxy::AuditEvent;
 use crate::secure_channel::{client_handshake, ChannelPurpose};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -96,6 +97,90 @@ pub fn load_control_auth_token(sock_path: &Path) -> Result<String, String> {
     read_secret_file_0600(&default_control_key_path(sock_path))
 }
 
+/// Maximum byte length of one Orca label value. Longer values are rejected, never truncated.
+pub const MAX_ORCA_LABEL_BYTES: usize = 1024;
+
+/// Returns `true` when `value` is a usable Orca label: non-empty, at most
+/// [`MAX_ORCA_LABEL_BYTES`] bytes, and free of control characters.
+pub fn is_valid_orca_label(value: &str) -> bool {
+    !value.is_empty() && value.len() <= MAX_ORCA_LABEL_BYTES && !value.chars().any(char::is_control)
+}
+
+/// Orca correlation labels attached to a sandbox registration.
+///
+/// Labels are display and correlation hints only. They must never feed policy,
+/// authentication, or any authorization decision.
+///
+/// A missing `orca` field (or `None`) means the sandbox was not launched by Orca.
+/// `Some` with `pane_key == None` means an Orca launch without a terminal pane,
+/// such as a native chat session.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OrcaLabels {
+    /// Orca terminal pane key from `ORCA_PANE_KEY`.
+    #[serde(default)]
+    pub pane_key: Option<String>,
+    /// Orca workspace identifier from `ORCA_WORKSPACE_ID`.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    /// Orca worktree identifier from `ORCA_WORKTREE_ID`.
+    #[serde(default)]
+    pub worktree_id: Option<String>,
+    /// Orca tab identifier from `ORCA_TAB_ID`.
+    #[serde(default)]
+    pub tab_id: Option<String>,
+}
+
+impl OrcaLabels {
+    /// Builds labels from a variable lookup, such as the process environment.
+    ///
+    /// Each of the four label variables that is empty, longer than
+    /// [`MAX_ORCA_LABEL_BYTES`], or contains a control character becomes `None`.
+    /// Returns `Some` when any label variable or `ORCA_CLI_COMMAND` is non-empty,
+    /// and `None` otherwise.
+    pub fn from_lookup<F>(lookup: F) -> Option<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let valid = |key: &str| lookup(key).filter(|v| is_valid_orca_label(v));
+        let labels = Self {
+            pane_key: valid("ORCA_PANE_KEY"),
+            workspace_id: valid("ORCA_WORKSPACE_ID"),
+            worktree_id: valid("ORCA_WORKTREE_ID"),
+            tab_id: valid("ORCA_TAB_ID"),
+        };
+        const KEYS: [&str; 5] = [
+            "ORCA_PANE_KEY",
+            "ORCA_WORKSPACE_ID",
+            "ORCA_WORKTREE_ID",
+            "ORCA_TAB_ID",
+            "ORCA_CLI_COMMAND",
+        ];
+        let any_set = KEYS
+            .iter()
+            .any(|key| lookup(key).is_some_and(|v| !v.is_empty()));
+        any_set.then_some(labels)
+    }
+
+    /// Builds labels from the current process environment.
+    pub fn from_process_env() -> Option<Self> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Returns a copy with every invalid field replaced by `None`.
+    ///
+    /// Used to re-validate labels received over IPC with the same rule as
+    /// [`OrcaLabels::from_lookup`].
+    pub fn sanitized(&self) -> Self {
+        let keep = |v: &Option<String>| v.clone().filter(|s| is_valid_orca_label(s));
+        Self {
+            pane_key: keep(&self.pane_key),
+            workspace_id: keep(&self.workspace_id),
+            worktree_id: keep(&self.worktree_id),
+            tab_id: keep(&self.tab_id),
+        }
+    }
+}
+
 /// Serializable metadata record describing a registered sandbox in `gshelld`.
 ///
 /// Never stores raw HMAC secrets; only a redacted prefix is retained for display.
@@ -126,6 +211,9 @@ pub struct SandboxRecord {
     /// Active coding agent name when registered with `--agent`.
     #[serde(default)]
     pub agent: Option<String>,
+    /// Orca correlation labels; `None` when the sandbox was not launched by Orca.
+    #[serde(default)]
+    pub orca: Option<OrcaLabels>,
 }
 
 /// Tagged IPC request sent by `gshell` CLI or tests to `gshelld`.
@@ -156,6 +244,12 @@ pub enum DaemonRequest {
         /// Resolved policy overlay YAML paths merged on top of `policy_path`.
         #[serde(default)]
         policy_overlays: Vec<String>,
+        /// Verified host binary aliases keyed by basename for zero-overlay host mode.
+        #[serde(default)]
+        extra_binary_aliases: BTreeMap<String, Vec<String>>,
+        /// Orca correlation labels; display hints only, never used for authorization.
+        #[serde(default)]
+        orca: Option<OrcaLabels>,
     },
     /// Records the live sandbox process PID after launch.
     UpdateSandboxPid {
@@ -210,6 +304,9 @@ pub enum DaemonResponse {
         pid: u32,
         /// Count of currently active sandboxes.
         active_sandboxes: usize,
+        /// Canonical executable path of the running `gshelld` process, if available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exe_path: Option<String>,
     },
     /// Reply to [`DaemonRequest::RegisterSandbox`] containing endpoints and secret.
     SandboxRegistered {
@@ -221,6 +318,27 @@ pub enum DaemonResponse {
         egress_tcp: Option<String>,
         /// Newly generated per-sandbox 256-bit HMAC hex secret.
         hmac_secret: String,
+        /// Number of host binary alias entries applied by `gshelld` (`None` from older daemons).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binary_aliases_applied: Option<usize>,
+        /// Host MCP UDS socket path for `penguintech-safe-fetch` (Linux).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_uds: Option<String>,
+        /// Host MCP TCP socket address for `penguintech-safe-fetch` (macOS).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_tcp: Option<String>,
+        /// Host multiplexed MCP gateway UDS path for declarative `mcp_servers:` (Linux).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_gateway_uds: Option<String>,
+        /// Host multiplexed MCP gateway TCP address for declarative `mcp_servers:` (macOS).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_gateway_tcp: Option<String>,
+        /// Host git-sign proxy UDS path for encrypted commit/tag signing (Linux).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_sign_uds: Option<String>,
+        /// Host git-sign proxy TCP address for encrypted commit/tag signing (macOS).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_sign_tcp: Option<String>,
     },
     /// Reply to [`DaemonRequest::ListSandboxes`].
     SandboxList {
@@ -357,6 +475,7 @@ mod tests {
                 version: "0.1.0".to_string(),
                 pid: 4242,
                 active_sandboxes: 1,
+                exe_path: None,
             };
             let out = format!("{}\n", serde_json::to_string(&resp).expect("ser"));
             s_wr.write_all(out.as_bytes()).expect("write resp");
@@ -371,6 +490,41 @@ mod tests {
                 version: "0.1.0".to_string(),
                 pid: 4242,
                 active_sandboxes: 1,
+                exe_path: None,
+            }
+        );
+        // Verify backward-compatible deserialization when new optional fields are absent.
+        let legacy_pong: DaemonResponse = serde_json::from_str(
+            r#"{"type":"pong","version":"0.1.0","pid":9,"active_sandboxes":0}"#,
+        )
+        .expect("legacy pong");
+        assert_eq!(
+            legacy_pong,
+            DaemonResponse::Pong {
+                version: "0.1.0".to_string(),
+                pid: 9,
+                active_sandboxes: 0,
+                exe_path: None,
+            }
+        );
+        let legacy_reg: DaemonResponse = serde_json::from_str(
+            r#"{"type":"sandbox_registered","sandbox_id":"gs-1","egress_uds":null,"egress_tcp":null,"hmac_secret":"abc"}"#,
+        )
+        .expect("legacy reg");
+        assert_eq!(
+            legacy_reg,
+            DaemonResponse::SandboxRegistered {
+                sandbox_id: "gs-1".to_string(),
+                egress_uds: None,
+                egress_tcp: None,
+                hmac_secret: "abc".to_string(),
+                binary_aliases_applied: None,
+                mcp_uds: None,
+                mcp_tcp: None,
+                mcp_gateway_uds: None,
+                mcp_gateway_tcp: None,
+                git_sign_uds: None,
+                git_sign_tcp: None,
             }
         );
         srv.join().expect("join");
@@ -423,6 +577,11 @@ mod tests {
 
     #[test]
     fn test_request_response_serde_tags() {
+        let mut aliases = BTreeMap::new();
+        aliases.insert(
+            "claude".to_string(),
+            vec!["/usr/local/share/claude/2.1".to_string()],
+        );
         let req = DaemonRequest::RegisterSandbox {
             sandbox_id: Some("sb-1".to_string()),
             name: None,
@@ -432,11 +591,14 @@ mod tests {
             require_hmac: true,
             agent: Some(AgentKind::Claude),
             policy_overlays: vec!["/tmp/ov.yaml".to_string()],
+            extra_binary_aliases: aliases,
+            orca: None,
         };
         let raw = serde_json::to_string(&req).expect("serialize");
         assert!(raw.contains("\"type\":\"register_sandbox\""));
         assert!(raw.contains("\"agent\":\"claude\""));
         assert!(raw.contains("\"policy_overlays\":[\"/tmp/ov.yaml\"]"));
+        assert!(raw.contains("\"extra_binary_aliases\""));
         let back: DaemonRequest = serde_json::from_str(&raw).expect("deserialize");
         assert_eq!(req, back);
 
@@ -444,8 +606,13 @@ mod tests {
         let legacy: DaemonRequest = serde_json::from_str(legacy_json).expect("deserialize legacy");
         match legacy {
             DaemonRequest::RegisterSandbox {
-                policy_overlays, ..
-            } => assert!(policy_overlays.is_empty()),
+                policy_overlays,
+                extra_binary_aliases,
+                ..
+            } => {
+                assert!(policy_overlays.is_empty());
+                assert!(extra_binary_aliases.is_empty());
+            }
             other => panic!("unexpected variant: {other:?}"),
         }
 
@@ -456,5 +623,133 @@ mod tests {
         };
         let raw_clean = serde_json::to_string(&clean).expect("serialize clean");
         assert!(raw_clean.contains("\"type\":\"clean_report\""));
+    }
+
+    #[test]
+    fn test_orca_labels_from_lookup_cases() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_string())
+            }
+        };
+
+        // Nothing set: not launched by Orca.
+        assert_eq!(OrcaLabels::from_lookup(env(&[])), None);
+
+        // Only ORCA_CLI_COMMAND set: Orca launch without a terminal pane.
+        let cli_only = OrcaLabels::from_lookup(env(&[("ORCA_CLI_COMMAND", "orca chat")]));
+        assert_eq!(cli_only, Some(OrcaLabels::default()));
+
+        // Pane and friends set.
+        let full = OrcaLabels::from_lookup(env(&[
+            ("ORCA_PANE_KEY", "pane-1"),
+            ("ORCA_WORKSPACE_ID", "ws-1"),
+            ("ORCA_WORKTREE_ID", "wt-1"),
+            ("ORCA_TAB_ID", "tab-1"),
+        ]))
+        .expect("labels present");
+        assert_eq!(full.pane_key.as_deref(), Some("pane-1"));
+        assert_eq!(full.workspace_id.as_deref(), Some("ws-1"));
+        assert_eq!(full.worktree_id.as_deref(), Some("wt-1"));
+        assert_eq!(full.tab_id.as_deref(), Some("tab-1"));
+
+        // Empty values are dropped but still count as nothing set.
+        assert_eq!(OrcaLabels::from_lookup(env(&[("ORCA_PANE_KEY", "")])), None);
+
+        // Oversize values become None, never truncated.
+        let big = "a".repeat(MAX_ORCA_LABEL_BYTES + 1);
+        let oversize = OrcaLabels::from_lookup(|key: &str| match key {
+            "ORCA_PANE_KEY" => Some(big.clone()),
+            "ORCA_TAB_ID" => Some("a".repeat(MAX_ORCA_LABEL_BYTES)),
+            _ => None,
+        })
+        .expect("launch detected");
+        assert_eq!(oversize.pane_key, None);
+        assert_eq!(oversize.tab_id.map(|t| t.len()), Some(MAX_ORCA_LABEL_BYTES));
+
+        // Control characters become None.
+        let ctl = OrcaLabels::from_lookup(env(&[
+            ("ORCA_PANE_KEY", "pane\n1"),
+            ("ORCA_WORKSPACE_ID", "ws\t1"),
+        ]))
+        .expect("launch detected");
+        assert_eq!(ctl.pane_key, None);
+        assert_eq!(ctl.workspace_id, None);
+    }
+
+    #[test]
+    fn test_orca_labels_sanitized_drops_invalid_fields() {
+        let labels = OrcaLabels {
+            pane_key: Some("bad\u{7}".to_string()),
+            workspace_id: Some("x".repeat(MAX_ORCA_LABEL_BYTES + 1)),
+            worktree_id: Some("wt-ok".to_string()),
+            tab_id: Some(String::new()),
+        };
+        let clean = labels.sanitized();
+        assert_eq!(clean.pane_key, None);
+        assert_eq!(clean.workspace_id, None);
+        assert_eq!(clean.worktree_id.as_deref(), Some("wt-ok"));
+        assert_eq!(clean.tab_id, None);
+    }
+
+    #[test]
+    fn test_sandbox_record_legacy_json_without_orca_parses() {
+        let legacy = r#"{"sandbox_id":"gs-1","name":null,"pid":null,"workdir":"/w","policy_path":"/p.yaml","egress_uds":null,"egress_tcp":null,"hmac_secret_redacted":"abc***","created_at_secs":1,"last_activity_secs":2,"status":"running"}"#;
+        let rec: SandboxRecord = serde_json::from_str(legacy).expect("legacy record parses");
+        assert_eq!(rec.agent, None);
+        assert_eq!(rec.orca, None);
+    }
+
+    #[test]
+    fn test_orca_labels_round_trip_in_register_and_record() {
+        let labels = OrcaLabels {
+            pane_key: Some("pane-1".to_string()),
+            workspace_id: None,
+            worktree_id: Some("wt-1".to_string()),
+            tab_id: None,
+        };
+        let req = DaemonRequest::RegisterSandbox {
+            sandbox_id: None,
+            name: None,
+            workdir: "/w".to_string(),
+            policy_path: "/p.yaml".to_string(),
+            listen_tcp: None,
+            require_hmac: true,
+            agent: None,
+            policy_overlays: Vec::new(),
+            extra_binary_aliases: BTreeMap::new(),
+            orca: Some(labels.clone()),
+        };
+        let raw = serde_json::to_string(&req).expect("serialize req");
+        let back: DaemonRequest = serde_json::from_str(&raw).expect("deserialize req");
+        assert_eq!(req, back);
+
+        let legacy_req = r#"{"type":"register_sandbox","sandbox_id":null,"name":null,"workdir":"/w","policy_path":"/p.yaml","listen_tcp":null,"require_hmac":true}"#;
+        match serde_json::from_str::<DaemonRequest>(legacy_req).expect("legacy req") {
+            DaemonRequest::RegisterSandbox { orca, .. } => assert_eq!(orca, None),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let rec = SandboxRecord {
+            sandbox_id: "gs-1".to_string(),
+            name: None,
+            pid: None,
+            workdir: "/w".to_string(),
+            policy_path: "/p.yaml".to_string(),
+            egress_uds: None,
+            egress_tcp: None,
+            hmac_secret_redacted: "abc***".to_string(),
+            created_at_secs: 1,
+            last_activity_secs: 2,
+            status: "running".to_string(),
+            agent: None,
+            orca: Some(labels),
+        };
+        let raw_rec = serde_json::to_string(&rec).expect("serialize rec");
+        let back_rec: SandboxRecord = serde_json::from_str(&raw_rec).expect("deserialize rec");
+        assert_eq!(rec, back_rec);
     }
 }

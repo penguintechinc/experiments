@@ -18,6 +18,15 @@ const TAG_LEN: usize = 16;
 /// Wire purpose identifier for the sandbox egress proxy tunnel (`0x02`).
 pub const PURPOSE_EGRESS: u8 = 0x02;
 const DOMAIN_EGRESS: &[u8] = b"gshell-egress-tunnel-v1";
+/// Wire purpose identifier for the host-side `penguintech-safe-fetch` MCP tunnel (`0x03`).
+pub const PURPOSE_MCP: u8 = 0x03;
+const DOMAIN_MCP: &[u8] = b"gshell-mcp-safe-fetch-v1";
+/// Wire purpose identifier for the multiplexed host MCP gateway tunnel (`0x04`).
+pub const PURPOSE_MCP_GATEWAY: u8 = 0x04;
+const DOMAIN_MCP_GATEWAY: &[u8] = b"gshell-mcp-gateway-v1";
+/// Wire purpose identifier for the host-side git commit/tag signing proxy (`0x05`).
+pub const PURPOSE_GIT_SIGN: u8 = 0x05;
+const DOMAIN_GIT_SIGN: &[u8] = b"gshell-git-sign-v1";
 
 /// Errors returned during the `GSHELL_ENC_V1` mutual authentication handshake.
 ///
@@ -438,6 +447,9 @@ fn build_aad(seq: u64, plaintext_len: u32) -> [u8; 12] {
 fn domain_for(purpose: u8) -> Result<&'static [u8], HandshakeError> {
     match purpose {
         PURPOSE_EGRESS => Ok(DOMAIN_EGRESS),
+        PURPOSE_MCP => Ok(DOMAIN_MCP),
+        PURPOSE_MCP_GATEWAY => Ok(DOMAIN_MCP_GATEWAY),
+        PURPOSE_GIT_SIGN => Ok(DOMAIN_GIT_SIGN),
         other => Err(HandshakeError::AuthFailed(format!(
             "unsupported channel purpose byte: 0x{other:02x}"
         ))),

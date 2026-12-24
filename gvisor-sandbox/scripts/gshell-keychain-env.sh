@@ -146,8 +146,12 @@ main() {
   done
   IFS="$old_ifs"
 
-  printf 'gshell-keychain-env: loaded %d from keychain, %d from keys file (service=%s)\n' \
-    "$loaded_kc" "$loaded_file" "$SERVICE" >&2
+  case "${GSHELL_DEBUG:-0}" in
+    1|[Tt][Rr][Uu][Ee])
+      printf 'gshell-keychain-env: loaded %d from keychain, %d from keys file (service=%s)\n' \
+        "$loaded_kc" "$loaded_file" "$SERVICE" >&2
+      ;;
+  esac
   exec "$@"
 }
 

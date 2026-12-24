@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # package-gshell.sh — Build multi-platform distribution packages for gshell
-# (gshell, gshelld, gshell-guest, gshell-safe-fetch-mcp, gshell-keychain-env,
+# (gshell, gshelld, gshell-guest, gshell-safe-fetch-mcp, gshell-mcp-bridge, gshell-keychain-env,
 # scripts, minimal configs, org profiles, service templates, and AppArmor 4.0).
 # Does NOT bundle gVisor runsc/sentrydarwin (fetched & sha256-verified by setup).
 #
@@ -110,9 +110,11 @@ copy_common_assets() {
     install -m 0755 "${bin_dir}/${b}" "${target_bin}/${b}"
   done
   install -m 0755 "${repo_root}/mcp/safe-fetch/safe_fetch.py" "${target_bin}/gshell-safe-fetch-mcp"
+  install -m 0644 "${repo_root}/mcp/safe-fetch/safe_docker.py" "${target_bin}/gshell_safe_docker.py"
+  install -m 0755 "${repo_root}/mcp/http-bridge/http_mcp_bridge.py" "${target_bin}/gshell-mcp-bridge"
   install -m 0755 "${repo_root}/scripts/gshell-keychain-env.sh" "${target_bin}/gshell-keychain-env"
 
-  for s in setup-gshell.sh build-gshell-rootfs.sh setup-orca.sh install-apparmor-ubuntu.sh verify-tools-digests.sh; do
+  for s in setup-gshell.sh build-gshell-rootfs.sh setup-orca.sh setup-safe-docker.sh install-apparmor-ubuntu.sh verify-tools-digests.sh; do
     install -m 0755 "${repo_root}/scripts/${s}" "${target_scripts}/${s}"
   done
 
@@ -120,6 +122,9 @@ copy_common_assets() {
     install -m 0644 "${repo_root}/config/gshell/${b}" "${target_cfg}/${b}"
   done
   mkdir -p "${target_cfg}/profiles/penguintech" "${target_cfg}/examples"
+  mkdir -p "${target_cfg}/firecrawl"
+  install -m 0644 "${repo_root}/config/gshell/firecrawl/compose.yaml" "${target_cfg}/firecrawl/compose.yaml"
+  install -m 0644 "${repo_root}/mcp/safe-fetch/egress_proxy.py" "${target_cfg}/firecrawl/egress_proxy.py"
   install -m 0644 "${repo_root}/config/gshell/profiles/penguintech/tools.yaml" "${target_cfg}/profiles/penguintech/tools.yaml"
   install -m 0644 "${repo_root}/config/gshell/profiles/penguintech/agent-policy.yaml" "${target_cfg}/profiles/penguintech/agent-policy.yaml"
   for b in "${repo_root}"/config/gshell/examples/*.example; do

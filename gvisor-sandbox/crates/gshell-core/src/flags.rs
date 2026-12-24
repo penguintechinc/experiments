@@ -20,8 +20,16 @@ pub const FLAG_DISABLE_LANDLOCK: &str = "gshell.disable-landlock";
 pub const FLAG_DISABLE_GUEST_LANDLOCK: &str = "gshell.disable-guest-landlock";
 /// PostHog kill-switch flag key disabling guest virtual userns non-root drop (`GSHELL_ALLOW_USERNS`).
 pub const FLAG_DISABLE_GUEST_USERNS: &str = "gshell.disable-guest-userns";
+/// PostHog kill-switch flag key disabling Linux host-proxied zero-overlay rootfs mode.
+pub const FLAG_DISABLE_HOST_ROOTFS: &str = "gshell.disable-host-rootfs";
 /// PostHog kill-switch flag key disabling host-side proxy credential vault injection.
 pub const FLAG_DISABLE_VAULT_INJECTION: &str = "gshell.disable-vault-injection";
+/// PostHog kill-switch flag key disabling interactive Linux PTY allocation.
+pub const FLAG_DISABLE_PTY: &str = "gshell.disable-pty";
+/// PostHog kill-switch flag key disabling the multiplexed host MCP gateway.
+pub const FLAG_DISABLE_MCP_GATEWAY: &str = "gshell.disable-mcp-gateway";
+/// PostHog kill-switch flag key disabling the host-side git-sign proxy.
+pub const FLAG_DISABLE_GIT_SIGN: &str = "gshell.disable-git-sign";
 
 /// Cached snapshot of `gshell` opt-out kill-switch feature flags.
 ///
@@ -106,9 +114,29 @@ impl FeatureFlags {
         !self.is_disabled(FLAG_DISABLE_GUEST_USERNS)
     }
 
+    /// Returns whether Linux host-proxied zero-overlay rootfs mode is permitted.
+    pub fn host_rootfs_enabled(&self) -> bool {
+        !self.is_disabled(FLAG_DISABLE_HOST_ROOTFS)
+    }
+
     /// Returns whether host-side proxy credential vault injection is active.
     pub fn vault_injection_enabled(&self) -> bool {
         !self.is_disabled(FLAG_DISABLE_VAULT_INJECTION)
+    }
+
+    /// Returns whether interactive Linux PTY allocation (`process.terminal: true`) is active.
+    pub fn pty_enabled(&self) -> bool {
+        !self.is_disabled(FLAG_DISABLE_PTY)
+    }
+
+    /// Returns whether the multiplexed host MCP gateway (`mcp_servers:`) is active.
+    pub fn mcp_gateway_enabled(&self) -> bool {
+        !self.is_disabled(FLAG_DISABLE_MCP_GATEWAY)
+    }
+
+    /// Returns whether the host-side git commit/tag signing proxy is active.
+    pub fn git_sign_enabled(&self) -> bool {
+        !self.is_disabled(FLAG_DISABLE_GIT_SIGN)
     }
 }
 
@@ -126,7 +154,11 @@ mod tests {
         assert!(flags.landlock_enabled());
         assert!(flags.guest_landlock_enabled());
         assert!(flags.guest_userns_enabled());
+        assert!(flags.host_rootfs_enabled());
         assert!(flags.vault_injection_enabled());
+        assert!(flags.pty_enabled());
+        assert!(flags.mcp_gateway_enabled());
+        assert!(flags.git_sign_enabled());
 
         let corrupt = std::env::temp_dir().join("gshell-corrupt-flags.json");
         fs::write(&corrupt, "{bad json").expect("write");
@@ -136,7 +168,11 @@ mod tests {
         assert!(flags2.landlock_enabled());
         assert!(flags2.guest_landlock_enabled());
         assert!(flags2.guest_userns_enabled());
+        assert!(flags2.host_rootfs_enabled());
         assert!(flags2.vault_injection_enabled());
+        assert!(flags2.pty_enabled());
+        assert!(flags2.mcp_gateway_enabled());
+        assert!(flags2.git_sign_enabled());
     }
 
     #[test]
@@ -194,5 +230,45 @@ mod tests {
         assert!(!flags5.guest_userns_enabled());
         assert!(flags5.guest_landlock_enabled());
         assert!(flags5.landlock_enabled());
+        assert!(flags5.host_rootfs_enabled());
+
+        let path6 = std::env::temp_dir().join("gshell-host-rootfs-flags.json");
+        fs::write(&path6, r#"{"flags":{"gshell.disable-host-rootfs":true}}"#).expect("write");
+        let flags6 = FeatureFlags::load_from(&path6);
+        let _ = fs::remove_file(&path6);
+        assert!(!flags6.host_rootfs_enabled());
+        assert!(flags6.guest_userns_enabled());
+        assert!(flags6.guest_landlock_enabled());
+        assert!(flags6.landlock_enabled());
+        assert!(flags6.pty_enabled());
+
+        let path7 = std::env::temp_dir().join("gshell-pty-flags.json");
+        fs::write(&path7, r#"{"flags":{"gshell.disable-pty":true}}"#).expect("write");
+        let flags7 = FeatureFlags::load_from(&path7);
+        let _ = fs::remove_file(&path7);
+        assert!(!flags7.pty_enabled());
+        assert!(flags7.host_rootfs_enabled());
+        assert!(flags7.guest_userns_enabled());
+        assert!(flags7.guest_landlock_enabled());
+        assert!(flags7.landlock_enabled());
+        assert!(flags7.mcp_gateway_enabled());
+
+        let path8 = std::env::temp_dir().join("gshell-mcp-gw-flags.json");
+        fs::write(&path8, r#"{"flags":{"gshell.disable-mcp-gateway":true}}"#).expect("write");
+        let flags8 = FeatureFlags::load_from(&path8);
+        let _ = fs::remove_file(&path8);
+        assert!(!flags8.mcp_gateway_enabled());
+        assert!(flags8.pty_enabled());
+        assert!(flags8.git_sign_enabled());
+
+        let path9 = std::env::temp_dir().join("gshell-git-sign-flags.json");
+        fs::write(&path9, r#"{"flags":{"gshell.disable-git-sign":true}}"#).expect("write");
+        let flags9 = FeatureFlags::load_from(&path9);
+        let _ = fs::remove_file(&path9);
+        assert!(!flags9.git_sign_enabled());
+        assert!(flags9.mcp_gateway_enabled());
+        assert!(!flags8.mcp_gateway_enabled());
+        assert!(flags8.pty_enabled());
+        assert!(flags8.host_rootfs_enabled());
     }
 }

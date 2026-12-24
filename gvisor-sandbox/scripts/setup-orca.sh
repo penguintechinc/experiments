@@ -20,6 +20,7 @@
 #   --install-dir <path>  Directory containing gshell-wrap-* (overrides GSHELL_INSTALL_DIR)
 #   --agents <csv>        Comma-separated agents to wire (default: claude,codex,agy,opencode)
 #   --force               Overwrite existing non-empty agentCmdOverrides entries
+#   --skip-if-running     Warn and exit 0 instead of 1 when Orca IDE is running
 #   --uninstall           Remove gshell-wrap-* entries from agentCmdOverrides
 #   --dry-run             Print planned actions without modifying profile-state.db
 #   --help                Show usage
@@ -39,7 +40,7 @@ usage() {
 setup-orca.sh — Configure Orca IDE to use gshell agent sandbox wrappers
 
 Usage:
-  scripts/setup-orca.sh [--db <path>] [--install-dir <path>] [--agents <csv>] [--force] [--uninstall] [--dry-run] [--help]
+  scripts/setup-orca.sh [--db <path>] [--install-dir <path>] [--agents <csv>] [--force] [--skip-if-running] [--uninstall] [--dry-run] [--help]
 
 Environment:
   ORCA_CONFIG_DIR     Orca config directory (auto-detected by OS)
@@ -87,7 +88,8 @@ parse_agents_csv() {
     case "$item" in
       claude|codex|agy|opencode) norm="$item" ;;
       antigravity) norm="agy" ;;
-      *) err "setup-orca: unknown agent '$item' (expected claude, codex, agy, antigravity, or opencode)" || return 1 ;;
+      opencode2) norm="opencode" ;;
+      *) err "setup-orca: unknown agent '$item' (expected claude, codex, agy, antigravity, opencode, or opencode2)" || return 1 ;;
     esac
     case " $out " in
       *" $norm "*) ;;
@@ -144,10 +146,19 @@ all_desired = {
     "claude": f"{bin_dir}/gshell-wrap-claude",
     "codex": f"{bin_dir}/gshell-wrap-codex",
     "antigravity": f"{bin_dir}/gshell-wrap-agy",
+    "opencode2": f"{bin_dir}/gshell-wrap-opencode",
     "opencode": f"{bin_dir}/gshell-wrap-opencode",
 }
-key_map = {"claude": "claude", "codex": "codex", "agy": "antigravity", "opencode": "opencode"}
-desired = {key_map[a]: all_desired[key_map[a]] for a in agent_list_str.split() if a in key_map}
+key_map = {
+    "claude": ("claude",),
+    "codex": ("codex",),
+    "agy": ("antigravity",),
+    "opencode": ("opencode2", "opencode"),
+}
+desired = {}
+for a in agent_list_str.split():
+    for k in key_map.get(a, ()):
+        desired[k] = all_desired[k]
 
 conn = sqlite3.connect(db_path, timeout=5.0)
 try:
@@ -183,9 +194,14 @@ try:
         for agent, path in desired.items():
             existing = overrides.get(agent)
             if existing and not force:
-                sys.stderr.write(
-                    f"[OK]    Preserved existing agentCmdOverrides.{agent} = {existing} (pass --force to overwrite)\n"
-                )
+                if os.path.basename(existing).startswith("openshell-wrap-"):
+                    sys.stderr.write(
+                        f"[OK]    Preserved existing agentCmdOverrides.{agent} = {existing} (currently OpenShell — pass --force to switch to gshell)\n"
+                    )
+                else:
+                    sys.stderr.write(
+                        f"[OK]    Preserved existing agentCmdOverrides.{agent} = {existing} (pass --force to overwrite)\n"
+                    )
                 continue
             if existing != path:
                 overrides[agent] = path
@@ -220,7 +236,7 @@ PY
 }
 
 main() {
-  local force=0 uninstall=0 dry_run=0 cfg_dir profile bin_dir db_path=""
+  local force=0 skip_if_running=0 uninstall=0 dry_run=0 cfg_dir profile bin_dir db_path=""
   local agents_csv="${GSHELL_AGENTS:-claude,codex,agy,opencode}" agent_list
   bin_dir="${GSHELL_INSTALL_DIR:-$HOME/.local/bin}"
 
@@ -235,8 +251,9 @@ main() {
       --agents)
         [ "$#" -ge 2 ] || err "setup-orca: --agents requires a comma-separated list"
         agents_csv="$2"; shift 2 ;;
-      --force)     force=1; shift ;;
-      --uninstall) uninstall=1; shift ;;
+      --force)           force=1; shift ;;
+      --skip-if-running) skip_if_running=1; shift ;;
+      --uninstall)       uninstall=1; shift ;;
       --dry-run)   dry_run=1; shift ;;
       --help|-h)   usage; exit 0 ;;
       *) err "setup-orca: unknown flag '$1' (try --help)" ;;
@@ -267,7 +284,22 @@ main() {
 
   if is_orca_running "$cfg_dir"; then
     warn "Orca IDE is currently running — refusing to edit ${db_path} while WAL is active."
-    info "Quit Orca IDE and re-run setup-orca.sh."
+    info "Quit Orca IDE and re-run setup-orca.sh, or paste these paths into Orca Settings -> Agents:"
+    local a label
+    for a in $agent_list; do
+      case "$a" in
+        claude)   label="Claude" ;;
+        codex)    label="Codex" ;;
+        agy)      label="Antigravity" ;;
+        opencode) label="OpenCode (opencode2)" ;;
+        *)        label="$a" ;;
+      esac
+      info "  ${label}: ${bin_dir}/gshell-wrap-${a}"
+    done
+    if [ "$skip_if_running" = "1" ]; then
+      info "Skipping Orca DB edit (--skip-if-running); re-run 'make orca' after quitting Orca IDE."
+      return 0
+    fi
     return 1
   fi
 

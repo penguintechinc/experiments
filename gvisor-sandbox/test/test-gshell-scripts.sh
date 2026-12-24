@@ -135,27 +135,131 @@ else
   fi
 fi
 
-# 9. install_default_config installs configs, keychain helper, and 4 agent wrappers.
+# 9. install_default_config installs configs, keychain helper, safe-docker helper, 4 agent wrappers, and g<agent> symlinks.
 install_default_config "$REPO_ROOT" "$TMP/cfg" "$TMP/bin_cfg" 0 0 >/dev/null 2>&1
 if [ -f "$TMP/cfg/agent-policy.yaml" ] && [ -f "$TMP/cfg/tools.yaml" ] && [ -f "$TMP/cfg/daemon.toml" ] \
   && [ -x "$TMP/bin_cfg/gshell-keychain-env" ] \
+  && [ -f "$TMP/bin_cfg/gshell_safe_docker.py" ] \
   && [ -x "$TMP/bin_cfg/gshell-wrap-claude" ] && [ -x "$TMP/bin_cfg/gshell-wrap-codex" ] \
-  && [ -x "$TMP/bin_cfg/gshell-wrap-agy" ] && [ -x "$TMP/bin_cfg/gshell-wrap-opencode" ]; then
+  && [ -x "$TMP/bin_cfg/gshell-wrap-agy" ] && [ -x "$TMP/bin_cfg/gshell-wrap-opencode" ] \
+  && [ "$(readlink "$TMP/bin_cfg/gclaude")" = "gshell-wrap-claude" ] \
+  && [ "$(readlink "$TMP/bin_cfg/gcodex")" = "gshell-wrap-codex" ] \
+  && [ "$(readlink "$TMP/bin_cfg/gagy")" = "gshell-wrap-agy" ] \
+  && [ "$(readlink "$TMP/bin_cfg/gopencode")" = "gshell-wrap-opencode" ]; then
   pass
 else
-  fail "install_default_config did not install all configs/helpers/wrappers"
+  fail "install_default_config did not install all configs/helpers/wrappers/g-symlinks"
 fi
 
-# 10. All gshell-wrap-* wrappers invoke gshell-keychain-env with scoped --keys, --agent, and --agent-dot.
+# 10. All gshell-wrap-* wrappers invoke gshell-keychain-env with scoped --keys, --agent, --agent-dot, --mirror-workdir, chat-scratch guard, git author env, and --env-from GH_TOKEN.
 if grep -q 'KEYCHAIN_ENV=.*gshell-keychain-env' "$TMP/bin_cfg/gshell-wrap-claude" \
   && grep -q 'GSHELL_BIN=.*gshell' "$TMP/bin_cfg/gshell-wrap-claude" \
+  && grep -qF -- '--mirror-workdir' "$TMP/bin_cfg/gshell-wrap-claude" \
   && grep -q 'KEYCHAIN_ENV.*--keys "ANTHROPIC_API_KEY,GITHUB_TOKEN" -- .*GSHELL_BIN.* run --policy .*--agent "claude" --agent-dot "\.claude"' "$TMP/bin_cfg/gshell-wrap-claude" \
   && grep -q 'KEYCHAIN_ENV.*--keys "OPENAI_API_KEY,GITHUB_TOKEN" -- .*GSHELL_BIN.* run --policy .*--agent "codex" --agent-dot "\.codex"' "$TMP/bin_cfg/gshell-wrap-codex" \
   && grep -q 'KEYCHAIN_ENV.*--keys "GEMINI_API_KEY,GITHUB_TOKEN" -- .*GSHELL_BIN.* run --policy .*--agent "agy" --agent-dot "\.gemini"' "$TMP/bin_cfg/gshell-wrap-agy" \
-  && grep -q 'KEYCHAIN_ENV.*--keys "ANTHROPIC_API_KEY,OPENAI_API_KEY,GEMINI_API_KEY,GITHUB_TOKEN" -- .*GSHELL_BIN.* run --policy .*--agent "opencode" --agent-dot "\.config/opencode"' "$TMP/bin_cfg/gshell-wrap-opencode"; then
-  pass
+  && grep -q 'KEYCHAIN_ENV.*--keys "ANTHROPIC_API_KEY,OPENAI_API_KEY,GEMINI_API_KEY,GITHUB_TOKEN" -- .*GSHELL_BIN.* run --policy .*--agent "opencode" --agent-dot "\.config/opencode"' "$TMP/bin_cfg/gshell-wrap-opencode" \
+  && grep -qF 'GIT_AUTHOR_NAME=' "$TMP/bin_cfg/gshell-wrap-claude" \
+  && grep -qF 'GIT_AUTHOR_EMAIL=' "$TMP/bin_cfg/gshell-wrap-claude" \
+  && grep -qF -- '--env-from GH_TOKEN' "$TMP/bin_cfg/gshell-wrap-claude" \
+  && bash -n "$TMP/bin_cfg/gshell-wrap-claude" \
+  && bash -n "$TMP/bin_cfg/gshell-wrap-codex" \
+  && bash -n "$TMP/bin_cfg/gshell-wrap-agy" \
+  && bash -n "$TMP/bin_cfg/gshell-wrap-opencode"; then
+  # Exercise gshell-wrap-claude directly with stubbed gshell/keychain to verify --mirror-workdir & chat-scratch guard.
+  mkdir -p "$TMP/wrap_stub" "$TMP/wrap_home/code" "$TMP/wrap_home/orca/workspaces/proj" "$TMP/wrap_home/.ssh" "$TMP/wrap_orca/chat-scratch/abc123" "$TMP/wrap_orca/linux-orca-cli-shim" "$TMP/wrap_orca/claude-hook-plugin" "$TMP/wrap_orca/claude-agent-view" "$TMP/wrap_orca/agy-sessions" "$TMP/wrap_orca/agy-discovery" "$TMP/wrap_secret_ssh"
+  ln -sfn "$TMP/wrap_secret_ssh" "$TMP/wrap_orca/chat-scratch/escape-link"
+  cat > "$TMP/wrap_stub/gshell" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@"
+EOF
+  chmod 0755 "$TMP/wrap_stub/gshell"
+  wrap_scratch_canon="$(cd "$TMP/wrap_orca/chat-scratch/abc123" && pwd -P)"
+  wrap_code_canon="$(cd "$TMP/wrap_home/code" && pwd -P)"
+  wrap_ws_canon="$(cd "$TMP/wrap_home/orca/workspaces/proj" && pwd -P)"
+  wrap_shim_canon="$(cd "$TMP/wrap_orca/linux-orca-cli-shim" && pwd -P)"
+  wrap_hook_canon="$(cd "$TMP/wrap_orca/claude-hook-plugin" && pwd -P)"
+  wrap_view_canon="$(cd "$TMP/wrap_orca/claude-agent-view" && pwd -P)"
+  wrap_agy_sessions_canon="$(cd "$TMP/wrap_orca/agy-sessions" && pwd -P)"
+  wrap_agy_discovery_canon="$(cd "$TMP/wrap_orca/agy-discovery" && pwd -P)"
+  wrap_def="$(HOME="$TMP/wrap_home" ORCA_CONFIG_DIR="$TMP/wrap_orca" ORCA_CLI_COMMAND="$wrap_shim_canon/orca" ORCA_WORKTREE_ID="wt-123" ORCA_WORKSPACE_ID="ws-1::${TMP}/wrap_home/orca/workspaces/proj" TERM_PROGRAM="Orca" GSHELL_KEYCHAIN_ENV="$TMP/wrap_stub/no-kc" GSHELL_BIN="$TMP/wrap_stub/gshell" bash "$TMP/bin_cfg/gshell-wrap-claude" --add-dir "$TMP/wrap_orca/chat-scratch/abc123" --add-dir "$TMP/wrap_home/code" --add-dir "$TMP/wrap_home/.ssh" --add-dir "$TMP/wrap_orca/chat-scratch" --add-dir "$TMP/wrap_orca/chat-scratch/escape-link" -- --add-dir "$TMP/wrap_orca/chat-scratch/abc123")"
+  wrap_nomirror="$(ORCA_CONFIG_DIR="$TMP/wrap_orca" GSHELL_MIRROR_WORKDIR=0 GSHELL_KEYCHAIN_ENV="$TMP/wrap_stub/no-kc" GSHELL_BIN="$TMP/wrap_stub/gshell" bash "$TMP/bin_cfg/gshell-wrap-claude")"
+  agy_wrap_def="$(ORCA_CONFIG_DIR="$TMP/wrap_orca" GSHELL_KEYCHAIN_ENV="$TMP/wrap_stub/no-kc" GSHELL_BIN="$TMP/wrap_stub/gshell" bash "$TMP/bin_cfg/gshell-wrap-agy" --add-dir "$TMP/wrap_orca/chat-scratch/abc123")"
+  agy_wrap_acp="$(ORCA_CONFIG_DIR="$TMP/wrap_orca" GSHELL_KEYCHAIN_ENV="$TMP/wrap_stub/no-kc" GSHELL_BIN="$TMP/wrap_stub/gshell" bash "$TMP/bin_cfg/gshell-wrap-agy" acp --stdio)"
+  agy_wrap_srv="$(ORCA_CONFIG_DIR="$TMP/wrap_orca" GSHELL_KEYCHAIN_ENV="$TMP/wrap_stub/no-kc" GSHELL_BIN="$TMP/wrap_stub/gshell" bash "$TMP/bin_cfg/gshell-wrap-agy" server status)"
+  agy_wrap_flag_srv="$(ORCA_CONFIG_DIR="$TMP/wrap_orca" GSHELL_KEYCHAIN_ENV="$TMP/wrap_stub/no-kc" GSHELL_BIN="$TMP/wrap_stub/gshell" bash "$TMP/bin_cfg/gshell-wrap-agy" --server)"
+  agy_wrap_flag_nosrv="$(ORCA_CONFIG_DIR="$TMP/wrap_orca" GSHELL_KEYCHAIN_ENV="$TMP/wrap_stub/no-kc" GSHELL_BIN="$TMP/wrap_stub/gshell" bash "$TMP/bin_cfg/gshell-wrap-agy" --no-server)"
+  agy_wrap_shared="$(ORCA_CONFIG_DIR="$TMP/wrap_orca" GSHELL_AGY_SHARED_SERVER=1 GSHELL_KEYCHAIN_ENV="$TMP/wrap_stub/no-kc" GSHELL_BIN="$TMP/wrap_stub/gshell" bash "$TMP/bin_cfg/gshell-wrap-agy" --version)"
+  wrap_ok=1
+  if ! printf '%s\n' "$wrap_def" | grep -qxF -- '--mirror-workdir' \
+    || ! printf '%s\n' "$wrap_def" | grep -qxF -- "${wrap_scratch_canon}:${wrap_scratch_canon}:rw" \
+    || ! printf '%s\n' "$wrap_def" | grep -qxF -- "${wrap_code_canon}:${wrap_code_canon}:rw" \
+    || ! printf '%s\n' "$wrap_def" | grep -qxF -- "${wrap_ws_canon}:${wrap_ws_canon}:rw" \
+    || ! printf '%s\n' "$wrap_def" | grep -qxF -- "${wrap_shim_canon}:${wrap_shim_canon}:ro" \
+    || ! printf '%s\n' "$wrap_def" | grep -qxF -- "${wrap_hook_canon}:${wrap_hook_canon}:ro" \
+    || ! printf '%s\n' "$wrap_def" | grep -qxF -- "${wrap_view_canon}:${wrap_view_canon}:ro" \
+    || printf '%s\n' "$wrap_def" | grep -qF "agy-sessions" \
+    || ! printf '%s\n' "$wrap_def" | grep -qxF -- 'ORCA_CLI_COMMAND' \
+    || ! printf '%s\n' "$wrap_def" | grep -qxF -- 'ORCA_WORKTREE_ID' \
+    || ! printf '%s\n' "$wrap_def" | grep -qxF -- 'TERM_PROGRAM' \
+    || [ "$(printf '%s\n' "$wrap_def" | grep -cxF -- "${wrap_scratch_canon}:${wrap_scratch_canon}:rw")" -ne 1 ] \
+    || printf '%s\n' "$wrap_def" | grep -qF "wrap_secret_ssh" \
+    || printf '%s\n' "$wrap_def" | grep -qF ".ssh:rw" \
+    || printf '%s\n' "$wrap_def" | grep -qF "chat-scratch:rw" \
+    || printf '%s\n' "$wrap_nomirror" | grep -qxF -- '--mirror-workdir' \
+    || ! python3 - "$wrap_scratch_canon" "$wrap_agy_sessions_canon" "$wrap_agy_discovery_canon" "$agy_wrap_def" "$agy_wrap_acp" "$agy_wrap_srv" "$agy_wrap_flag_srv" "$agy_wrap_flag_nosrv" "$agy_wrap_shared" <<'PY'
+import sys
+scratch, agy_sess, agy_disc, out_def, out_acp, out_srv, out_flag_srv, out_flag_nosrv, out_shared = sys.argv[1:]
+lines = lambda s: s.splitlines()
+ld = lines(out_def)
+assert "--agent" in ld and ld[ld.index("--agent") + 1] == "agy", ld
+assert "--agent-dot" in ld and ld[ld.index("--agent-dot") + 1] == ".gemini", ld
+assert "--mirror-workdir" in ld, ld
+assert f"{scratch}:{scratch}:rw" in ld, ld
+assert f"{agy_sess}:{agy_sess}:rw" in ld, ld
+assert f"{agy_disc}:{agy_disc}:rw" in ld, ld
+sep = ld.index("--")
+assert ld[sep + 1 : sep + 4] == ["agy", "--no-server", "--add-dir"], ld
+la = lines(out_acp)
+assert la[la.index("--") + 1 :] == ["agy", "--no-server", "acp", "--stdio"], la
+ls = lines(out_srv)
+assert ls[ls.index("--") + 1 :] == ["agy", "server", "status"], ls
+lfs = lines(out_flag_srv)
+assert lfs[lfs.index("--") + 1 :] == ["agy", "--server"], lfs
+lfn = lines(out_flag_nosrv)
+assert lfn[lfn.index("--") + 1 :] == ["agy", "--no-server"], lfn
+lsh = lines(out_shared)
+assert lsh[lsh.index("--") + 1 :] == ["agy", "--version"], lsh
+PY
+  then
+    wrap_ok=0
+    fail "gshell-wrap-claude/agy --mirror-workdir, chat-scratch guard, or --no-server behavior failed"
+  fi
+  if [ "$wrap_ok" -eq 1 ] && command -v shellcheck >/dev/null 2>&1; then
+    if ! shellcheck "$TMP/bin_cfg/gshell-wrap-claude" "$TMP/bin_cfg/gshell-wrap-agy" >/dev/null 2>&1; then
+      wrap_ok=0
+      fail "shellcheck reported issues on generated gshell-wrap-claude or gshell-wrap-agy"
+    fi
+  fi
+  agy_home="$TMP/agy_home"
+  mkdir -p "$agy_home/.gemini/antigravity-cli"
+  printf '{"trustedWorkspaces":["/tmp/existing"],"colorScheme":"dark","enableTerminalSandbox":true}\n' > "$agy_home/.gemini/antigravity-cli/settings.json"
+  HOME="$agy_home" configure_agy_settings 0 >/dev/null 2>&1
+  if [ "$wrap_ok" -eq 1 ] && python3 - "$agy_home/.gemini/antigravity-cli/settings.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert "/workspace" in d["trustedWorkspaces"], d
+assert "/tmp/existing" in d["trustedWorkspaces"], d
+assert d["colorScheme"] == "solarized dark", d
+assert d["enableTerminalSandbox"] is True, d
+PY
+  then
+    pass
+  elif [ "$wrap_ok" -eq 1 ]; then
+    fail "configure_agy_settings did not update trustedWorkspaces/colorScheme while preserving enableTerminalSandbox"
+  fi
 else
-  fail "gshell-wrap-* missing expected scoped --keys / --agent / --agent-dot invocation"
+  fail "gshell-wrap-* missing expected scoped --keys / --agent / --agent-dot / git author / --env-from GH_TOKEN"
 fi
 
 # 11. Existing configs preserved when force=0, overwritten when force=1.
@@ -220,13 +324,17 @@ else
   fail "keys.env not created with 0600 permissions"
 fi
 
-# 15. setup_shell_aliases creates gs-* aliases and is idempotent on repeated runs.
+# 15. setup_shell_aliases creates gs-* and g* aliases and is idempotent on repeated runs.
 GSHELL_RC_FILE="$TMP/test.bashrc" setup_shell_aliases "$TMP/bin_cfg" "$TMP/cfg" 0 >/dev/null 2>&1
 GSHELL_RC_FILE="$TMP/test.bashrc" setup_shell_aliases "$TMP/bin_cfg" "$TMP/cfg" 0 >/dev/null 2>&1
 if grep -q "alias gs-claude=" "$TMP/test.bashrc" \
   && grep -q "alias gs-codex=" "$TMP/test.bashrc" \
   && grep -q "alias gs-agy=" "$TMP/test.bashrc" \
   && grep -q "alias gs-opencode=" "$TMP/test.bashrc" \
+  && grep -q "alias gclaude=" "$TMP/test.bashrc" \
+  && grep -q "alias gcodex=" "$TMP/test.bashrc" \
+  && grep -q "alias gagy=" "$TMP/test.bashrc" \
+  && grep -q "alias gopencode=" "$TMP/test.bashrc" \
   && [ "$(grep -c "penguintech-gshell >>>" "$TMP/test.bashrc")" -eq 1 ]; then
   pass
 else
@@ -293,7 +401,8 @@ assert base["base_image"]["digest"] == "sha256:83f1b064a50512287718d82b40a56aa22
 for pkg in ("bubblewrap", "curl", "git", "jq", "nodejs", "npm", "python3", "ripgrep", "socat"):
     assert pkg in base["apt"], pkg
 assert base["pip"] == [], f"expected minimal base pip empty, got {base['pip']}"
-assert base["npm"] == [], f"expected base npm empty, got {base['npm']}"
+assert "@anthropic-ai/claude-code" in base["npm"], f"missing claude-code in base npm: {base['npm']}"
+assert "@openai/codex" in base["npm"], f"missing codex in base npm: {base['npm']}"
 assert base["binaries"] == [], f"expected minimal base binaries empty, got {base['binaries']}"
 assert base["wrapper_scripts"] == [], f"expected minimal base wrapper_scripts empty, got {base['wrapper_scripts']}"
 
@@ -301,15 +410,11 @@ base_overlays = {o["name"]: o for o in base["host_overlays"]}
 assert base_overlays["gshell-guest"]["required"] is True
 assert base_overlays["gshell-safe-fetch-mcp"]["required"] is False
 for agent_only in ("agy", "opencode"):
-    assert agent_only not in base_overlays, f"{agent_only} should be under agents:, not base host_overlays"
+    assert agent_only in base_overlays and base_overlays[agent_only]["required"] is False, (
+        f"{agent_only} should be optional in base host_overlays: {base_overlays}"
+    )
 
-agents = base["agents"]
-for name in ("claude", "codex", "agy", "opencode"):
-    assert name in agents, f"missing agents.{name}"
-assert "@anthropic-ai/claude-code" in agents["claude"]["npm"]
-assert "@openai/codex" in agents["codex"]["npm"]
-assert any(o["name"] == "agy" for o in agents["agy"]["host_overlays"])
-assert any(o["name"] == "opencode" for o in agents["opencode"]["host_overlays"])
+assert base["agents"] == {}, f"expected empty base agents map for singular rootfs, got {base['agents']}"
 
 # PenguinTech org profile overlay checks.
 for pkg in ("cargo", "rustc", "rustfmt", "shellcheck", "python3-yaml"):
@@ -358,6 +463,7 @@ assert doc["landlock"]["compatibility"] == "best_effort"
 assert doc["resources"] == {"cpus": 4, "mem_mib": 4096, "pids_max": 1024, "nofile": 65536}
 gv = doc["gvisor"]
 assert gv["linux_platform"] == "systrap"
+assert gv["rootfs_mode"] == "auto"
 assert gv["macos_platform"] == "hvf"
 assert gv["overlay"] == "memory"
 assert gv["directfs"] is False
@@ -365,8 +471,32 @@ assert gv["allow_userns"] is True
 assert gv["guest_landlock"] is True
 assert gv["enforce_tls_sni"] is True
 assert gv["enforce_binary_identity"] is True
-assert doc["env"]["pass_through"] == ["TERM", "COLORTERM", "LANG", "LC_ALL", "NO_COLOR", "FORCE_COLOR", "TZ", "EDITOR", "VISUAL"]
-assert doc["env"]["set"] == {}
+assert doc["env"]["pass_through"] == [
+    "TERM",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "COLORTERM",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "NO_COLOR",
+    "FORCE_COLOR",
+    "COLUMNS",
+    "LINES",
+    "TZ",
+    "EDITOR",
+    "VISUAL",
+    "CLAUDE_CODE_NO_FLICKER",
+    "CLAUDE_CODE_FORCE_SYNC_OUTPUT",
+    "CLAUDE_CODE_DISABLE_MOUSE",
+    "CLAUDE_CODE_ALT_SCREEN_FULL_REPAINT",
+]
+assert doc["env"]["set"] == {
+    "DO_NOT_TRACK": "1",
+    "DISABLE_TELEMETRY": "1",
+    "DISABLE_ERROR_REPORTING": "1",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+}
 
 np = doc["network_policies"]
 for g in ("model_providers", "github", "package_registries", "cdn_releases", "public_docs", "searxng_local", "gemini_google", "claude_auth", "codex_openai", "opencode_upstream"):
@@ -387,7 +517,33 @@ searx_eps = {(e["host"], e["port"], e.get("allow_private")) for e in np["searxng
 assert ("host.gshell.internal", 18888, True) in searx_eps
 assert ("host.openshell.internal", 18888, True) in searx_eps
 
+# Git HTTPS remote helper allowlists and declarative GitHub MCP entry.
+for section_name, section_map in (("network_policies", np), ("credentials", doc["credentials"])):
+    gh_bins = {b["path"] for b in section_map["github"]["binaries"]}
+    for helper in (
+        "/usr/lib/git-core/git-remote-http",
+        "/usr/lib/git-core/git-remote-https",
+        "/usr/libexec/git-core/git-remote-http",
+        "/usr/libexec/git-core/git-remote-https",
+    ):
+        assert helper in gh_bins, f"missing {helper} in {section_name}.github.binaries"
+
+gh_mcp = doc["mcp_servers"]["github"]
+assert gh_mcp["transport"] == "http"
+assert gh_mcp["url"] == "https://api.githubcopilot.com/mcp/"
+assert gh_mcp["auth"]["mode"] == "github_oauth2"
+
+# Terminal capability & TUI pass-through checks.
+for env_var in ("TERM_PROGRAM", "LC_CTYPE", "CLAUDE_CODE_NO_FLICKER"):
+    assert env_var in doc["env"]["pass_through"], f"missing {env_var} in env.pass_through"
+
 # PenguinTech org policy overlay checks.
+assert {
+    "host": "~/.agents",
+    "guest": "/root/.agents",
+    "read_only": True,
+    "optional": True,
+} in prof["filesystem_policy"]["mounts"]
 assert {
     "host": "~/.agents",
     "guest": "/sandbox/.agents",
@@ -685,8 +841,18 @@ else
   fail "package-gshell.sh or gshell-weekly-packages.yml validation failed"
 fi
 
-# 34. Validate test/live-sandbox-test.sh CLI help, dry-run output, and unknown-flag failure.
+# 34. Validate test/live-sandbox-test.sh CLI help, dry-run output, CapEff check, one_line log stripping, and unknown-flag failure.
 LIVE_TEST_SCRIPT="${REPO_ROOT}/test/live-sandbox-test.sh"
+one_line_check_out="$(bash -c '
+  set -euo pipefail
+  eval "$(sed -n "/^one_line() {/,/^}/p" "$1")"
+  sample="$(printf "%s\n%s\n%s\n%s\n" \
+    "{\"fields\":{\"base\":\"/tmp/a\",\"count\":1},\"level\":\"DEBUG\",\"message\":\"discovered manifest overlay files\"}" \
+    "{\"fields\":{\"base\":\"/tmp/a\",\"overlays\":1},\"level\":\"DEBUG\",\"message\":\"loaded layered YAML manifest\"}" \
+    "Running as unit: run-p123.scope; invocation ID: abc" \
+    "gshell-guest error: failed to spawn command: EPERM")"
+  one_line "$sample"
+' _ "$LIVE_TEST_SCRIPT" 2>&1)"
 if [ -x "$LIVE_TEST_SCRIPT" ] \
   && bash "$LIVE_TEST_SCRIPT" --help >"$TMP/live_help.out" 2>&1 \
   && grep -qF -- "--prefix" "$TMP/live_help.out" \
@@ -694,15 +860,253 @@ if [ -x "$LIVE_TEST_SCRIPT" ] \
   && grep -qF -- "--standalone" "$TMP/live_help.out" \
   && bash "$LIVE_TEST_SCRIPT" --dry-run --prefix /tmp/gshell-try --refresh --agent claude >"$TMP/live_dry.out" 2>&1 \
   && grep -qF "/tmp/gshell-try/bin/gshell" "$TMP/live_dry.out" \
-  && grep -qF "tools sync" "$TMP/live_dry.out" \
+  && grep -qF -- "--skip-aliases" "$TMP/live_dry.out" \
+  && grep -qF -- "--skip-mcp" "$TMP/live_dry.out" \
+  && grep -qF "safe_fetch_mcp" "$TMP/live_dry.out" \
+  && grep -qF "git_subdir_and_https" "$TMP/live_dry.out" \
+  && grep -qF "github_mcp_gateway" "$TMP/live_dry.out" \
   && grep -qF "bwrap" "$TMP/live_dry.out" \
   && grep -qF "landlock" "$TMP/live_dry.out" \
+  && grep -qF "daemon stop" "${REPO_ROOT}/scripts/setup-gshell.sh" \
+  && grep -qF "MainPID" "${REPO_ROOT}/scripts/setup-gshell.sh" \
   && grep -qF "evil.example.org" "$TMP/live_dry.out" \
+  && grep -qF "egress_allow" "$TMP/live_dry.out" \
+  && grep -qF "api.anthropic.com" "$TMP/live_dry.out" \
+  && bash "$LIVE_TEST_SCRIPT" --dry-run --prefix /tmp/gshell-try --refresh --agent agy >"$TMP/live_agy_dry.out" 2>&1 \
+  && grep -qF "generativelanguage.googleapis.com" "$TMP/live_agy_dry.out" \
+  && grep -qF "dbus_keyring" "$TMP/live_agy_dry.out" \
+  && grep -qF "git_hooks_and_sign" "$TMP/live_agy_dry.out" \
+  && ( [ "$(uname -s)" != "Linux" ] || ( grep -qF "rootfs_mode: host" "$TMP/live_dry.out" && ! grep -qF "rootfs build" "$TMP/live_dry.out" ) ) \
+  && bash "$LIVE_TEST_SCRIPT" --dry-run --prefix /tmp/gshell-try --rootfs-mode image --refresh --agent claude >"$TMP/live_img_dry.out" 2>&1 \
+  && grep -qF "rootfs_mode: image" "$TMP/live_img_dry.out" \
+  && grep -qF "tools sync" "$TMP/live_img_dry.out" \
+  && bash "$LIVE_TEST_SCRIPT" --dry-run --prefix /tmp/gshell-try --rebuild-rootfs --agent claude >"$TMP/live_rebuild_dry.out" 2>&1 \
+  && grep -qF "rootfs build" "$TMP/live_rebuild_dry.out" \
+  && grep -qF "rootfs_needs_rebuild" "$LIVE_TEST_SCRIPT" \
+  && grep -qF "CapEff:" "$LIVE_TEST_SCRIPT" \
+  && grep -qF "0000000000000000" "$LIVE_TEST_SCRIPT" \
+  && [ "$one_line_check_out" = "gshell-guest error: failed to spawn command: EPERM" ] \
   && ! bash "$LIVE_TEST_SCRIPT" --bogus-flag >"$TMP/live_bad.out" 2>&1; then
   pass
 else
-  fail "live-sandbox-test.sh CLI/dry-run validation failed"
+  fail "live-sandbox-test.sh CLI/dry-run/CapEff/one_line validation failed (one_line='$one_line_check_out')"
+fi
+
+# 35. configure_agent_mcp_servers registers penguintech-safe-fetch and github across all 4 agents without clobbering existing config and honors force_cfg.
+FAKE_MCP_HOME="$TMP/fake_mcp_home"
+mkdir -p "$FAKE_MCP_HOME/.codex" "$FAKE_MCP_HOME/.gemini/config" "$FAKE_MCP_HOME/.config/opencode"
+printf '{"oauthAccount":{"id":"keep-me"},"mcpServers":{"other":{"command":"x","args":[]}}}\n' > "$FAKE_MCP_HOME/.claude.json"
+printf '[model]\nname = "gpt"\n\n[mcp_servers.existing]\ncommand = "keep"\nargs = []\n' > "$FAKE_MCP_HOME/.codex/config.toml"
+printf '{"mcpServers":{"other":{"command":"y","args":[]}}}\n' > "$FAKE_MCP_HOME/.gemini/config/mcp_config.json"
+printf '{"mcp":{"other":{"type":"local","command":["z"],"enabled":true}}}\n' > "$FAKE_MCP_HOME/.config/opencode/opencode.json"
+mcp_cfg_ok=1
+if HOME="$FAKE_MCP_HOME" bash -c '
+  set -euo pipefail
+  source "$1"
+  configure_agent_mcp_servers "/tmp/bin" 0 0 "claude,codex,agy,opencode"
+  # Re-run with force=0 should preserve custom overrides.
+  python3 - "$HOME/.claude.json" <<'\''PY'\''
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p, "r", encoding="utf-8"))
+d["mcpServers"]["penguintech-safe-fetch"] = {"type": "stdio", "command": "custom-mcp", "args": []}
+d["mcpServers"]["github"] = {"type": "stdio", "command": "custom-gh", "args": []}
+json.dump(d, open(p, "w", encoding="utf-8"))
+PY
+  configure_agent_mcp_servers "/tmp/bin" 0 0 "claude,codex,agy,opencode"
+' _ "$SETUP_SCRIPT" >"$TMP/mcp_cfg.out" 2>&1; then
+  if ! python3 - "$FAKE_MCP_HOME" <<'PY'
+import json, os, sys
+home = sys.argv[1]
+c = json.load(open(os.path.join(home, ".claude.json"), encoding="utf-8"))
+assert c["oauthAccount"]["id"] == "keep-me"
+assert c["mcpServers"]["other"]["command"] == "x"
+assert c["mcpServers"]["penguintech-safe-fetch"]["command"] == "custom-mcp", c
+assert c["mcpServers"]["github"]["command"] == "custom-gh", c
+a = json.load(open(os.path.join(home, ".gemini/config/mcp_config.json"), encoding="utf-8"))
+assert a["mcpServers"]["other"]["command"] == "y"
+assert a["mcpServers"]["penguintech-safe-fetch"] == {"command": "gshell-safe-fetch-mcp", "args": []}
+assert a["mcpServers"]["github"] == {"command": "gshell-mcp-bridge", "args": ["--server", "github"]}
+o = json.load(open(os.path.join(home, ".config/opencode/opencode.json"), encoding="utf-8"))
+assert o["mcp"]["other"]["command"] == ["z"]
+assert o["mcp"]["penguintech-safe-fetch"] == {"type": "local", "command": ["gshell-safe-fetch-mcp"], "enabled": True}
+assert o["mcp"]["github"] == {"type": "local", "command": ["gshell-mcp-bridge", "--server", "github"], "enabled": True}
+t = open(os.path.join(home, ".codex/config.toml"), encoding="utf-8").read()
+assert "[mcp_servers.existing]" in t and "[mcp_servers.penguintech-safe-fetch]" in t and "[mcp_servers.github]" in t
+PY
+  then
+    mcp_cfg_ok=0
+  fi
+  if [ "$mcp_cfg_ok" -eq 1 ] && HOME="$FAKE_MCP_HOME" bash -c '
+    set -euo pipefail
+    source "$1"
+    configure_agent_mcp_servers "/tmp/bin" 0 1 "claude,codex"
+  ' _ "$SETUP_SCRIPT" >"$TMP/mcp_cfg_force.out" 2>&1; then
+    if ! python3 - "$FAKE_MCP_HOME" <<'PY'
+import json, os, sys
+home = sys.argv[1]
+c = json.load(open(os.path.join(home, ".claude.json"), encoding="utf-8"))
+assert c["mcpServers"]["penguintech-safe-fetch"]["command"] == "gshell-safe-fetch-mcp", c
+assert c["mcpServers"]["github"] == {"type": "stdio", "command": "gshell-mcp-bridge", "args": ["--server", "github"]}, c
+t = open(os.path.join(home, ".codex/config.toml"), encoding="utf-8").read()
+assert t.count("[mcp_servers.penguintech-safe-fetch]") == 1, t
+assert t.count("[mcp_servers.github]") == 1, t
+assert "command = \"gshell-safe-fetch-mcp\"" in t, t
+assert "command = \"gshell-mcp-bridge\"" in t, t
+PY
+    then
+      mcp_cfg_ok=0
+    fi
+  else
+    mcp_cfg_ok=0
+  fi
+else
+  mcp_cfg_ok=0
+fi
+if [ "$mcp_cfg_ok" -eq 1 ]; then
+  pass
+else
+  fail "configure_agent_mcp_servers failed validation"
+fi
+
+# 23. `make firecrawl` runs only the Firecrawl step, and a dry run writes nothing.
+FC_DRY_CFG="$TMP/dry_cfg_fc"
+if GSHELL_INSTALL_DIR="$TMP/dry_bin_fc" GSHELL_CONFIG_DIR="$FC_DRY_CFG" \
+  make --no-print-directory -C "$REPO_ROOT" firecrawl FIRECRAWL_ARGS=--dry-run >"$TMP/dry_fc.out" 2>&1 \
+  && grep -q "\[dry-run\] Would install opt-in Firecrawl" "$TMP/dry_fc.out" \
+  && ! grep -qiE "gvisor|searxng|rootfs|Install directory" "$TMP/dry_fc.out" \
+  && [ ! -e "$FC_DRY_CFG" ] && [ ! -e "$TMP/dry_bin_fc" ]; then
+  pass
+else
+  cat "$TMP/dry_fc.out" >&2
+  fail "make firecrawl did not run the Firecrawl step alone"
+fi
+
+# 24. `make setup` never touches Firecrawl.
+if make -n -C "$REPO_ROOT" setup >"$TMP/make_setup.out" 2>&1 \
+  && GSHELL_INSTALL_DIR="$TMP/dry_bin_nofc" GSHELL_CONFIG_DIR="$TMP/dry_cfg_nofc" bash -c \
+  'uname() { if [ "$1" = -s ]; then echo Linux; else echo x86_64; fi; }; export -f uname; exec bash "$0" --dry-run --skip-rootfs --skip-searxng --skip-gvisor' \
+  "$SETUP_SCRIPT" >"$TMP/dry_nofc.out" 2>&1 \
+  && ! grep -qi "firecrawl" "$TMP/make_setup.out" "$TMP/dry_nofc.out"; then
+  pass
+else
+  fail "make setup failed or mentions Firecrawl"
+fi
+
+# 25. compose.yaml structure: egress/ingress only on edge, backend internal, single loopback port,
+#     every image digest-pinned or a required variable, required secrets have no defaults.
+if python3 - "${REPO_ROOT}/config/gshell/firecrawl/compose.yaml" >"$TMP/fc_compose.out" 2>&1 <<'PY'
+import re, sys
+import yaml
+
+with open(sys.argv[1], encoding="utf-8") as fh:
+    doc = yaml.safe_load(fh)
+
+assert doc.get("name") == "penguintech-firecrawl", "project name"
+nets = doc["networks"]
+assert nets["backend"].get("internal") is True, "backend must be internal"
+assert not nets["edge"].get("internal", False), "edge must be a normal bridge"
+
+services = doc["services"]
+for absent in ("foundationdb", "foundationdb-init"):
+    assert absent not in services, absent
+for name in ("api", "playwright-service", "redis", "rabbitmq", "nuq-postgres", "egress-proxy", "ingress"):
+    assert name in services, name
+
+on_edge = {n for n, s in services.items() if "edge" in (s.get("networks") or [])}
+assert on_edge == {"egress-proxy", "ingress"}, on_edge
+for name, svc in services.items():
+    assert "backend" in (svc.get("networks") or []), name + " must join backend"
+    if name not in on_edge:
+        assert "ports" not in svc and "extra_hosts" not in svc, name + " has host ports or extra_hosts"
+
+published = []
+for name, svc in services.items():
+    for p in svc.get("ports") or []:
+        published.append((name, str(p)))
+assert published == [("ingress", "127.0.0.1:18889:3002")], published
+
+digest = re.compile(r"^[a-z0-9./-]+(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$")
+required = re.compile(r"^\$\{[A-Z_][A-Z0-9_]*:\?[^}]*\}$")
+for name, svc in services.items():
+    image = svc.get("image")
+    if image is None:
+        continue
+    assert digest.match(image) or required.match(image), name + " image not pinned: " + image
+
+for key in ("POSTGRES_PASSWORD", "BULL_AUTH_KEY"):
+    seen = False
+    for name, svc in services.items():
+        env = svc.get("environment") or {}
+        if isinstance(env, dict) and key in env:
+            seen = True
+            assert str(env[key]).strip('"') == "${%s:?}" % key, (name, key, env[key])
+    assert seen, key
+
+for name in ("egress-proxy", "ingress"):
+    svc = services[name]
+    assert svc.get("read_only") is True, name + " read_only"
+    assert str(svc.get("user")) == "65534:65534", name + " user"
+    assert svc.get("cap_drop") == ["ALL"], name + " cap_drop"
+    assert "no-new-privileges:true" in (svc.get("security_opt") or []), name + " no-new-privileges"
+    assert svc.get("healthcheck"), name + " healthcheck"
+PY
+then
+  pass
+else
+  cat "$TMP/fc_compose.out" >&2
+  fail "firecrawl compose.yaml structural check failed"
+fi
+
+# 26. setup_firecrawl keeps the stack only when direct egress is proven blocked.
+FC_BIN="$TMP/fc_bin"
+mkdir -p "$FC_BIN"
+cat > "$FC_BIN/nerdctl" <<'FAKE_RT'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_LOG"
+case "$*" in
+  "image inspect"*) echo "docker.io/library/x@sha256:abc " ;;
+  *" exec "*playwright-service*) printf '%s\n' "$FAKE_PLAYWRIGHT" ;;
+  *" exec "*) printf '%s\n' "$FAKE_API" ;;
+esac
+FAKE_RT
+chmod +x "$FC_BIN/nerdctl"
+fc_case() { # <name> <api probe> <playwright probe> <expected rc: 0|1> <expected down calls>
+  local rc=0 downs
+  FAKE_API="$2" FAKE_PLAYWRIGHT="$3" FAKE_LOG="$TMP/fc_$1.log" PATH="$FC_BIN:$PATH" GSHELL_FIRECRAWL_PROBE_DELAY=0 \
+    bash -c 'source "$1"; setup_firecrawl "$2" "$3" 0' fc-test "$SETUP_SCRIPT" "$REPO_ROOT" "$TMP/fc_$1_cfg" \
+    >"$TMP/fc_$1.out" 2>&1 || rc=1
+  downs="$(grep -c ' down' "$TMP/fc_$1.log" || true)"
+  if [ "$rc" = "$4" ] && [ "$downs" = "$5" ]; then
+    pass
+  else
+    cat "$TMP/fc_$1.out" >&2
+    fail "firecrawl egress check '$1': rc=$rc downs=$downs (expected rc=$4 downs=$5)"
+  fi
+}
+fc_case blocked egress-blocked egress-blocked 0 0
+fc_case api_open egress-open egress-blocked 1 1
+fc_case browser_open egress-blocked egress-open 1 1
+fc_case unknown "" "" 1 1
+
+# 27. update-gshell.sh --help, --dry-run, selective --agents/--skip-* flags, and invalid agent rejection.
+UPDATE_SCRIPT="${REPO_ROOT}/scripts/update-gshell.sh"
+if [ -x "$UPDATE_SCRIPT" ] \
+  && bash "$UPDATE_SCRIPT" --help >"$TMP/upd_help.out" 2>&1 \
+  && grep -qF "update-gshell.sh" "$TMP/upd_help.out" \
+  && bash "$UPDATE_SCRIPT" --dry-run --profile penguintech --agents claude,codex,agy --install-dir "$TMP/upd_bin" --config-dir "$TMP/upd_cfg" >"$TMP/upd_dry.out" 2>&1 \
+  && grep -qF "setup-gshell.sh --profile penguintech --force-config --skip-rootfs --skip-searxng" "$TMP/upd_dry.out" \
+  && grep -qF "install-apparmor-ubuntu.sh --install-dir $TMP/upd_bin" "$TMP/upd_dry.out" \
+  && grep -qF "live-sandbox-test.sh --agent agy" "$TMP/upd_dry.out" \
+  && grep -qF "setup-orca.sh --install-dir $TMP/upd_bin --agents claude,codex,agy --force --skip-if-running --dry-run" "$TMP/upd_dry.out" \
+  && bash "$UPDATE_SCRIPT" --dry-run --skip-live --skip-orca --skip-apparmor --install-dir "$TMP/upd_bin" --config-dir "$TMP/upd_cfg" >"$TMP/upd_skip.out" 2>&1 \
+  && ! grep -qF "live-sandbox-test.sh" "$TMP/upd_skip.out" \
+  && ! grep -qF "setup-orca.sh" "$TMP/upd_skip.out" \
+  && ! bash "$UPDATE_SCRIPT" --dry-run --agents bogus >"$TMP/upd_bad.out" 2>&1; then
+  pass
+else
+  fail "update-gshell.sh --help / --dry-run / --skip-* / invalid agent validation failed"
 fi
 
 echo "gshell scripts tests: $PASS passed, $FAIL failed"
-[ "$FAIL" -eq 0 ] && [ "$PASS" -ge 22 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$PASS" -ge 25 ] || exit 1

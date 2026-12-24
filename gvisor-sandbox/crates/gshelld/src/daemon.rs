@@ -7,8 +7,17 @@ use crate::reaper;
 use gshell_core::agent::AgentKind;
 use gshell_core::crypto::generate_capability_token;
 use gshell_core::flags::FeatureFlags;
+use gshell_core::git_sign::{
+    start_tcp_git_sign_bridge, start_uds_git_sign_bridge, GitSignBridgeConfig, GitSignHandle,
+};
 use gshell_core::ipc::{
-    default_control_key_path, send_daemon_request, DaemonRequest, DaemonResponse, SandboxRecord,
+    default_control_key_path, send_daemon_request, DaemonRequest, DaemonResponse, OrcaLabels,
+    SandboxRecord,
+};
+use gshell_core::mcp_bridge::{
+    find_host_mcp_http_bridge, find_host_safe_fetch_mcp, start_tcp_mcp_bridge,
+    start_tcp_mcp_gateway, start_uds_mcp_bridge, start_uds_mcp_gateway, McpBridgeConfig,
+    McpBridgeHandle, McpGatewayConfig,
 };
 use gshell_core::peer_cred::{
     ensure_user_scoped_dir, verify_uds_peer_same_user, write_secret_file_0600,
@@ -81,6 +90,12 @@ pub struct ManagedSandbox {
     pub record: SandboxRecord,
     /// Active egress proxy handle, cleared once stopped or deregistered.
     pub proxy: Option<EgressProxyHandle>,
+    /// Active host-side safe-fetch MCP bridge handle, if available.
+    pub mcp_bridge: Option<McpBridgeHandle>,
+    /// Active multiplexed host MCP gateway handle (`mcp_servers:`), if enabled.
+    pub mcp_gateway: Option<McpBridgeHandle>,
+    /// Active host-side git commit/tag signing proxy handle, if enabled.
+    pub git_sign: Option<GitSignHandle>,
     /// Per-sandbox socket directory under `<state_dir>/sandboxes/<id>`.
     pub socket_dir: PathBuf,
 }
@@ -156,6 +171,15 @@ impl DaemonState {
     /// Prevents orphaned listener threads or leftover socket files on shutdown.
     fn shutdown_all_proxies(&mut self) {
         for entry in self.sandboxes.values_mut() {
+            if let Some(gs) = entry.git_sign.take() {
+                gs.shutdown();
+            }
+            if let Some(gw) = entry.mcp_gateway.take() {
+                gw.shutdown();
+            }
+            if let Some(mcp) = entry.mcp_bridge.take() {
+                mcp.shutdown();
+            }
             if let Some(proxy) = entry.proxy.take() {
                 proxy.shutdown();
             }
@@ -462,6 +486,12 @@ fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -> Daem
             version: env!("CARGO_PKG_VERSION").to_string(),
             pid: std::process::id(),
             active_sandboxes: guard.active_count(),
+            exe_path: std::env::current_exe().ok().map(|p| {
+                fs::canonicalize(&p)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .into_owned()
+            }),
         },
         DaemonRequest::RegisterSandbox {
             sandbox_id,
@@ -472,6 +502,8 @@ fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -> Daem
             require_hmac,
             agent,
             policy_overlays,
+            extra_binary_aliases,
+            orca,
         } => register_sandbox(
             &mut guard,
             sandbox_id,
@@ -482,6 +514,8 @@ fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -> Daem
             require_hmac,
             agent,
             policy_overlays,
+            extra_binary_aliases,
+            orca,
         ),
         DaemonRequest::UpdateSandboxPid { sandbox_id, pid } => {
             let Some(entry) = guard.sandboxes.get_mut(&sandbox_id) else {
@@ -506,6 +540,15 @@ fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -> Daem
                     message: format!("unknown sandbox_id: {sandbox_id}"),
                 };
             };
+            if let Some(gs) = entry.git_sign.take() {
+                gs.shutdown();
+            }
+            if let Some(gw) = entry.mcp_gateway.take() {
+                gw.shutdown();
+            }
+            if let Some(mcp) = entry.mcp_bridge.take() {
+                mcp.shutdown();
+            }
             if let Some(proxy) = entry.proxy.take() {
                 proxy.shutdown();
             }
@@ -538,6 +581,15 @@ fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -> Daem
                 if let Err(err) = reaper::terminate_process(pid) {
                     return DaemonResponse::Error { message: err };
                 }
+            }
+            if let Some(gs) = entry.git_sign.take() {
+                gs.shutdown();
+            }
+            if let Some(gw) = entry.mcp_gateway.take() {
+                gw.shutdown();
+            }
+            if let Some(mcp) = entry.mcp_bridge.take() {
+                mcp.shutdown();
             }
             if let Some(proxy) = entry.proxy.take() {
                 proxy.shutdown();
@@ -628,6 +680,8 @@ fn register_sandbox(
     require_hmac: bool,
     agent: Option<AgentKind>,
     policy_overlays: Vec<String>,
+    extra_binary_aliases: BTreeMap<String, Vec<String>>,
+    orca: Option<OrcaLabels>,
 ) -> DaemonResponse {
     let policy_file = Path::new(&policy_path);
     let overlay_paths: Vec<PathBuf> = policy_overlays.iter().map(PathBuf::from).collect();
@@ -644,10 +698,11 @@ fn register_sandbox(
             message: format!("invalid policy {policy_path}: {}", errs.join("; ")),
         };
     }
-    let effective_policy = match agent {
+    let mut effective_policy = match agent {
         Some(a) => policy.scoped_for_agent(a),
         None => policy,
     };
+    let applied_aliases = effective_policy.apply_binary_aliases(&extra_binary_aliases, agent);
 
     let sandbox_id = match requested_id.filter(|s| !s.trim().is_empty()) {
         Some(id) => {
@@ -685,6 +740,7 @@ fn register_sandbox(
         return DaemonResponse::Error { message: err };
     }
 
+    let enabled_mcp_servers = effective_policy.enabled_mcp_servers();
     let proxy_cfg = ProxySessionConfig {
         sandbox_id: sandbox_id.clone(),
         policy: Arc::new(effective_policy),
@@ -694,6 +750,7 @@ fn register_sandbox(
         host_gateway_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
     };
 
+    let is_tcp = listen_tcp.is_some();
     let (proxy, egress_uds, egress_tcp) = match listen_tcp {
         Some(tcp_str) => {
             let tcp_addr: SocketAddr = match tcp_str.parse() {
@@ -738,6 +795,161 @@ fn register_sandbox(
         }
     };
 
+    let (mcp_bridge, mcp_uds, mcp_tcp) = if let Some(mcp_binary) = find_host_safe_fetch_mcp() {
+        let mcp_cfg = McpBridgeConfig {
+            sandbox_id: sandbox_id.clone(),
+            hmac_secret: hmac_secret.clone(),
+            mcp_binary,
+            max_concurrent: 8,
+        };
+        if is_tcp {
+            let addr: SocketAddr = "127.0.0.1:0".parse().expect("valid loopback addr");
+            match start_tcp_mcp_bridge(addr, mcp_cfg) {
+                Ok(handle) => {
+                    let bound = handle.local_tcp_addr().map(|a| a.to_string());
+                    (Some(handle), None, bound)
+                }
+                Err(err) => {
+                    proxy.shutdown();
+                    let _ = fs::remove_dir_all(&socket_dir);
+                    return DaemonResponse::Error {
+                        message: format!("failed to start TCP MCP bridge: {err}"),
+                    };
+                }
+            }
+        } else {
+            let mcp_sock = socket_dir.join("mcp.sock");
+            match start_uds_mcp_bridge(&mcp_sock, mcp_cfg) {
+                Ok(handle) => {
+                    let actual_mcp_uds = handle
+                        .uds_path()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| mcp_sock.to_string_lossy().into_owned());
+                    (Some(handle), Some(actual_mcp_uds), None)
+                }
+                Err(err) => {
+                    proxy.shutdown();
+                    let _ = fs::remove_dir_all(&socket_dir);
+                    return DaemonResponse::Error {
+                        message: format!("failed to start UDS MCP bridge: {err}"),
+                    };
+                }
+            }
+        }
+    } else {
+        (None, None, None)
+    };
+
+    let (mcp_gateway, mcp_gateway_uds, mcp_gateway_tcp) =
+        if guard.flags.mcp_gateway_enabled() && !enabled_mcp_servers.is_empty() {
+            let gw_cfg = McpGatewayConfig {
+                sandbox_id: sandbox_id.clone(),
+                hmac_secret: hmac_secret.clone(),
+                servers: enabled_mcp_servers,
+                http_bridge_binary: find_host_mcp_http_bridge(),
+                max_concurrent: 16,
+            };
+            if is_tcp {
+                let addr: SocketAddr = "127.0.0.1:0".parse().expect("valid loopback addr");
+                match start_tcp_mcp_gateway(addr, gw_cfg) {
+                    Ok(handle) => {
+                        let bound = handle.local_tcp_addr().map(|a| a.to_string());
+                        (Some(handle), None, bound)
+                    }
+                    Err(err) => {
+                        if let Some(m) = mcp_bridge {
+                            m.shutdown();
+                        }
+                        proxy.shutdown();
+                        let _ = fs::remove_dir_all(&socket_dir);
+                        return DaemonResponse::Error {
+                            message: format!("failed to start TCP MCP gateway: {err}"),
+                        };
+                    }
+                }
+            } else {
+                let gw_sock = socket_dir.join("mcp-gateway.sock");
+                match start_uds_mcp_gateway(&gw_sock, gw_cfg) {
+                    Ok(handle) => {
+                        let actual_gw_uds = handle
+                            .uds_path()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| gw_sock.to_string_lossy().into_owned());
+                        (Some(handle), Some(actual_gw_uds), None)
+                    }
+                    Err(err) => {
+                        if let Some(m) = mcp_bridge {
+                            m.shutdown();
+                        }
+                        proxy.shutdown();
+                        let _ = fs::remove_dir_all(&socket_dir);
+                        return DaemonResponse::Error {
+                            message: format!("failed to start UDS MCP gateway: {err}"),
+                        };
+                    }
+                }
+            }
+        } else {
+            (None, None, None)
+        };
+
+    let (git_sign, git_sign_uds, git_sign_tcp) = if guard.flags.git_sign_enabled() {
+        let gs_cfg = GitSignBridgeConfig {
+            sandbox_id: sandbox_id.clone(),
+            hmac_secret: hmac_secret.clone(),
+            max_concurrent: 2,
+        };
+        if is_tcp {
+            let addr: SocketAddr = "127.0.0.1:0".parse().expect("valid loopback addr");
+            match start_tcp_git_sign_bridge(addr, gs_cfg, Some(Arc::clone(&guard.audit_events))) {
+                Ok(handle) => {
+                    let bound = handle.local_tcp_addr().map(|a| a.to_string());
+                    (Some(handle), None, bound)
+                }
+                Err(err) => {
+                    if let Some(g) = mcp_gateway {
+                        g.shutdown();
+                    }
+                    if let Some(m) = mcp_bridge {
+                        m.shutdown();
+                    }
+                    proxy.shutdown();
+                    let _ = fs::remove_dir_all(&socket_dir);
+                    return DaemonResponse::Error {
+                        message: format!("failed to start TCP git-sign bridge: {err}"),
+                    };
+                }
+            }
+        } else {
+            let gs_sock = socket_dir.join("git-sign.sock");
+            match start_uds_git_sign_bridge(&gs_sock, gs_cfg, Some(Arc::clone(&guard.audit_events)))
+            {
+                Ok(handle) => {
+                    let actual_gs_uds = handle
+                        .uds_path()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| gs_sock.to_string_lossy().into_owned());
+                    (Some(handle), Some(actual_gs_uds), None)
+                }
+                Err(err) => {
+                    if let Some(g) = mcp_gateway {
+                        g.shutdown();
+                    }
+                    if let Some(m) = mcp_bridge {
+                        m.shutdown();
+                    }
+                    proxy.shutdown();
+                    let _ = fs::remove_dir_all(&socket_dir);
+                    return DaemonResponse::Error {
+                        message: format!("failed to start UDS git-sign bridge: {err}"),
+                    };
+                }
+            }
+        }
+    } else {
+        (None, None, None)
+    };
+
     let now = unix_time_secs();
     let record = SandboxRecord {
         sandbox_id: sandbox_id.clone(),
@@ -752,6 +964,8 @@ fn register_sandbox(
         last_activity_secs: now,
         status: "running".to_string(),
         agent: agent.map(|a| a.as_str().to_string()),
+        // Display and correlation hints only; re-validated here, never used for policy.
+        orca: orca.map(|labels| labels.sanitized()),
     };
 
     guard.sandboxes.insert(
@@ -759,6 +973,9 @@ fn register_sandbox(
         ManagedSandbox {
             record,
             proxy: Some(proxy),
+            mcp_bridge,
+            mcp_gateway,
+            git_sign,
             socket_dir,
         },
     );
@@ -767,11 +984,26 @@ fn register_sandbox(
         return DaemonResponse::Error { message: err };
     }
 
+    tracing::debug!(
+        sandbox_id = %sandbox_id,
+        alias_keys = extra_binary_aliases.len(),
+        binary_aliases_applied = applied_aliases,
+        mcp_enabled = mcp_uds.is_some() || mcp_tcp.is_some(),
+        git_sign_enabled = git_sign_uds.is_some() || git_sign_tcp.is_some(),
+        "applied host binary aliases to sandbox policy"
+    );
     tracing::info!(sandbox_id = %sandbox_id, "registered sandbox and started egress proxy");
     DaemonResponse::SandboxRegistered {
         sandbox_id,
         egress_uds,
         egress_tcp,
         hmac_secret,
+        binary_aliases_applied: Some(applied_aliases),
+        mcp_uds,
+        mcp_tcp,
+        mcp_gateway_uds,
+        mcp_gateway_tcp,
+        git_sign_uds,
+        git_sign_tcp,
     }
 }

@@ -514,7 +514,11 @@ impl ToolsManifest {
 
         if !self.npm.is_empty() {
             let pkgs: Vec<String> = self.npm.iter().map(|p| shell_quote(p)).collect();
-            script.push_str(&format!("npm install -g {}\n\n", pkgs.join(" ")));
+            script.push_str("export NPM_CONFIG_CACHE=/tmp/npm-cache\n");
+            script.push_str(&format!(
+                "npm install -g --no-audit --no-fund {}\n\n",
+                pkgs.join(" ")
+            ));
         }
 
         for bin in &self.binaries {
@@ -820,7 +824,8 @@ host_overlays:
         assert!(full.contains("mkdir -p /workspace /sandbox /mnt /run/gshell /opt/gshell-agent"));
         assert!(full.contains("apt-get install -y --no-install-recommends 'curl' 'git'"));
         assert!(full.contains("--break-system-packages 'httpx'"));
-        assert!(full.contains("npm install -g '@anthropic-ai/claude-code'"));
+        assert!(full.contains("export NPM_CONFIG_CACHE=/tmp/npm-cache"));
+        assert!(full.contains("npm install -g --no-audit --no-fund '@anthropic-ai/claude-code'"));
         assert!(full.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
         assert!(full.contains("[gshell] Installing %s...\\n' 'ripgrep (14.1.0)'"));
         assert!(full.contains("sha256 mismatch for %s"));
@@ -932,23 +937,39 @@ wrapper_scripts:
         let manifest = ToolsManifest::from_yaml_file(&path).expect("parse minimal tools.yaml");
         manifest.validate().expect("validate minimal tools.yaml");
         assert!(manifest.pip.is_empty());
-        assert!(manifest.npm.is_empty());
+        assert_eq!(
+            manifest.npm,
+            vec![
+                "@anthropic-ai/claude-code".to_string(),
+                "@openai/codex".to_string()
+            ]
+        );
         assert!(manifest.binaries.is_empty());
         assert!(manifest.wrapper_scripts.is_empty());
         assert!(manifest
             .host_overlays
             .iter()
             .any(|o| o.name == "gshell-guest" && o.required));
-        for key in ["claude", "codex", "agy", "opencode"] {
-            assert!(manifest.agents.contains_key(key), "missing agent {key}");
-        }
-        let claude_script = manifest
-            .render_agent_provision_script(AgentKind::Claude, "amd64")
-            .expect("render claude")
-            .expect("claude script");
-        assert!(claude_script.contains("export NPM_CONFIG_CACHE=/tmp/npm-cache"));
-        assert!(claude_script
-            .contains("npm install -g --prefix '/opt/gshell-agent' '@anthropic-ai/claude-code'"));
+        assert!(manifest
+            .host_overlays
+            .iter()
+            .any(|o| o.name == "gshell-safe-fetch-mcp" && !o.required));
+        assert!(manifest
+            .host_overlays
+            .iter()
+            .any(|o| o.name == "agy" && !o.required));
+        assert!(manifest
+            .host_overlays
+            .iter()
+            .any(|o| o.name == "opencode" && !o.required));
+        assert!(manifest.agents.is_empty());
+        let base_script = manifest
+            .render_provision_script("amd64", None)
+            .expect("render base script");
+        assert!(base_script.contains("export NPM_CONFIG_CACHE=/tmp/npm-cache"));
+        assert!(base_script.contains(
+            "npm install -g --no-audit --no-fund '@anthropic-ai/claude-code' '@openai/codex'"
+        ));
         assert!(manifest
             .render_agent_provision_script(AgentKind::Agy, "amd64")
             .expect("render agy")

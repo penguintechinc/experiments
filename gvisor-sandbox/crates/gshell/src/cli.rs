@@ -7,7 +7,7 @@ use gshell_core::agent::AgentKind;
 use gshell_core::compiler::HostBindMount;
 use gshell_core::layering::{discover_overlay_files, LayerKind};
 use gshell_core::policy::is_normalized_absolute_path;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -115,6 +115,8 @@ pub struct RunOptions {
     pub no_overlays: bool,
     /// Host workspace directory mounted at `/workspace` (Linux) or chdir (macOS).
     pub workdir: PathBuf,
+    /// Also bind-mount the workspace root at its canonical host path for IDE parity.
+    pub mirror_workdir: bool,
     /// Optional active agent selecting staged binaries, dotdir, and scoped policy.
     pub agent: Option<AgentKind>,
     /// Root directory containing per-agent staged subdirectories (`<agents_dir>/<agent>`).
@@ -127,10 +129,18 @@ pub struct RunOptions {
     pub name: Option<String>,
     /// Guest root filesystem directory.
     pub rootfs: PathBuf,
+    /// Whether `--rootfs` was explicitly supplied on the command line.
+    pub rootfs_explicit: bool,
+    /// Optional CLI override for `gvisor.rootfs_mode` (`"auto"`, `"host"`, or `"image"`).
+    pub rootfs_mode: Option<String>,
     /// Run the egress proxy in-process without connecting to `gshelld`.
     pub standalone: bool,
     /// Emit compiled runtime plan JSON and exit without spawning the sandbox.
     pub dry_run: bool,
+    /// Emit verbose DEBUG/INFO/WARN logs, systemd scope output, and guest bridge diagnostics.
+    pub debug: bool,
+    /// Extra guest environment variables supplied via `--env` or `--env-from`.
+    pub extra_env: BTreeMap<String, String>,
     /// Guest command and arguments to run inside the sandbox.
     pub command: Vec<String>,
 }
@@ -490,6 +500,39 @@ pub fn parse_agent_dot_spec(spec: &str) -> Result<(PathBuf, String), String> {
     ))
 }
 
+/// Returns `true` when `args` request verbose `--debug` logging for `gshell`.
+///
+/// Matches a leading `--debug` before the subcommand, or `--debug` inside
+/// `gshell run` strictly before `--` and before the positional guest command.
+pub fn args_request_debug(args: &[String]) -> bool {
+    if args.first().map(String::as_str) == Some("--debug") {
+        return true;
+    }
+    if args.first().map(String::as_str) != Some("run") {
+        return false;
+    }
+    let mut idx = 1;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--" => return false,
+            "--debug" => return true,
+            "--policy" | "--overlay" | "--workdir" | "--agent" | "--agents-dir" | "--agent-dot"
+            | "--mount" | "--name" | "--rootfs" | "--rootfs-mode" | "--env" | "--env-from" => {
+                idx += 2;
+            }
+            "--no-overlays" | "--mirror-workdir" | "--standalone" | "--dry-run" | "-h"
+            | "--help" => {
+                idx += 1;
+            }
+            flag if flag.starts_with('-') => {
+                idx += 1;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Parses CLI arguments (excluding argv[0]) into a validated [`CliCommand`].
 ///
 /// Fails loudly with contextual usage text on missing arguments or unknown flags.
@@ -498,14 +541,28 @@ where
     I: IntoIterator<Item = String>,
 {
     let raw: Vec<String> = args.into_iter().collect();
-    if raw.is_empty() || raw[0] == "-h" || raw[0] == "--help" {
+    let mut leading_debug = false;
+    let mut idx = 0;
+    while idx < raw.len() && raw[idx] == "--debug" {
+        leading_debug = true;
+        idx += 1;
+    }
+    if idx >= raw.len() || raw[idx] == "-h" || raw[idx] == "--help" {
         return Err(usage_text());
     }
 
-    let sub = raw[0].as_str();
-    let rest = &raw[1..];
+    let sub = raw[idx].as_str();
+    let rest = &raw[idx + 1..];
     match sub {
-        "run" => parse_run(rest),
+        "run" => {
+            let mut cmd = parse_run(rest)?;
+            if leading_debug {
+                if let CliCommand::Run(ref mut opts) = cmd {
+                    opts.debug = true;
+                }
+            }
+            Ok(cmd)
+        }
         "ps" => parse_ps(rest),
         "stop" => parse_stop(rest),
         "clean" => parse_clean(rest),
@@ -527,6 +584,45 @@ where
     }
 }
 
+/// Returns `true` when `key` is a valid POSIX environment variable identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+fn is_valid_env_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Returns `true` when `key` is reserved for `gshell` security/proxy plumbing.
+fn is_reserved_env_key(key: &str) -> bool {
+    matches!(
+        key,
+        "GSHELL_HMAC_SECRET"
+            | "GSHELL_SANDBOX_ID"
+            | "GSHELL_UPSTREAM_UDS"
+            | "GSHELL_UPSTREAM_TCP"
+            | "GSHELL_MCP_UPSTREAM_UDS"
+            | "GSHELL_MCP_UPSTREAM_TCP"
+            | "GSHELL_MCP_LOCAL_ADDR"
+            | "GSHELL_MCP_GATEWAY_UPSTREAM_UDS"
+            | "GSHELL_MCP_GATEWAY_UPSTREAM_TCP"
+            | "GSHELL_MCP_GATEWAY_LOCAL_ADDR"
+            | "GSHELL_GIT_SIGN_UPSTREAM_UDS"
+            | "GSHELL_GIT_SIGN_UPSTREAM_TCP"
+            | "GSHELL_GIT_SIGN_LOCAL_ADDR"
+            | "GSHELL_GIT_SIGN_FORMAT"
+            | "GSHELL_SANDBOX"
+            | "GSHELL_PROXY_PORT"
+            | "GSHELL_ALLOW_USERNS"
+            | "GSHELL_AGENT"
+            | "GSHELL_SANDBOX_DOT"
+    ) || matches!(
+        key.to_ascii_uppercase().as_str(),
+        "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"
+    )
+}
+
 /// Parses `gshell run` flags and trailing command arguments.
 ///
 /// Supports `--` before the guest command as well as positional command start.
@@ -536,6 +632,7 @@ fn parse_run(args: &[String]) -> Result<CliCommand, String> {
     let mut no_overlays = false;
     let mut workdir =
         env::current_dir().map_err(|e| format!("failed to determine current directory: {e}"))?;
+    let mut mirror_workdir = false;
     let mut agent: Option<AgentKind> = None;
     let mut agents_dir = default_agents_dir();
     let mut agent_dot: Option<(PathBuf, String)> = None;
@@ -543,8 +640,12 @@ fn parse_run(args: &[String]) -> Result<CliCommand, String> {
     let mut seen_mount_guests: BTreeSet<String> = BTreeSet::new();
     let mut name: Option<String> = None;
     let mut rootfs = default_rootfs_dir();
+    let mut rootfs_explicit = false;
+    let mut rootfs_mode: Option<String> = None;
     let mut standalone = false;
     let mut dry_run = false;
+    let mut debug = false;
+    let mut extra_env: BTreeMap<String, String> = BTreeMap::new();
     let mut command: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -574,6 +675,9 @@ fn parse_run(args: &[String]) -> Result<CliCommand, String> {
                 i += 1;
                 workdir = PathBuf::from(require_arg(args, i, "--workdir")?);
             }
+            "--mirror-workdir" => {
+                mirror_workdir = true;
+            }
             "--agent" => {
                 i += 1;
                 agent = Some(AgentKind::parse(require_arg(args, i, "--agent")?)?);
@@ -601,12 +705,67 @@ fn parse_run(args: &[String]) -> Result<CliCommand, String> {
             "--rootfs" => {
                 i += 1;
                 rootfs = PathBuf::from(require_arg(args, i, "--rootfs")?);
+                rootfs_explicit = true;
+            }
+            "--rootfs-mode" => {
+                i += 1;
+                let mode = require_arg(args, i, "--rootfs-mode")?;
+                if !matches!(mode, "auto" | "host" | "image") {
+                    return Err(format!(
+                        "invalid --rootfs-mode '{mode}' (expected auto, host, or image)"
+                    ));
+                }
+                rootfs_mode = Some(mode.to_string());
+            }
+            "--env" => {
+                i += 1;
+                let spec = require_arg(args, i, "--env")?;
+                let (key, val) = spec
+                    .split_once('=')
+                    .ok_or_else(|| format!("invalid --env '{spec}' (expected KEY=VALUE)"))?;
+                if !is_valid_env_key(key) {
+                    return Err(format!(
+                        "invalid environment variable name '{key}' in --env"
+                    ));
+                }
+                if is_reserved_env_key(key) {
+                    return Err(format!(
+                        "environment variable '{key}' is reserved by gshell and cannot be overridden via --env"
+                    ));
+                }
+                extra_env.insert(key.to_string(), val.to_string());
+            }
+            "--env-from" => {
+                i += 1;
+                let key = require_arg(args, i, "--env-from")?;
+                if !is_valid_env_key(key) {
+                    return Err(format!(
+                        "invalid environment variable name '{key}' in --env-from"
+                    ));
+                }
+                if is_reserved_env_key(key) {
+                    return Err(format!(
+                        "environment variable '{key}' is reserved by gshell and cannot be overridden via --env-from"
+                    ));
+                }
+                let val = env::var(key)
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| {
+                        format!(
+                            "--env-from variable '{key}' is not set or empty in host environment"
+                        )
+                    })?;
+                extra_env.insert(key.to_string(), val);
             }
             "--standalone" => {
                 standalone = true;
             }
             "--dry-run" => {
                 dry_run = true;
+            }
+            "--debug" => {
+                debug = true;
             }
             "-h" | "--help" => return Err(usage_text()),
             flag if flag.starts_with('-') => {
@@ -635,14 +794,19 @@ fn parse_run(args: &[String]) -> Result<CliCommand, String> {
         policy_overlays,
         no_overlays,
         workdir,
+        mirror_workdir,
         agent,
         agents_dir,
         agent_dot,
         mounts,
         name,
         rootfs,
+        rootfs_explicit,
+        rootfs_mode,
         standalone,
         dry_run,
+        debug,
+        extra_env,
         command,
     }))
 }
@@ -1132,10 +1296,10 @@ pub fn usage_text() -> String {
         "gshell - gVisor / SentryDarwin agent sandbox CLI",
         "",
         "Usage:",
-        "  gshell run [--policy <path>] [--overlay <path>...] [--no-overlays] [--workdir <dir>] [--agent <claude|codex|agy|opencode>]",
+        "  gshell [--debug] run [--policy <path>] [--overlay <path>...] [--no-overlays] [--workdir <dir>] [--agent <claude|codex|agy|opencode>]",
         "             [--agents-dir <dir>] [--agent-dot <host:guest>]",
-        "             [--mount <host:guest[:ro|:rw]>...] [--name <name>] [--rootfs <dir>]",
-        "             [--standalone] [--dry-run] [--] [<cmd> [args...]]",
+        "             [--mount <host:guest[:ro|:rw]>...] [--env KEY=VALUE] [--env-from KEY] [--name <name>] [--rootfs <dir>]",
+        "             [--rootfs-mode <auto|host|image>] [--mirror-workdir] [--standalone] [--dry-run] [--debug] [--] [<cmd> [args...]]",
         "  gshell ps [--json]",
         "  gshell stop <sandbox_id>",
         "  gshell clean [--max-age-hours <n>] [--all] [--json]",

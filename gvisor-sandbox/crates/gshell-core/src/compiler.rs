@@ -51,6 +51,24 @@ pub struct SandboxCompileInput {
     pub egress_uds_host: Option<PathBuf>,
     /// Optional host TCP socket address for macOS `sentrydarwin` proxy bridging.
     pub macos_proxy_addr: Option<SocketAddr>,
+    /// Optional host Unix domain socket path for Linux host-side MCP bridging.
+    #[serde(default)]
+    pub mcp_uds_host: Option<PathBuf>,
+    /// Optional host TCP socket address for macOS host-side MCP bridging.
+    #[serde(default)]
+    pub macos_mcp_addr: Option<SocketAddr>,
+    /// Optional host Unix domain socket path for the multiplexed MCP gateway (Linux).
+    #[serde(default)]
+    pub mcp_gateway_uds_host: Option<PathBuf>,
+    /// Optional host TCP socket address for the multiplexed MCP gateway (macOS).
+    #[serde(default)]
+    pub macos_mcp_gateway_addr: Option<SocketAddr>,
+    /// Optional host Unix domain socket path for the git-sign proxy (Linux).
+    #[serde(default)]
+    pub git_sign_uds_host: Option<PathBuf>,
+    /// Optional host TCP socket address for the git-sign proxy (macOS).
+    #[serde(default)]
+    pub macos_git_sign_addr: Option<SocketAddr>,
     /// Guest loopback TCP port listened on by `gshell-guest`.
     pub guest_proxy_port: u16,
     /// Per-sandbox 256-bit HMAC secret shared with `gshell-guest`.
@@ -70,6 +88,18 @@ pub struct SandboxCompileInput {
     /// Active coding agent identity when launched with `--agent`.
     #[serde(default)]
     pub active_agent: Option<AgentKind>,
+    /// Enables zero-overlay host-proxied Linux rootfs mode (`--overlay2=none`, `root.readonly: true`).
+    #[serde(default)]
+    pub host_rootfs_mode: bool,
+    /// Host path to `gshell-guest` bind-mounted read-only at `/run/gshell/gshell-guest`.
+    #[serde(default)]
+    pub guest_shim_host: Option<PathBuf>,
+    /// Allocates an interactive OCI pseudo-terminal (`process.terminal: true`) on Linux.
+    #[serde(default)]
+    pub terminal: bool,
+    /// Optional initial `(width, height)` (`(cols, rows)`) emitted as OCI `process.consoleSize`.
+    #[serde(default)]
+    pub console_size: Option<(u16, u16)>,
 }
 
 /// Compiled Linux gVisor `runsc` execution plan.
@@ -99,6 +129,9 @@ pub struct MacosSentryPlan {
     /// Rendered Apple Seatbelt (`.sb`) profile string (empty if disabled by flag).
     pub seatbelt_profile: String,
 }
+
+/// Filename of the empty read-only regular file created in `bundle_dir` to mask files on Linux.
+pub const LINUX_FILE_MASK_NAME: &str = ".gshell-mask-empty";
 
 /// Standard top-level Linux rootfs directories mounted read-only on macOS.
 const MACOS_ROOTFS_RO_DIRS: &[&str] = &["usr", "bin", "sbin", "lib", "lib64", "etc", "opt", "var"];
@@ -260,7 +293,7 @@ fn build_sanitized_env(
     let path_val = env_map.entry("PATH".to_string()).or_insert_with(|| {
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string()
     });
-    let has_agent_mount = input.active_agent.is_some()
+    let has_agent_mount = (!input.host_rootfs_mode && input.active_agent.is_some())
         || input
             .host_binds
             .iter()
@@ -272,6 +305,9 @@ fn build_sanitized_env(
     if let Some(agent) = input.active_agent {
         env_map.insert("GSHELL_AGENT".to_string(), agent.as_str().to_string());
     }
+    if input.terminal && !env_map.contains_key("TERM") {
+        env_map.insert("TERM".to_string(), "xterm-256color".to_string());
+    }
     let proxy_url = format!("http://127.0.0.1:{}", input.guest_proxy_port);
     env_map.insert("GSHELL_SANDBOX_ID".to_string(), input.sandbox_id.clone());
     env_map.insert("GSHELL_HMAC_SECRET".to_string(), input.hmac_secret.clone());
@@ -279,10 +315,44 @@ fn build_sanitized_env(
         "GSHELL_PROXY_PORT".to_string(),
         input.guest_proxy_port.to_string(),
     );
+    env_map.insert("GSHELL_SANDBOX".to_string(), "1".to_string());
     env_map.insert(
         "GSHELL_UPSTREAM_UDS".to_string(),
         "/run/gshell/egress.sock".to_string(),
     );
+    if input.mcp_uds_host.is_some() {
+        env_map.insert(
+            "GSHELL_MCP_UPSTREAM_UDS".to_string(),
+            "/run/gshell/mcp.sock".to_string(),
+        );
+    }
+    if let Some(mcp_addr) = input.macos_mcp_addr {
+        env_map.insert("GSHELL_MCP_UPSTREAM_TCP".to_string(), mcp_addr.to_string());
+    }
+    if input.mcp_gateway_uds_host.is_some() {
+        env_map.insert(
+            "GSHELL_MCP_GATEWAY_UPSTREAM_UDS".to_string(),
+            "/run/gshell/mcp-gateway.sock".to_string(),
+        );
+    }
+    if let Some(gw_addr) = input.macos_mcp_gateway_addr {
+        env_map.insert(
+            "GSHELL_MCP_GATEWAY_UPSTREAM_TCP".to_string(),
+            gw_addr.to_string(),
+        );
+    }
+    if input.git_sign_uds_host.is_some() {
+        env_map.insert(
+            "GSHELL_GIT_SIGN_UPSTREAM_UDS".to_string(),
+            "/run/gshell/git-sign.sock".to_string(),
+        );
+    }
+    if let Some(gs_addr) = input.macos_git_sign_addr {
+        env_map.insert(
+            "GSHELL_GIT_SIGN_UPSTREAM_TCP".to_string(),
+            gs_addr.to_string(),
+        );
+    }
     env_map.insert("HTTP_PROXY".to_string(), proxy_url.clone());
     env_map.insert("HTTPS_PROXY".to_string(), proxy_url.clone());
     env_map.insert("ALL_PROXY".to_string(), proxy_url);
@@ -295,6 +365,27 @@ fn build_sanitized_env(
         "NO_PROXY".to_string(),
         "localhost,127.0.0.1,::1".to_string(),
     );
+
+    let mut local_forward_ports: BTreeSet<u16> = BTreeSet::new();
+    for rule in policy.network_policies.values() {
+        for ep in &rule.endpoints {
+            if !ep.allow_private || ep.port == 0 || ep.port == input.guest_proxy_port {
+                continue;
+            }
+            let h = ep.host.trim().trim_end_matches('.').to_ascii_lowercase();
+            if h == "127.0.0.1" || h == "localhost" {
+                local_forward_ports.insert(ep.port);
+            }
+        }
+    }
+    if !local_forward_ports.is_empty() {
+        let csv = local_forward_ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        env_map.insert("GSHELL_LOCAL_FORWARDS".to_string(), csv);
+    }
 
     env_map
         .into_iter()
@@ -358,9 +449,10 @@ fn validate_compile_inputs(
 /// Compiles a Linux gVisor `runsc` OCI 1.0.2 specification, runtime flags, and Landlock plan.
 ///
 /// Sorts host binds parent-first, applies post-bind `deny` masks (directory
-/// `0000` tmpfs or file `/dev/null` bind), emits OCI `readonlyPaths` and
-/// `maskedPaths`, honors `read_only_root`, passes `--rootless`,
-/// `--landlock=<enabled|disabled>`, explicit `--directfs=<bool>`,
+/// `0000` tmpfs or empty read-only `noexec` file bind; skips symlinks and
+/// children beneath masked directories while retaining them in `maskedPaths`),
+/// emits OCI `readonlyPaths` and `maskedPaths`, honors `read_only_root`, passes
+/// `--rootless`, `--landlock=<enabled|disabled>`, explicit `--directfs=<bool>`,
 /// `GSHELL_ALLOW_USERNS`, and builds the host-side [`LandlockPlan`].
 pub fn compile_linux_runsc(
     policy: &PolicyManifest,
@@ -372,6 +464,10 @@ pub fn compile_linux_runsc(
     let sorted_binds = sort_host_binds(&input.host_binds);
     let effective_deny = effective_deny_paths(policy, input);
     let has_sandbox_bind = sorted_binds.iter().any(|b| b.guest_path == "/sandbox");
+    let has_root_bind = sorted_binds.iter().any(|b| b.guest_path == "/root");
+    let root_readonly = input.host_rootfs_mode
+        || policy.filesystem_policy.read_only_root
+        || policy.gvisor.overlay == "none";
 
     let mut mounts = vec![
         json!({
@@ -420,6 +516,15 @@ pub fn compile_linux_runsc(
         }));
     }
 
+    if root_readonly && !has_root_bind {
+        mounts.push(json!({
+            "destination": "/root",
+            "type": "tmpfs",
+            "source": "tmpfs",
+            "options": ["nosuid", "nodev", "mode=755"]
+        }));
+    }
+
     for bind in &sorted_binds {
         let mode_opt = if bind.read_only { "ro" } else { "rw" };
         mounts.push(json!({
@@ -439,8 +544,53 @@ pub fn compile_linux_runsc(
         }));
     }
 
+    if let Some(mcp_uds_path) = &input.mcp_uds_host {
+        mounts.push(json!({
+            "destination": "/run/gshell/mcp.sock",
+            "type": "bind",
+            "source": mcp_uds_path.to_string_lossy(),
+            "options": ["rbind", "rw"]
+        }));
+    }
+
+    if let Some(gw_uds_path) = &input.mcp_gateway_uds_host {
+        mounts.push(json!({
+            "destination": "/run/gshell/mcp-gateway.sock",
+            "type": "bind",
+            "source": gw_uds_path.to_string_lossy(),
+            "options": ["rbind", "rw"]
+        }));
+    }
+
+    if let Some(gs_uds_path) = &input.git_sign_uds_host {
+        mounts.push(json!({
+            "destination": "/run/gshell/git-sign.sock",
+            "type": "bind",
+            "source": gs_uds_path.to_string_lossy(),
+            "options": ["rbind", "rw"]
+        }));
+    }
+
+    if let Some(host_shim) = &input.guest_shim_host {
+        mounts.push(json!({
+            "destination": "/run/gshell/gshell-guest",
+            "type": "bind",
+            "source": host_shim.to_string_lossy(),
+            "options": ["rbind", "ro", "nosuid", "nodev"]
+        }));
+    }
+
     // Apply deny masks after all host_binds so nested secrets/hooks stay masked.
+    // Because `effective_deny` is sorted, parent directories always precede children.
+    let file_mask_src = input.bundle_dir.join(LINUX_FILE_MASK_NAME);
+    let mut masked_dirs: Vec<&str> = Vec::new();
     for deny_path in &effective_deny {
+        if masked_dirs
+            .iter()
+            .any(|dir| path_is_same_or_child(deny_path, dir))
+        {
+            continue;
+        }
         let backing = resolve_guest_path_on_host(deny_path, &sorted_binds, &input.rootfs_dir);
         match std::fs::symlink_metadata(&backing) {
             Ok(meta) if meta.file_type().is_dir() => {
@@ -450,13 +600,18 @@ pub fn compile_linux_runsc(
                     "source": "tmpfs",
                     "options": ["ro", "nosuid", "nodev", "noexec", "mode=0000", "size=0"]
                 }));
+                masked_dirs.push(deny_path.as_str());
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                // Avoid OCI bind mounts over symlinks (e.g., npm's /usr/local/bin/<agent>);
+                // keep the path in linux.maskedPaths while its target dir is masked with 0000 tmpfs.
             }
             Ok(_) => {
                 mounts.push(json!({
                     "destination": deny_path,
                     "type": "bind",
-                    "source": "/dev/null",
-                    "options": ["rbind", "ro"]
+                    "source": file_mask_src.to_string_lossy(),
+                    "options": ["rbind", "ro", "nosuid", "nodev", "noexec"]
                 }));
             }
             Err(_) => {
@@ -466,10 +621,16 @@ pub fn compile_linux_runsc(
         }
     }
 
-    let guest_shim = input.rootfs_dir.join("usr/local/bin/gshell-guest");
-    let process_args: Vec<String> = if guest_shim.exists() {
+    let (guest_shim_present, guest_shim_exec) = if input.guest_shim_host.is_some() {
+        (true, "/run/gshell/gshell-guest")
+    } else if input.rootfs_dir.join("usr/local/bin/gshell-guest").exists() {
+        (true, "/usr/local/bin/gshell-guest")
+    } else {
+        (false, "")
+    };
+    let process_args: Vec<String> = if guest_shim_present {
         let mut args = vec![
-            "/usr/local/bin/gshell-guest".to_string(),
+            guest_shim_exec.to_string(),
             "--workdir".to_string(),
             input.workdir_guest.clone(),
             "--".to_string(),
@@ -496,9 +657,18 @@ pub fn compile_linux_runsc(
         masked_paths.insert(p.clone());
     }
 
-    let root_readonly = policy.filesystem_policy.read_only_root || policy.gvisor.overlay == "none";
+    let allow_userns = policy.gvisor.allow_userns && flags.guest_userns_enabled();
     let env = build_sanitized_env(policy, input, flags);
     let empty_caps: Vec<String> = Vec::new();
+    // gVisor's verifyRootUserMapping (matching Linux verify_root_map) requires
+    // CAP_SETFCAP on PID-1 gshell-guest to map parent UID 0 -> child UID 1000
+    // inside the Sentry-virtual userns. Child execve at non-zero UID 1000 with
+    // empty inheritable/ambient caps and noNewPrivileges clears all child caps.
+    let init_caps: Vec<String> = if guest_shim_present && allow_userns {
+        vec!["CAP_SETFCAP".to_string()]
+    } else {
+        Vec::new()
+    };
     let namespaces = vec![
         json!({ "type": "pid" }),
         json!({ "type": "network" }),
@@ -507,7 +677,7 @@ pub fn compile_linux_runsc(
         json!({ "type": "mount" }),
     ];
 
-    let oci_config_json = json!({
+    let mut oci_config_json = json!({
         "ociVersion": "1.0.2",
         "root": {
             "path": input.rootfs_dir.to_string_lossy(),
@@ -516,17 +686,17 @@ pub fn compile_linux_runsc(
         "hostname": input.sandbox_id,
         "mounts": mounts,
         "process": {
-            "terminal": false,
+            "terminal": input.terminal,
             "user": { "uid": 0, "gid": 0 },
             "args": process_args,
             "env": env,
             "cwd": input.workdir_guest,
             "noNewPrivileges": true,
             "capabilities": {
-                "bounding": empty_caps,
-                "effective": empty_caps,
+                "bounding": init_caps,
+                "effective": init_caps,
                 "inheritable": empty_caps,
-                "permitted": empty_caps,
+                "permitted": init_caps,
                 "ambient": empty_caps
             },
             "rlimits": [{
@@ -549,6 +719,24 @@ pub fn compile_linux_runsc(
             }
         }
     });
+    if input.terminal {
+        if let Some((width, height)) = input.console_size {
+            if width > 0 && height > 0 {
+                if let Some(proc_obj) = oci_config_json
+                    .get_mut("process")
+                    .and_then(Value::as_object_mut)
+                {
+                    proc_obj.insert(
+                        "consoleSize".to_string(),
+                        json!({
+                            "height": height,
+                            "width": width,
+                        }),
+                    );
+                }
+            }
+        }
+    }
 
     let overlay_arg = if root_readonly {
         "--overlay2=none".to_string()
@@ -664,6 +852,24 @@ pub fn compile_macos_sentrydarwin(
                 "(allow network-outbound (remote tcp \"{escaped_addr}\"))\n"
             ));
         }
+        if let Some(mcp_addr) = input.macos_mcp_addr {
+            let escaped_mcp = escape_sbpl_str(&mcp_addr.to_string())?;
+            sb.push_str(&format!(
+                "(allow network-outbound (remote tcp \"{escaped_mcp}\"))\n"
+            ));
+        }
+        if let Some(gw_addr) = input.macos_mcp_gateway_addr {
+            let escaped_gw = escape_sbpl_str(&gw_addr.to_string())?;
+            sb.push_str(&format!(
+                "(allow network-outbound (remote tcp \"{escaped_gw}\"))\n"
+            ));
+        }
+        if let Some(gs_addr) = input.macos_git_sign_addr {
+            let escaped_gs = escape_sbpl_str(&gs_addr.to_string())?;
+            sb.push_str(&format!(
+                "(allow network-outbound (remote tcp \"{escaped_gs}\"))\n"
+            ));
+        }
 
         // 2. Host write confinement.
         sb.push_str("(deny file-write*)\n");
@@ -757,6 +963,12 @@ mod tests {
             }],
             egress_uds_host: Some(PathBuf::from("/tmp/gshell-egress.sock")),
             macos_proxy_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3128)),
+            mcp_uds_host: None,
+            macos_mcp_addr: None,
+            mcp_gateway_uds_host: None,
+            macos_mcp_gateway_addr: None,
+            git_sign_uds_host: None,
+            macos_git_sign_addr: None,
             guest_proxy_port: 18080,
             hmac_secret: "secret123".to_string(),
             extra_deny_paths: Vec::new(),
@@ -764,6 +976,10 @@ mod tests {
             host_home_dir: Some(PathBuf::from("/home/u")),
             systemd_bus_path: None,
             active_agent: None,
+            host_rootfs_mode: false,
+            guest_shim_host: None,
+            terminal: false,
+            console_size: None,
         }
     }
 
@@ -845,9 +1061,13 @@ mod tests {
             .as_array()
             .expect("env array");
         assert!(env_arr.iter().any(|v| v == "GSHELL_SANDBOX_ID=sb-test-1"));
+        assert!(env_arr.iter().any(|v| v == "GSHELL_SANDBOX=1"));
         assert!(env_arr
             .iter()
             .any(|v| v == "GSHELL_UPSTREAM_UDS=/run/gshell/egress.sock"));
+        assert!(!env_arr
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").starts_with("GSHELL_MCP_UPSTREAM_")));
         assert!(env_arr
             .iter()
             .any(|v| v == "HTTPS_PROXY=http://127.0.0.1:18080"));
@@ -856,6 +1076,20 @@ mod tests {
         assert!(!env_arr
             .iter()
             .any(|v| v.as_str().unwrap_or("").starts_with("HOME=")));
+        let no_shim_caps = &plan_no_shim.oci_config_json["process"]["capabilities"];
+        for set_name in [
+            "bounding",
+            "effective",
+            "inheritable",
+            "permitted",
+            "ambient",
+        ] {
+            assert_eq!(
+                no_shim_caps[set_name],
+                json!([]),
+                "no-shim {set_name} caps must be empty"
+            );
+        }
 
         // Policy toggles and kill-switch flags disable guest Landlock and userns cleanly.
         let mut policy_off = policy.clone();
@@ -890,10 +1124,24 @@ mod tests {
             .iter()
             .any(|v| v == "GSHELL_ALLOW_USERNS=0"));
 
-        // When gshell-guest exists inside rootfs, process.args wraps command.
+        // When gshell-guest exists inside rootfs, process.args wraps command and
+        // grants minimal CAP_SETFCAP to PID-1 gshell-guest while userns is enabled.
         fs::write(rootfs.join("usr/local/bin/gshell-guest"), b"elf").expect("write shim");
+        let mut mcp_input = input.clone();
+        mcp_input.mcp_uds_host = Some(PathBuf::from("/tmp/gshell-mcp.sock"));
         let plan_with_shim =
-            compile_linux_runsc(&policy, &input, &flags).expect("compile with shim");
+            compile_linux_runsc(&policy, &mcp_input, &flags).expect("compile with shim");
+        assert!(plan_with_shim.oci_config_json["process"]["env"]
+            .as_array()
+            .expect("env array")
+            .iter()
+            .any(|v| v == "GSHELL_MCP_UPSTREAM_UDS=/run/gshell/mcp.sock"));
+        assert!(plan_with_shim.oci_config_json["mounts"]
+            .as_array()
+            .expect("mounts array")
+            .iter()
+            .any(|m| m["destination"] == "/run/gshell/mcp.sock"
+                && m["source"] == "/tmp/gshell-mcp.sock"));
         assert_eq!(
             plan_with_shim.oci_config_json["process"]["args"],
             json!([
@@ -906,6 +1154,36 @@ mod tests {
                 "echo hi"
             ])
         );
+        let shim_caps = &plan_with_shim.oci_config_json["process"]["capabilities"];
+        assert_eq!(shim_caps["bounding"], json!(["CAP_SETFCAP"]));
+        assert_eq!(shim_caps["effective"], json!(["CAP_SETFCAP"]));
+        assert_eq!(shim_caps["permitted"], json!(["CAP_SETFCAP"]));
+        assert_eq!(shim_caps["inheritable"], json!([]));
+        assert_eq!(shim_caps["ambient"], json!([]));
+
+        let plan_shim_policy_off =
+            compile_linux_runsc(&policy_off, &input, &flags).expect("compile shim policy off");
+        let plan_shim_flags_off =
+            compile_linux_runsc(&policy, &input, &flags_off).expect("compile shim flags off");
+        for (label, p) in [
+            ("shim+policy_off", &plan_shim_policy_off),
+            ("shim+flags_off", &plan_shim_flags_off),
+        ] {
+            let caps = &p.oci_config_json["process"]["capabilities"];
+            for set_name in [
+                "bounding",
+                "effective",
+                "inheritable",
+                "permitted",
+                "ambient",
+            ] {
+                assert_eq!(
+                    caps[set_name],
+                    json!([]),
+                    "{label} {set_name} caps must be empty"
+                );
+            }
+        }
 
         fs::remove_dir_all(&tmp).expect("cleanup");
     }
@@ -924,6 +1202,12 @@ mod tests {
         fs::create_dir_all(&hooks).expect("mkdir hooks");
         fs::create_dir_all(&nested_ro).expect("mkdir docs");
         fs::write(ws.join(".env"), b"SECRET=1").expect("write .env");
+        fs::write(hooks.join("pre-commit"), b"#!/bin/sh\n").expect("write pre-commit hook");
+        std::os::unix::fs::symlink(
+            "../lib/node_modules/@openai/codex/bin/codex.js",
+            ws.join("codex-link"),
+        )
+        .expect("write symlink");
 
         let mut policy = PolicyManifest::default();
         policy.filesystem_policy.read_only_root = true;
@@ -932,6 +1216,14 @@ mod tests {
             .filesystem_policy
             .deny
             .push("/workspace/.env".to_string());
+        policy
+            .filesystem_policy
+            .deny
+            .push("/workspace/.git/hooks/pre-commit".to_string());
+        policy
+            .filesystem_policy
+            .deny
+            .push("/workspace/codex-link".to_string());
         policy
             .filesystem_policy
             .deny
@@ -967,21 +1259,43 @@ mod tests {
         let docs_idx = pos("/workspace/docs").expect("docs mount");
         let hooks_idx = pos("/workspace/.git/hooks").expect("hooks mask");
         let env_idx = pos("/workspace/.env").expect("env mask");
+        let expected_mask = input.bundle_dir.join(LINUX_FILE_MASK_NAME);
         assert!(ws_idx < docs_idx, "parent bind must precede child bind");
         assert!(ws_idx < hooks_idx, "dir deny mask must follow parent bind");
         assert!(ws_idx < env_idx, "file deny mask must follow parent bind");
         assert_eq!(mounts[hooks_idx]["type"], "tmpfs");
         assert_eq!(mounts[env_idx]["type"], "bind");
-        assert_eq!(mounts[env_idx]["source"], "/dev/null");
+        assert_eq!(
+            mounts[env_idx]["source"],
+            expected_mask.to_string_lossy().as_ref()
+        );
+        assert!(mounts[env_idx]["options"]
+            .as_array()
+            .expect("env mount options")
+            .iter()
+            .any(|v| v == "noexec"));
+        assert!(
+            pos("/workspace/.git/hooks/pre-commit").is_none(),
+            "child path inside already-masked directory must not emit nested bind mount"
+        );
+        assert!(
+            pos("/workspace/codex-link").is_none(),
+            "symlink deny target must not emit bind mount"
+        );
         assert!(
             pos("/workspace/missing-secret").is_none(),
             "missing deny path must not create mount entry"
         );
-        assert!(plan.oci_config_json["linux"]["maskedPaths"]
+        let masked_paths = plan.oci_config_json["linux"]["maskedPaths"]
             .as_array()
-            .expect("maskedPaths")
+            .expect("maskedPaths");
+        assert!(masked_paths
             .iter()
             .any(|v| v == "/workspace/missing-secret"));
+        assert!(masked_paths.iter().any(|v| v == "/workspace/codex-link"));
+        assert!(masked_paths
+            .iter()
+            .any(|v| v == "/workspace/.git/hooks/pre-commit"));
         // Verify /sandbox default tmpfs is present since no bind targets /sandbox.
         assert!(pos("/sandbox").is_some());
 
@@ -1144,5 +1458,123 @@ mod tests {
             path_entry.starts_with("PATH=/opt/gshell-agent/bin:"),
             "unexpected PATH: {path_entry}"
         );
+    }
+
+    #[test]
+    fn test_compile_linux_host_rootfs_mode_zero_overlay_and_guest_shim_bind() {
+        let policy = PolicyManifest::default();
+        let mut input = base_input(PathBuf::from("/tmp/gshell-skeleton"));
+        input.active_agent = Some(AgentKind::Claude);
+        input.host_rootfs_mode = true;
+        input.guest_shim_host = Some(PathBuf::from("/home/u/.local/bin/gshell-guest"));
+        input.host_binds = vec![
+            HostBindMount {
+                host_path: PathBuf::from("/usr"),
+                guest_path: "/usr".to_string(),
+                read_only: true,
+            },
+            HostBindMount {
+                host_path: PathBuf::from("/home/u/.claude"),
+                guest_path: "/root/.claude".to_string(),
+                read_only: false,
+            },
+        ];
+
+        let plan =
+            compile_linux_runsc(&policy, &input, &FeatureFlags::default()).expect("compile host");
+        assert_eq!(plan.oci_config_json["root"]["readonly"], true);
+        assert!(plan.runsc_args.contains(&"--overlay2=none".to_string()));
+        assert!(plan.runsc_args.contains(&"--rootless".to_string()));
+        assert!(plan.runsc_args.contains(&"--landlock=enabled".to_string()));
+        assert!(plan.runsc_args.contains(&"--directfs=false".to_string()));
+
+        let mounts = plan.oci_config_json["mounts"].as_array().expect("mounts");
+        let root_tmpfs_idx = mounts
+            .iter()
+            .position(|m| m["destination"] == "/root" && m["type"] == "tmpfs")
+            .expect("/root tmpfs mount");
+        let dot_idx = mounts
+            .iter()
+            .position(|m| m["destination"] == "/root/.claude")
+            .expect("/root/.claude bind");
+        assert!(
+            root_tmpfs_idx < dot_idx,
+            "/root tmpfs must precede /root/.claude bind"
+        );
+
+        let shim_mount = mounts
+            .iter()
+            .find(|m| m["destination"] == "/run/gshell/gshell-guest")
+            .expect("host gshell-guest bind");
+        assert_eq!(shim_mount["source"], "/home/u/.local/bin/gshell-guest");
+        assert!(shim_mount["options"]
+            .as_array()
+            .expect("options")
+            .iter()
+            .any(|v| v == "ro"));
+
+        assert_eq!(
+            plan.oci_config_json["process"]["args"][0],
+            "/run/gshell/gshell-guest"
+        );
+        assert_eq!(
+            plan.oci_config_json["process"]["capabilities"]["bounding"],
+            json!(["CAP_SETFCAP"])
+        );
+
+        let path_entry = plan.oci_config_json["process"]["env"]
+            .as_array()
+            .expect("env")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .find(|s| s.starts_with("PATH="))
+            .expect("PATH entry");
+        assert!(
+            !path_entry.contains("/opt/gshell-agent/bin"),
+            "host_rootfs_mode must not prepend /opt/gshell-agent/bin without mount: {path_entry}"
+        );
+    }
+
+    #[test]
+    fn test_compile_linux_runsc_terminal_and_console_size() {
+        let policy = PolicyManifest::default();
+        let flags = FeatureFlags::default();
+
+        // Non-interactive mode sets terminal=false and omits consoleSize.
+        let mut non_tty = base_input(PathBuf::from("/tmp/gshell-tty-off"));
+        non_tty.terminal = false;
+        non_tty.console_size = Some((120, 40));
+        let plan_off = compile_linux_runsc(&policy, &non_tty, &flags).expect("compile non-tty");
+        assert_eq!(plan_off.oci_config_json["process"]["terminal"], false);
+        assert!(plan_off.oci_config_json["process"]
+            .get("consoleSize")
+            .is_none());
+
+        // Interactive PTY sets terminal=true, consoleSize, and default TERM=xterm-256color.
+        let mut tty_in = base_input(PathBuf::from("/tmp/gshell-tty-on"));
+        tty_in.terminal = true;
+        tty_in.console_size = Some((120, 40));
+        let plan_on = compile_linux_runsc(&policy, &tty_in, &flags).expect("compile tty");
+        assert_eq!(plan_on.oci_config_json["process"]["terminal"], true);
+        assert_eq!(
+            plan_on.oci_config_json["process"]["consoleSize"],
+            json!({ "height": 40, "width": 120 })
+        );
+        let env_on = plan_on.oci_config_json["process"]["env"]
+            .as_array()
+            .expect("env array");
+        assert!(env_on.iter().any(|v| v == "TERM=xterm-256color"));
+
+        // Explicit TERM is preserved rather than overwritten.
+        tty_in
+            .extra_env
+            .insert("TERM".to_string(), "screen-256color".to_string());
+        let plan_custom =
+            compile_linux_runsc(&policy, &tty_in, &flags).expect("compile custom TERM");
+        let env_custom = plan_custom.oci_config_json["process"]["env"]
+            .as_array()
+            .expect("env array");
+        assert!(env_custom.iter().any(|v| v == "TERM=screen-256color"));
+        assert!(!env_custom.iter().any(|v| v == "TERM=xterm-256color"));
     }
 }

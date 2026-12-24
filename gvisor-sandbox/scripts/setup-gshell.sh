@@ -14,8 +14,11 @@
 #
 # Flags:
 #   --dry-run        Print planned actions without downloading or modifying the host
+#   --build-rootfs   Build the OCI agent rootfs image (default on macOS; opt-in on Linux)
 #   --skip-rootfs    Skip building the agent rootfs via build-gshell-rootfs.sh
 #   --skip-searxng   Skip configuring/starting the local SearXNG container
+#   --firecrawl-only Install only the optional Firecrawl render stack, then exit (used by `make firecrawl`)
+#   --skip-mcp       Skip registering penguintech-safe-fetch MCP in agent configs
 #   --skip-service   Skip installing/starting systemd (Linux) or launchd (macOS) service
 #   --skip-aliases   Skip adding gs-<agent> shell aliases
 #   --skip-gvisor    Skip installing gVisor runsc/sentrydarwin
@@ -50,7 +53,8 @@ usage() {
 setup-gshell.sh — Install pinned gVisor (${GVISOR_LINUX_RELEASE} / sentrydarwin) and gshell
 
 Usage:
-  scripts/setup-gshell.sh [--agents <csv>] [--agent <name>] [--profile <minimal|penguintech|dir>] [--dry-run] [--skip-rootfs] [--skip-searxng] [--skip-service] [--skip-aliases] [--skip-gvisor] [--force-config] [--help]
+  scripts/setup-gshell.sh [--agents <csv>] [--agent <name>] [--profile <minimal|penguintech|dir>] [--dry-run] [--build-rootfs] [--skip-rootfs] [--skip-searxng] [--skip-mcp] [--skip-service] [--skip-aliases] [--skip-gvisor] [--force-config] [--help]
+  scripts/setup-gshell.sh --firecrawl-only [--dry-run]   (same as: make firecrawl)
 
 Environment:
   GSHELL_INSTALL_DIR   Destination bin dir (default: ~/.local/bin)
@@ -439,9 +443,6 @@ install_default_config() {
         info "[dry-run] Would install default config ${cfg_src} -> ${cfg_dst}"
       elif [ -f "$cfg_dst" ] && [ "$force_cfg" != "1" ]; then
         ok "Existing ${cfg_name} preserved at ${cfg_dst} (pass --force-config to overwrite)"
-        if [ "$cfg_name" = "tools.yaml" ] && ! grep -q '^agents:' "$cfg_dst"; then
-          warn "Preserved ${cfg_dst} predates per-agent 'agents:' staging — re-run with --force-config to update it."
-        fi
       else
         mkdir -p "$config_dir"
         install -m 0644 "$cfg_src" "$cfg_dst"
@@ -502,7 +503,31 @@ install_default_config() {
     fi
   fi
 
-  local agent agent_dot agent_keys wrap_dst
+  local safe_docker_src="${repo_root}/mcp/safe-fetch/safe_docker.py"
+  local safe_docker_dst="${dest}/gshell_safe_docker.py"
+  if [ -f "$safe_docker_src" ]; then
+    if [ "$dry_run" = "1" ]; then
+      info "[dry-run] Would install safe-docker helper ${safe_docker_src} -> ${safe_docker_dst}"
+    else
+      mkdir -p "$dest"
+      install -m 0644 "$safe_docker_src" "$safe_docker_dst"
+      ok "Installed safe-docker helper: ${safe_docker_dst}"
+    fi
+  fi
+
+  local gw_src="${repo_root}/mcp/http-bridge/http_mcp_bridge.py"
+  local gw_dst="${dest}/gshell-mcp-bridge"
+  if [ -f "$gw_src" ]; then
+    if [ "$dry_run" = "1" ]; then
+      info "[dry-run] Would install HTTP/OAuth2 MCP bridge ${gw_src} -> ${gw_dst}"
+    else
+      mkdir -p "$dest"
+      install -m 0755 "$gw_src" "$gw_dst"
+      ok "Installed HTTP/OAuth2 MCP bridge: ${gw_dst}"
+    fi
+  fi
+
+  local agent agent_dot agent_keys wrap_dst shim_dst agy_args_block="" exec_tail
   for agent in $agent_list; do
     case "$agent" in
       claude)   agent_dot=".claude" ;;
@@ -510,28 +535,235 @@ install_default_config() {
       agy)      agent_dot=".gemini" ;;
       opencode) agent_dot=".config/opencode" ;;
     esac
+    agy_args_block=""
+    exec_tail="\"\$@\""
+    if [ "$agent" = "agy" ]; then
+      agy_args_block="$(cat <<'AGY_EOF'
+
+if [ -d "${_orca_cfg}" ]; then
+  if [ "$#" -gt 0 ]; then
+    _expect_agy_data=0
+    for _arg in "$@"; do
+      if [ "$_expect_agy_data" = "1" ]; then
+        case "$_arg" in
+          "${_orca_cfg}/agy-sessions"|"${_orca_cfg}/agy-sessions/"*)
+            mkdir -p "${_orca_cfg}/agy-sessions" 2>/dev/null || true
+            ;;
+          "${_orca_cfg}/agy-discovery"|"${_orca_cfg}/agy-discovery/"*)
+            mkdir -p "${_orca_cfg}/agy-discovery" 2>/dev/null || true
+            ;;
+        esac
+        _expect_agy_data=0
+        continue
+      fi
+      case "$_arg" in
+        --) break ;;
+        --app-data-dir|--app_data_dir) _expect_agy_data=1 ;;
+        --app-data-dir=*|--app_data_dir=*)
+          case "${_arg#*=}" in
+            "${_orca_cfg}/agy-sessions"|"${_orca_cfg}/agy-sessions/"*)
+              mkdir -p "${_orca_cfg}/agy-sessions" 2>/dev/null || true
+              ;;
+            "${_orca_cfg}/agy-discovery"|"${_orca_cfg}/agy-discovery/"*)
+              mkdir -p "${_orca_cfg}/agy-discovery" 2>/dev/null || true
+              ;;
+          esac
+          ;;
+      esac
+    done
+  fi
+  for _agy_orca_sub in agy-sessions agy-discovery; do
+    if _agy_orca_dir="$(cd "${_orca_cfg}/${_agy_orca_sub}" 2>/dev/null && pwd -P)"; then
+      case "$_agy_orca_dir" in
+        *:*) ;;
+        *) _extra_args+=(--mount "${_agy_orca_dir}:${_agy_orca_dir}:rw") ;;
+      esac
+    fi
+  done
+fi
+
+_agent_args=()
+_agy_no_server=1
+case "${GSHELL_AGY_SHARED_SERVER:-0}" in
+  1|[Tt][Rr][Uu][Ee]) _agy_no_server=0 ;;
+esac
+if [ "$#" -gt 0 ]; then
+  for _arg in "$@"; do
+    case "$_arg" in
+      --) break ;;
+      --server|--server=*|--no-server|server) _agy_no_server=0 ;;
+    esac
+  done
+fi
+if [ "$_agy_no_server" = "1" ]; then
+  _agent_args+=(--no-server)
+fi
+AGY_EOF
+)"
+      exec_tail="\${_agent_args[@]+\"\${_agent_args[@]}\"} \"\$@\""
+    fi
     agent_keys="$(agent_keychain_keys "$agent")"
     wrap_dst="${dest}/gshell-wrap-${agent}"
+    shim_dst="${dest}/g${agent}"
     if [ "$dry_run" = "1" ]; then
-      info "[dry-run] Would install agent wrapper ${wrap_dst} (--agent ${agent} --agent-dot ${agent_dot} --keys ${agent_keys})"
+      info "[dry-run] Would install agent wrapper ${wrap_dst} (--agent ${agent} --agent-dot ${agent_dot} --keys ${agent_keys}) and symlink ${shim_dst} -> gshell-wrap-${agent}"
     else
       mkdir -p "$dest"
       cat > "$wrap_dst" <<EOF
 #!/usr/bin/env bash
-# Wrapper for IDE / custom-command launchers (e.g. Orca) to run ${agent} inside gshell.
+# Wrapper for IDE / custom-command launchers (e.g. Orca) and g${agent} CLI to run ${agent} inside gshell.
 set -euo pipefail
 
 KEYCHAIN_ENV="\${GSHELL_KEYCHAIN_ENV:-${dest}/gshell-keychain-env}"
 GSHELL_BIN="\${GSHELL_BIN:-${dest}/gshell}"
 POLICY="\${GSHELL_POLICY:-${config_dir}/agent-policy.yaml}"
 
-if [ -x "\$KEYCHAIN_ENV" ]; then
-  exec "\$KEYCHAIN_ENV" --keys "${agent_keys}" -- "\$GSHELL_BIN" run --policy "\$POLICY" --agent "${agent}" --agent-dot "${agent_dot}" -- ${agent} "\$@"
+_extra_args=()
+case "\${GSHELL_MIRROR_WORKDIR:-1}" in
+  0|[Ff][Aa][Ll][Ss][Ee]) ;;
+  *) _extra_args+=(--mirror-workdir) ;;
+esac
+
+if [ -n "\${ORCA_CONFIG_DIR:-}" ]; then
+  _orca_cfg="\$ORCA_CONFIG_DIR"
+elif [ "\$(uname -s | tr '[:upper:]' '[:lower:]')" = "darwin" ]; then
+  _orca_cfg="\$HOME/Library/Application Support/Orca"
+else
+  _orca_cfg="\$HOME/.config/orca"
 fi
-exec "\$GSHELL_BIN" run --policy "\$POLICY" --agent "${agent}" --agent-dot "${agent_dot}" -- ${agent} "\$@"
+_scratch_root=""
+if _scratch_tmp="\$(cd "\${_orca_cfg}/chat-scratch" 2>/dev/null && pwd -P)"; then
+  _scratch_root="\$_scratch_tmp"
+fi
+if _orca_shim="\$(cd "\${_orca_cfg}/linux-orca-cli-shim" 2>/dev/null && pwd -P)"; then
+  case "\$_orca_shim" in
+    *:*) ;;
+    *) _extra_args+=(--mount "\${_orca_shim}:\${_orca_shim}:ro") ;;
+  esac
+fi
+if [ -d /opt/Orca ]; then
+  if _orca_app="\$(cd /opt/Orca 2>/dev/null && pwd -P)"; then
+    case "\$_orca_app" in
+      *:*) ;;
+      *) _extra_args+=(--mount "\${_orca_app}:\${_orca_app}:ro") ;;
+    esac
+  fi
+fi
+for _orca_sub in claude-hook-plugin claude-agent-view; do
+  if _orca_sub_dir="\$(cd "\${_orca_cfg}/\${_orca_sub}" 2>/dev/null && pwd -P)"; then
+    case "\$_orca_sub_dir" in
+      *:*) ;;
+      *) _extra_args+=(--mount "\${_orca_sub_dir}:\${_orca_sub_dir}:ro") ;;
+    esac
+  fi
+done
+for _orca_var in \
+  ORCA_CLI_COMMAND \
+  ORCA_CLI_BIN_DIR \
+  ORCA_APP_VERSION \
+  ORCA_WORKTREE_ID \
+  ORCA_WORKSPACE_ID \
+  ORCA_TAB_ID \
+  ORCA_PANE_KEY \
+  ORCA_AGENT_PANE \
+  ORCA_IMAGE_PROTOCOL \
+  TERM_PROGRAM; do
+  if [ -n "\${!_orca_var:-}" ]; then
+    _extra_args+=(--env-from "\$_orca_var")
+  fi
+done
+_home_canon=""
+if [ -n "\${HOME:-}" ] && _home_tmp="\$(cd "\$HOME" 2>/dev/null && pwd -P)"; then
+  _home_canon="\$_home_tmp"
+fi
+_mounted_dirs=" "
+_add_dir_mount() {
+  local _raw="\$1" _cand="" _cand_tmp="" _allow=0 _rel=""
+  [ -n "\$_raw" ] || return 0
+  if _cand_tmp="\$(cd "\$_raw" 2>/dev/null && pwd -P)"; then
+    _cand="\$_cand_tmp"
+  fi
+  [ -n "\$_cand" ] || return 0
+  case "\$_cand" in
+    *:*) return 0 ;;
+  esac
+  if [ -n "\$_scratch_root" ] && [ "\$_cand" != "\$_scratch_root" ]; then
+    case "\$_cand" in
+      "\${_scratch_root}/"*) _allow=1 ;;
+    esac
+  fi
+  if [ "\$_allow" = "0" ] && [ -n "\$_home_canon" ]; then
+    case "\$_cand" in
+      "\${_home_canon}/"*)
+        _rel="\${_cand#"\${_home_canon}/"}"
+        case "\$_rel" in
+          .*|"") ;;
+          *) _allow=1 ;;
+        esac
+        ;;
+    esac
+  fi
+  [ "\$_allow" = "1" ] || return 0
+  case "\$_mounted_dirs" in
+    *" \${_cand} "*) ;;
+    *)
+      _mounted_dirs="\${_mounted_dirs}\${_cand} "
+      _extra_args+=(--mount "\${_cand}:\${_cand}:rw")
+      ;;
+  esac
+}
+for _orca_ws_var in ORCA_WORKSPACE_ID ORCA_WORKTREE_ID; do
+  _orca_ws_val="\${!_orca_ws_var:-}"
+  case "\$_orca_ws_val" in
+    *::/*) _add_dir_mount "\${_orca_ws_val#*::}" ;;
+  esac
+done
+if [ "\$#" -gt 0 ]; then
+  _expect_add_dir=0
+  for _arg in "\$@"; do
+    if [ "\$_expect_add_dir" = "1" ]; then
+      _add_dir_mount "\$_arg"
+      _expect_add_dir=0
+      continue
+    fi
+    case "\$_arg" in
+      --) break ;;
+      --add-dir|-add-dir) _expect_add_dir=1 ;;
+      --add-dir=*|-add-dir=*) _add_dir_mount "\${_arg#*=}" ;;
+    esac
+  done
+fi
+
+if _git_name="\$(git config user.name 2>/dev/null)" && [ -n "\$_git_name" ]; then
+  _extra_args+=(--env "GIT_AUTHOR_NAME=\${_git_name}" --env "GIT_COMMITTER_NAME=\${_git_name}")
+fi
+if _git_email="\$(git config user.email 2>/dev/null)" && [ -n "\$_git_email" ]; then
+  _extra_args+=(--env "GIT_AUTHOR_EMAIL=\${_git_email}" --env "GIT_COMMITTER_EMAIL=\${_git_email}")
+fi
+_gh_token="\${GH_TOKEN:-\${GITHUB_TOKEN:-}}"
+if [ -z "\$_gh_token" ] && command -v gh >/dev/null 2>&1; then
+  if _gh_out="\$(gh auth token 2>/dev/null)" && [ -n "\$_gh_out" ]; then
+    _gh_token="\$_gh_out"
+  fi
+fi
+if [ -n "\$_gh_token" ]; then
+  export GH_TOKEN="\$_gh_token"
+  _extra_args+=(--env-from GH_TOKEN)
+fi
+case "\${GSHELL_DEBUG:-0}" in
+  1|[Tt][Rr][Uu][Ee])
+    _extra_args+=(--debug)
+    ;;
+esac${agy_args_block}
+
+if [ -x "\$KEYCHAIN_ENV" ]; then
+  exec "\$KEYCHAIN_ENV" --keys "${agent_keys}" -- "\$GSHELL_BIN" run --policy "\$POLICY" --agent "${agent}" --agent-dot "${agent_dot}" \${_extra_args[@]+"\${_extra_args[@]}"} -- ${agent} ${exec_tail}
+fi
+exec "\$GSHELL_BIN" run --policy "\$POLICY" --agent "${agent}" --agent-dot "${agent_dot}" \${_extra_args[@]+"\${_extra_args[@]}"} -- ${agent} ${exec_tail}
 EOF
       chmod 0755 "$wrap_dst"
-      ok "Installed IDE agent wrapper: ${wrap_dst}"
+      ln -sfn "gshell-wrap-${agent}" "$shim_dst"
+      ok "Installed IDE agent wrapper: ${wrap_dst} (symlink: ${shim_dst})"
     fi
   done
 }
@@ -595,6 +827,172 @@ setup_keys_and_keychain() {
   fi
 }
 
+# configure_agy_settings <dry_run> — trust /workspace and set solarized dark in agy settings.
+# Leaves enableTerminalSandbox untouched because gshell supports nested Landlock + userns.
+configure_agy_settings() {
+  local dry_run="$1" settings_path="${HOME}/.gemini/antigravity-cli/settings.json"
+  [ -f "$settings_path" ] || return 0
+  if [ "$dry_run" = "1" ]; then
+    info "[dry-run] Would ensure /workspace trusted and colorScheme=solarized dark in ${settings_path}"
+    return 0
+  fi
+  python3 - "$settings_path" <<'PY'
+import json, sys
+
+path = sys.argv[1]
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(0)
+
+changed = False
+tw = data.get("trustedWorkspaces")
+if not isinstance(tw, list):
+    tw = []
+if "/workspace" not in tw:
+    tw.append("/workspace")
+    data["trustedWorkspaces"] = tw
+    changed = True
+if data.get("colorScheme") != "solarized dark":
+    data["colorScheme"] = "solarized dark"
+    changed = True
+
+if changed:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+PY
+  ok "Configured agy settings (trusted /workspace, colorScheme=solarized dark)"
+}
+
+# configure_agent_mcp_servers <dest_bin_dir> <dry_run> <force_cfg> [agents_csv]
+# Non-destructively registers penguintech-safe-fetch and github MCP bridges across selected agent configs.
+configure_agent_mcp_servers() {
+  local dest="$1" dry_run="$2" force_cfg="$3"
+  local agents_csv="${4:-claude,codex,agy,opencode}" agent_list mcp_cmd="gshell-safe-fetch-mcp" gw_cmd="gshell-mcp-bridge"
+  agent_list="$(parse_agents_csv "$agents_csv")" || return 1
+
+  if [ "$dry_run" = "1" ]; then
+    info "[dry-run] Would register penguintech-safe-fetch (${mcp_cmd}) and github (${gw_cmd} --server github) MCPs for agents: ${agent_list}"
+    return 0
+  fi
+
+  python3 - "$HOME" "$mcp_cmd" "$gw_cmd" "$force_cfg" "$agent_list" <<'PY'
+import json
+import os
+import re
+import sys
+
+home, mcp_cmd, gw_cmd, force_str, agent_list_str = sys.argv[1:6]
+force = force_str == "1"
+agents = set(agent_list_str.split())
+servers = [
+    ("penguintech-safe-fetch", mcp_cmd, []),
+    ("github", gw_cmd, ["--server", "github"]),
+]
+
+
+def update_json_file(path: str, top_key: str, entries: list[tuple[str, dict]], chmod_0600_on_create: bool = False) -> None:
+    existed = os.path.exists(path)
+    data = {}
+    if existed:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                data = loaded
+            else:
+                sys.stderr.write(f"[WARN]  Skipping {path}: root JSON is not an object\n")
+                return
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"[WARN]  Skipping {path}: invalid JSON ({exc})\n")
+            return
+    section = data.get(top_key)
+    if section is None:
+        section = {}
+        data[top_key] = section
+    elif not isinstance(section, dict):
+        sys.stderr.write(f"[WARN]  Skipping {path}: '{top_key}' is not a JSON object\n")
+        return
+    changed = False
+    for server_key, entry in entries:
+        if server_key in section and not force:
+            sys.stderr.write(f"[OK]    Existing {server_key} MCP entry preserved in {path}\n")
+            continue
+        if section.get(server_key) == entry:
+            sys.stderr.write(f"[OK]    {server_key} MCP entry already up to date in {path}\n")
+            continue
+        section[server_key] = entry
+        changed = True
+        sys.stderr.write(f"[OK]    Registered {server_key} MCP in {path}\n")
+    if changed:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+        if not existed and chmod_0600_on_create:
+            os.chmod(path, 0o600)
+
+
+def update_codex_toml(path: str) -> None:
+    existed = os.path.exists(path)
+    raw = ""
+    if existed:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+    changed = False
+    for server_key, cmd, args in servers:
+        args_toml = ", ".join(f'"{a}"' for a in args)
+        block = (
+            f"[mcp_servers.{server_key}]\n"
+            f'command = "{cmd}"\n'
+            f"args = [{args_toml}]\n"
+        )
+        header_re = re.compile(rf"(?m)^\[mcp_servers\.{re.escape(server_key)}\][ \t]*\r?\n")
+        match = header_re.search(raw)
+        if match:
+            if not force:
+                sys.stderr.write(f"[OK]    Existing {server_key} MCP entry preserved in {path}\n")
+                continue
+            next_header = re.search(r"(?m)^\[", raw[match.end():])
+            end_pos = match.end() + next_header.start() if next_header else len(raw)
+            raw = raw[:match.start()] + block + "\n" + raw[end_pos:].lstrip("\n")
+        else:
+            sep = "" if (not raw or raw.endswith("\n\n")) else ("\n" if raw.endswith("\n") else "\n\n")
+            raw = raw + sep + block
+        changed = True
+        sys.stderr.write(f"[OK]    Registered {server_key} MCP in {path}\n")
+    if changed:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(raw)
+
+
+if "claude" in agents:
+    update_json_file(
+        os.path.join(home, ".claude.json"),
+        "mcpServers",
+        [(k, {"type": "stdio", "command": cmd, "args": args}) for k, cmd, args in servers],
+        chmod_0600_on_create=True,
+    )
+if "codex" in agents:
+    update_codex_toml(os.path.join(home, ".codex", "config.toml"))
+if "agy" in agents:
+    update_json_file(
+        os.path.join(home, ".gemini", "config", "mcp_config.json"),
+        "mcpServers",
+        [(k, {"command": cmd, "args": args}) for k, cmd, args in servers],
+    )
+if "opencode" in agents:
+    update_json_file(
+        os.path.join(home, ".config", "opencode", "opencode.json"),
+        "mcp",
+        [(k, {"type": "local", "command": [cmd] + args, "enabled": True}) for k, cmd, args in servers],
+    )
+PY
+}
+
 # setup_searxng <repo_root> <config_dir> <dry_run>
 setup_searxng() {
   local repo_root="$1" config_dir="$2" dry_run="$3" rt="" searx_dir settings_dst secret
@@ -610,8 +1008,10 @@ setup_searxng() {
     rt="nerdctl"
   elif command -v docker >/dev/null 2>&1; then
     rt="docker"
+  elif command -v podman >/dev/null 2>&1; then
+    rt="podman"
   else
-    warn "Neither nerdctl nor docker found — skipping local SearXNG setup"
+    warn "Neither nerdctl, docker, nor podman found — skipping local SearXNG setup"
     return 0
   fi
 
@@ -639,6 +1039,106 @@ setup_searxng() {
       "$SEARXNG_IMAGE" >/dev/null
     ok "Started penguintech-searxng on 127.0.0.1:18888"
   fi
+}
+
+# firecrawl_pin_image <runtime> <tag> — pull tag and print its repo@sha256 reference from RepoDigests.
+firecrawl_pin_image() {
+  local rt="$1" tag="$2" digest
+  "$rt" pull "$tag" >&2 || err "setup-gshell: failed to pull ${tag}" || return 1
+  digest="$("$rt" image inspect --format '{{range .RepoDigests}}{{.}} {{end}}' "$tag" 2>/dev/null | tr ' ' '\n' | grep -m 1 '@sha256:' || true)"
+  [ -n "$digest" ] || err "setup-gshell: no RepoDigests found for ${tag}; refusing to pin" || return 1
+  printf '%s\n' "$digest"
+}
+
+# firecrawl_egress_blocked <runtime> <env_file> <compose_file> <service>
+# Succeeds only when the service container reports that a direct connection was blocked.
+# Some runtimes may ignore `internal: true`, so isolation is tested rather than assumed.
+firecrawl_egress_blocked() {
+  local rt="$1" env_file="$2" compose_file="$3" svc="$4" attempt=0 out="" probe
+  probe='const s=require("net").connect({host:"1.1.1.1",port:443});const d=m=>{console.log(m);process.exit(0)};s.on("connect",()=>d("egress-open"));s.on("error",()=>d("egress-blocked"));setTimeout(()=>d("egress-blocked"),4000);'
+  while [ "$attempt" -lt 10 ]; do
+    out="$("$rt" compose --env-file "$env_file" -f "$compose_file" exec -T "$svc" node -e "$probe" 2>/dev/null | tr -d '\r' || true)"
+    case "$out" in
+      egress-blocked) return 0 ;;
+      egress-open) return 1 ;;
+    esac
+    attempt=$((attempt + 1))
+    sleep "${GSHELL_FIRECRAWL_PROBE_DELAY:-3}"
+  done
+  return 1
+}
+
+# setup_firecrawl <repo_root> <config_dir> <dry_run>
+# Opt-in only (`make firecrawl`); never part of a normal setup. Errors loudly when the runtime lacks compose; never warns and skips.
+setup_firecrawl() {
+  local repo_root="$1" config_dir="$2" dry_run="$3" rt="" fc_dir env_dst cfg_src egress_src tmp_env redis_ref rmq_ref py_ref
+  fc_dir="${config_dir}/firecrawl"
+  env_dst="${fc_dir}/.env"
+
+  if [ "$dry_run" = "1" ]; then
+    info "[dry-run] Would install opt-in Firecrawl stack (compose project penguintech-firecrawl) into ${fc_dir} and start it on 127.0.0.1:18889"
+    return 0
+  fi
+
+  if command -v nerdctl >/dev/null 2>&1; then
+    rt="nerdctl"
+  elif command -v docker >/dev/null 2>&1; then
+    rt="docker"
+  elif command -v podman >/dev/null 2>&1; then
+    rt="podman"
+  else
+    err "setup-gshell: Firecrawl requires nerdctl, docker, or podman" || return 1
+  fi
+  "$rt" compose version >/dev/null 2>&1 || err "setup-gshell: Firecrawl requires '${rt} compose' (compose plugin not available)" || return 1
+
+  cfg_src="$(resolve_config_source_dir "$repo_root")/firecrawl/compose.yaml"
+  [ -f "$cfg_src" ] || err "setup-gshell: missing ${cfg_src}" || return 1
+  egress_src="${repo_root}/mcp/safe-fetch/egress_proxy.py"
+  [ -f "$egress_src" ] || egress_src="$(dirname "$cfg_src")/egress_proxy.py"
+  [ -f "$egress_src" ] || err "setup-gshell: missing egress_proxy.py for Firecrawl" || return 1
+
+  mkdir -p "$fc_dir"
+  install -m 0644 "$cfg_src" "${fc_dir}/compose.yaml"
+  install -m 0644 "$egress_src" "${fc_dir}/egress_proxy.py"
+  ok "Installed Firecrawl compose file and egress proxy into ${fc_dir}"
+
+  if [ ! -f "$env_dst" ]; then
+    redis_ref="$(firecrawl_pin_image "$rt" docker.io/library/redis:7-alpine)" || return 1
+    rmq_ref="$(firecrawl_pin_image "$rt" docker.io/library/rabbitmq:3-management)" || return 1
+    py_ref="$(firecrawl_pin_image "$rt" docker.io/library/python:3.13-slim)" || return 1
+    local pg_pw bull_key
+    pg_pw="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+    bull_key="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+    tmp_env="$(mktemp "${fc_dir}/.env.XXXXXX")"
+    (
+      umask 077
+      {
+        printf 'POSTGRES_PASSWORD=%s\n' "$pg_pw"
+        printf 'BULL_AUTH_KEY=%s\n' "$bull_key"
+        printf 'FIRECRAWL_REDIS_IMAGE=%s\n' "$redis_ref"
+        printf 'FIRECRAWL_RABBITMQ_IMAGE=%s\n' "$rmq_ref"
+        printf 'FIRECRAWL_PYTHON_IMAGE=%s\n' "$py_ref"
+      } > "$tmp_env"
+    )
+    chmod 0600 "$tmp_env"
+    mv "$tmp_env" "$env_dst"
+    ok "Wrote Firecrawl secrets and pinned image references: ${env_dst} (mode 0600)"
+  else
+    info "Keeping existing Firecrawl env file ${env_dst}"
+  fi
+
+  info "Starting Firecrawl stack (project penguintech-firecrawl) on 127.0.0.1:18889..."
+  "$rt" compose --env-file "$env_dst" -f "${fc_dir}/compose.yaml" up -d >/dev/null
+  local svc
+  for svc in api playwright-service; do
+    if ! firecrawl_egress_blocked "$rt" "$env_dst" "${fc_dir}/compose.yaml" "$svc"; then
+      "$rt" compose --env-file "$env_dst" -f "${fc_dir}/compose.yaml" down >/dev/null 2>&1 || warn "Could not stop the Firecrawl stack; stop it manually"
+      err "setup-gshell: could not confirm that Firecrawl '${svc}' is cut off from the internet (${rt} may ignore 'internal: true'); stack stopped" || return 1
+    fi
+  done
+  ok "Firecrawl stack started; direct internet access confirmed blocked"
+  printf 'export GSHELL_SAFE_FETCH_FIRECRAWL_URL=http://127.0.0.1:18889\n'
+  info "Set GSHELL_SAFE_FETCH_FIRECRAWL_URL in the environment that launches the safe-fetch MCP (see export line above)"
 }
 
 # setup_service_linux <config_dir> <dest_bin_dir> <dry_run>
@@ -683,24 +1183,41 @@ EOF
   if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
     systemctl --user daemon-reload
     systemctl --user enable penguintech-gshelld.service
+    if [ -x "${dest}/gshell" ] && "${dest}/gshell" healthcheck >/dev/null 2>&1; then
+      if "${dest}/gshell" daemon stop >/dev/null 2>&1; then
+        local _stop_i
+        for _stop_i in 1 2 3 4 5 6 7 8 9 10; do
+          if ! "${dest}/gshell" healthcheck >/dev/null 2>&1; then
+            break
+          fi
+          sleep 0.2
+        done
+      fi
+    fi
     systemctl --user restart penguintech-gshelld.service
-    local hc_ok=0 _i
+    local hc_ok=0 _i main_pid="" hc_out=""
     for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-      if [ -x "${dest}/gshell" ] && "${dest}/gshell" healthcheck >/dev/null 2>&1; then
-        hc_ok=1
-        break
+      if systemctl --user is-active --quiet penguintech-gshelld.service; then
+        if main_pid="$(systemctl --user show -p MainPID --value penguintech-gshelld.service 2>/dev/null)" \
+          && [ -n "$main_pid" ] && [ "$main_pid" != "0" ] \
+          && [ -x "${dest}/gshell" ] \
+          && hc_out="$("${dest}/gshell" healthcheck 2>/dev/null)" \
+          && printf '%s\n' "$hc_out" | grep -qE "(^|[[:space:]])pid=${main_pid}([[:space:]]|$)"; then
+          hc_ok=1
+          break
+        fi
       fi
       sleep 0.15
     done
     if [ "$hc_ok" = "1" ]; then
-      ok "Started and verified penguintech-gshelld.service (systemd --user)"
+      ok "Started and verified penguintech-gshelld.service (systemd --user, MainPID=${main_pid})"
     else
-      warn "penguintech-gshelld.service restarted but healthcheck did not succeed within 3s"
       if command -v journalctl >/dev/null 2>&1; then
         if ! journalctl --user -u penguintech-gshelld.service -n 30 --no-pager >&2; then
           warn "journalctl unavailable for penguintech-gshelld.service"
         fi
       fi
+      err "setup-gshell: penguintech-gshelld.service failed to start or healthcheck PID did not match MainPID=${main_pid:-none} (last healthcheck: ${hc_out:-none})" || return 1
     fi
   else
     warn "systemd --user session not active; start manually: systemctl --user enable --now penguintech-gshelld.service"
@@ -746,6 +1263,17 @@ EOF
   ok "Installed launchd agent: ${plist_file}"
 
   if command -v launchctl >/dev/null 2>&1; then
+    if [ -x "${dest}/gshell" ] && "${dest}/gshell" healthcheck >/dev/null 2>&1; then
+      if "${dest}/gshell" daemon stop >/dev/null 2>&1; then
+        local _stop_i
+        for _stop_i in 1 2 3 4 5 6 7 8 9 10; do
+          if ! "${dest}/gshell" healthcheck >/dev/null 2>&1; then
+            break
+          fi
+          sleep 0.2
+        done
+      fi
+    fi
     if launchctl list io.penguintech.gshelld >/dev/null 2>&1; then
       launchctl unload "$plist_file" >/dev/null 2>&1
     fi
@@ -792,6 +1320,7 @@ setup_shell_aliases() {
       echo "export PATH=\"${dest}:\$PATH\""
       for agent in $agent_list; do
         echo "alias gs-${agent}='${dest}/gshell-wrap-${agent}'"
+        echo "alias g${agent}='${dest}/gshell-wrap-${agent}'"
       done
       echo "$marker_end"
     } >> "$rc"
@@ -800,7 +1329,7 @@ setup_shell_aliases() {
 }
 
 main() {
-  local skip_rootfs=0 skip_searxng=0 skip_service=0 skip_aliases=0 skip_gvisor=0 force_cfg=0 dry_run=0
+  local skip_rootfs=0 skip_rootfs_explicit=0 build_rootfs=0 skip_searxng=0 firecrawl_only=0 skip_mcp=0 skip_service=0 skip_aliases=0 skip_gvisor=0 force_cfg=0 dry_run=0
   local agents_csv="${GSHELL_AGENTS:-}" agent_list normalized_csv="" a
   local profile="${GSHELL_PROFILE:-minimal}"
   local platform dest config_dir repo_root
@@ -808,8 +1337,11 @@ main() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --dry-run)      dry_run=1 ;;
-      --skip-rootfs)  skip_rootfs=1 ;;
+      --build-rootfs) build_rootfs=1 ;;
+      --skip-rootfs)  skip_rootfs=1; skip_rootfs_explicit=1 ;;
       --skip-searxng) skip_searxng=1 ;;
+      --firecrawl-only) firecrawl_only=1 ;;
+      --skip-mcp)     skip_mcp=1 ;;
       --skip-service) skip_service=1 ;;
       --skip-aliases) skip_aliases=1 ;;
       --skip-gvisor)  skip_gvisor=1 ;;
@@ -851,6 +1383,11 @@ main() {
     *) err "setup-gshell: unsupported platform '${platform}'" ;;
   esac
 
+  if [ "$firecrawl_only" = "1" ]; then
+    setup_firecrawl "$repo_root" "$config_dir" "$dry_run"
+    return 0
+  fi
+
   info "Setting up gshell + gVisor sandbox for platform '${platform}'"
   info "Install directory: ${dest}"
   info "Config directory:  ${config_dir}"
@@ -869,6 +1406,9 @@ main() {
   install_rust_binaries "$repo_root" "$dest" "$dry_run"
   install_default_config "$repo_root" "$config_dir" "$dest" "$force_cfg" "$dry_run" "$agents_csv" "$profile"
   setup_keys_and_keychain "$config_dir" "$dest" "$dry_run" "$agents_csv"
+  case ",${agents_csv}," in
+    *,agy,*) configure_agy_settings "$dry_run" ;;
+  esac
 
   if [ "$skip_service" = "0" ]; then
     case "$platform" in
@@ -885,10 +1425,25 @@ main() {
     info "Skipping local SearXNG setup (--skip-searxng)"
   fi
 
+  if [ "$skip_mcp" = "0" ]; then
+    configure_agent_mcp_servers "$dest" "$dry_run" "$force_cfg" "$agents_csv"
+  else
+    info "Skipping agent MCP registration (--skip-mcp)"
+  fi
+
   if [ "$skip_aliases" = "0" ]; then
     setup_shell_aliases "$dest" "$config_dir" "$dry_run" "$agents_csv"
   else
     info "Skipping shell aliases (--skip-aliases)"
+  fi
+
+  if [ "$skip_rootfs_explicit" = "0" ] && [ "$build_rootfs" = "0" ] && [ "${GSHELL_BUILD_ROOTFS:-0}" != "1" ]; then
+    case "$platform" in
+      linux-*)
+        skip_rootfs=1
+        info "Linux defaults to host-proxied zero-overlay rootfs (pass --build-rootfs to also build an OCI image rootfs)"
+        ;;
+    esac
   fi
 
   if [ "$skip_rootfs" = "0" ]; then
@@ -925,7 +1480,7 @@ main() {
 
   echo ""
   ok "gshell + gVisor setup complete."
-  info "Launch agent sandboxes with: ${agent_list} (via gs-<agent> aliases)"
+  info "Launch agent sandboxes with: ${agent_list} (via g<agent> / gs-<agent> commands and aliases)"
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then

@@ -123,11 +123,6 @@ else:
     selected = list((doc.get("agents") or {}).keys())
 
 agents_map = doc.get("agents") or {}
-if agents_csv.strip() and not agents_map:
-    sys.stderr.write(
-        "[WARN]  tools.yaml has no 'agents:' section (predates per-agent staging); "
-        "re-run scripts/setup-gshell.sh --force-config to refresh it.\n"
-    )
 for agent in selected:
     spec = agents_map.get(agent) or {}
     check_binaries(spec.get("binaries") or [], f"agent '{agent}'")

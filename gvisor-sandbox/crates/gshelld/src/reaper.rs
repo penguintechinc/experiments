@@ -84,6 +84,15 @@ pub fn reap_sandboxes(
     let mut cleaned = 0usize;
     for id in to_clean {
         if let Some(mut entry) = sandboxes.remove(&id) {
+            if let Some(gs) = entry.git_sign.take() {
+                gs.shutdown();
+            }
+            if let Some(gw) = entry.mcp_gateway.take() {
+                gw.shutdown();
+            }
+            if let Some(mcp) = entry.mcp_bridge.take() {
+                mcp.shutdown();
+            }
             if let Some(proxy) = entry.proxy.take() {
                 proxy.shutdown();
             }

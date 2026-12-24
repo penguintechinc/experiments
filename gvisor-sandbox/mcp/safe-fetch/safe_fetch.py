@@ -11,18 +11,24 @@ Enforces:
   + custom denylist) with an in-memory TTL cache
 - Response content-type allowlist, size cap, timeout, HTML stripping, and
   prompt-injection redaction
+- Optional JavaScript rendering through an operator-configured Firecrawl
+  service, gated by an egress canary and the same target/landing checks
 """
 
 from __future__ import annotations
 
+import http.client
+import importlib.util
 import ipaddress
 import json
 import os
+import pwd
 import re
 import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -30,6 +36,7 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from pathlib import Path
 from typing import Any
 
 DEFAULT_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB
@@ -41,12 +48,21 @@ DEFAULT_SEARXNG_SANDBOX_URL = "http://host.gshell.internal:18888"
 ALLOWED_SEARXNG_HOSTS = frozenset(
     {"127.0.0.1", "localhost", "::1", "host.gshell.internal"}
 )
+FIRECRAWL_RENDER_TIMEOUT_SECS = 45.0
+FIRECRAWL_HTTP_TIMEOUT_SECS = FIRECRAWL_RENDER_TIMEOUT_SECS + 5.0
+FIRECRAWL_RESPONSE_OVERHEAD_BYTES = 64 * 1024  # JSON envelope allowance
+FIRECRAWL_CANARY_URL = "http://gshell-egress-check.invalid/"
+FIRECRAWL_CANARY_MARKER = "gshell-egress-proxy-ok"
+LOOPBACK_HTTP_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 SKILL_URI = "skill://penguintech-safe-fetch/SKILL.md"
 SKILL_INSTRUCTIONS = (
     "Use penguintech-safe-fetch MCP for all external web search and read-only page fetches "
     "instead of raw curl/wget. Prefer `safe_exec` to batch multiple operations (or search + "
     "fetch top N results) in a single round-trip. Enforces GET/HEAD-only, SSRF/private-IP "
     "blocking, DNSBL/URLhaus reputation checks, 2 MiB size cap, and prompt-injection redaction."
+)
+RENDER_INSTRUCTIONS = (
+    " Set `render: true` only for JavaScript-heavy pages; it is slower than a plain fetch."
 )
 
 ALLOWED_CONTENT_TYPES = frozenset(
@@ -125,6 +141,16 @@ def resolve_searxng_url(explicit_url: str | None = None) -> str:
         return from_env.rstrip("/")
     in_sandbox = get_env_pref("GSHELL_SANDBOX", "OPENSHELL_SANDBOX") == "1"
     return DEFAULT_SEARXNG_SANDBOX_URL if in_sandbox else DEFAULT_SEARXNG_HOST_URL
+
+
+def require_bool(value: object, name: str) -> bool:
+    """Return value only when it is a real JSON boolean, otherwise raise SafetyError.
+
+    Rejects strings, numbers, and null so flags are never silently coerced.
+    """
+    if not isinstance(value, bool):
+        raise SafetyError(f"'{name}' must be a boolean")
+    return value
 
 
 def sanitize_prompt_injections(text: str) -> tuple[str, list[str]]:
@@ -210,6 +236,32 @@ def html_to_text(html: str) -> str:
     return parser.get_text()
 
 
+def validate_firecrawl_url(url: str) -> str:
+    """Validate an operator-configured Firecrawl base URL and return it normalized.
+
+    Requires http or https with a hostname, no userinfo, query, or fragment, a
+    valid port, and plain http only for loopback hosts. Raises SafetyError.
+    """
+    parsed = urllib.parse.urlparse(url.strip())
+    if parsed.scheme not in ("http", "https"):
+        raise SafetyError("Firecrawl URL must use http or https")
+    if not parsed.hostname:
+        raise SafetyError("Firecrawl URL is missing a hostname")
+    if parsed.username or parsed.password:
+        raise SafetyError("Firecrawl URL must not embed credentials")
+    if parsed.query or parsed.fragment:
+        raise SafetyError("Firecrawl URL must not include a query or fragment")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise SafetyError("Firecrawl URL has an invalid port") from exc
+    if parsed.scheme == "http" and parsed.hostname not in LOOPBACK_HTTP_HOSTS:
+        raise SafetyError(
+            "Plain http Firecrawl URL is only allowed for loopback hosts; use https"
+        )
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
+
+
 def is_public_ip(ip_str: str) -> bool:
     """Return True iff ip_str is a globally routable unicast IP address.
 
@@ -261,6 +313,92 @@ class ReputationResult:
     resolved_ips: list[str]
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Suppress automatic redirect following in urllib openers.
+
+    Returns None so HTTPError 3xx surfaces to the caller, which validates the next hop.
+    """
+
+    def redirect_request(
+        self,
+        req: Any,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        """Refuse automatic redirect handling for all 3xx responses.
+
+        Deliberately returns None so the caller validates the next hop.
+        """
+        del req, fp, code, msg, headers, newurl
+
+
+def _build_firecrawl_opener() -> urllib.request.OpenerDirector:
+    """Build the default Firecrawl opener that ignores env proxies and redirects.
+
+    Firecrawl is an operator-pinned endpoint, so ambient proxy variables are
+    ignored and any 3xx is surfaced as an error instead of being followed.
+    """
+    # An empty ProxyHandler replaces urllib's default env-reading handler, so
+    # HTTP(S)_PROXY variables are never applied to Firecrawl requests.
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoRedirectHandler
+    )
+
+
+def _firecrawl_field_error(field: str) -> SafetyError:
+    """Return the SafetyError for a missing or malformed Firecrawl response field.
+
+    Names only the field, never its value, so response text is not echoed.
+    """
+    return SafetyError(f"Firecrawl response field '{field}' is missing or invalid")
+
+
+def _parse_firecrawl_scrape(body: object) -> dict[str, Any]:
+    """Validate a Firecrawl v2 scrape envelope and extract the fields used.
+
+    Returns the raw HTML, landed URL (metadata.url), status, and normalized
+    content type (text/html when absent). Never echoes response values.
+    """
+    if not isinstance(body, dict):
+        raise SafetyError("Firecrawl response has unexpected shape")
+    if body.get("success") is not True:
+        raise SafetyError("Firecrawl did not report success")
+    data = body.get("data")
+    if not isinstance(data, dict):
+        raise _firecrawl_field_error("data")
+    raw_html = data.get("rawHtml")
+    if not isinstance(raw_html, str):
+        raise _firecrawl_field_error("rawHtml")
+    meta = data.get("metadata")
+    if not isinstance(meta, dict):
+        raise _firecrawl_field_error("metadata")
+    landed = meta.get("url")
+    if not isinstance(landed, str) or not landed:
+        raise _firecrawl_field_error("metadata.url")
+    status = meta.get("statusCode")
+    if not isinstance(status, int) or isinstance(status, bool):
+        raise _firecrawl_field_error("metadata.statusCode")
+    if status >= 400:
+        raise SafetyError(f"Firecrawl target returned HTTP status {status}")
+    content_type = "text/html"
+    if "contentType" in meta:
+        raw_ct = meta["contentType"]
+        if not isinstance(raw_ct, str):
+            raise _firecrawl_field_error("metadata.contentType")
+        content_type = raw_ct.split(";")[0].strip().lower()
+        if content_type not in ALLOWED_CONTENT_TYPES:
+            raise SafetyError("Firecrawl reported a blocked content type")
+    return {
+        "raw_html": raw_html,
+        "landed_url": landed,
+        "status": status,
+        "content_type": content_type,
+    }
+
+
 class SafeFetcher:
     """Read-only, SSRF-safe, reputation-gated HTTP fetcher.
 
@@ -284,6 +422,9 @@ class SafeFetcher:
         urlhaus_lookup: Callable[[str], bool] | None = None,
         cloudflare_malware_lookup: Callable[[str], bool] | None = None,
         http_opener: Callable[[urllib.request.Request, float], Any] | None = None,
+        firecrawl_url: str | None = None,
+        firecrawl_api_key: str | None = None,
+        firecrawl_opener: Callable[[urllib.request.Request, float], Any] | None = None,
     ) -> None:
         """Configure SafeFetcher thresholds, denylists, and lookup hooks.
 
@@ -306,6 +447,10 @@ class SafeFetcher:
             cloudflare_malware_lookup or self._default_cloudflare_malware_lookup
         )
         self._http_opener = http_opener or self._default_open
+        self.firecrawl_url = firecrawl_url
+        self.firecrawl_api_key = firecrawl_api_key
+        self._firecrawl_opener = firecrawl_opener or self._default_firecrawl_open
+        self._canary_verified_at: float | None = None
         self._cache: dict[str, tuple[float, ReputationResult]] = {}
 
     @staticmethod
@@ -381,29 +526,16 @@ class SafeFetcher:
         Redirects are handled manually so every hop undergoes SSRF checks.
         """
 
-        class _NoRedirect(urllib.request.HTTPRedirectHandler):
-            """Suppress automatic redirect following in urllib opener.
-
-            Returns None so HTTPError 3xx surfaces to SafeFetcher.fetch.
-            """
-
-            def redirect_request(
-                self,
-                req: Any,
-                fp: Any,
-                code: int,
-                msg: str,
-                headers: Any,
-                newurl: str,
-            ) -> None:
-                """Refuse automatic redirect handling for all 3xx responses.
-
-                Deliberately returns None so the caller validates the next hop.
-                """
-                del req, fp, code, msg, headers, newurl
-
-        opener = urllib.request.build_opener(_NoRedirect)
+        opener = urllib.request.build_opener(_NoRedirectHandler)
         return opener.open(req, timeout=timeout)
+
+    @staticmethod
+    def _default_firecrawl_open(req: urllib.request.Request, timeout: float) -> Any:
+        """Open one Firecrawl request ignoring env proxies and never following redirects.
+
+        Delegates to _build_firecrawl_opener so the policy lives in one place.
+        """
+        return _build_firecrawl_opener().open(req, timeout=timeout)
 
     def _is_denied_domain(self, host: str) -> bool:
         """Return True if host matches any configured denylist domain or suffix.
@@ -487,19 +619,155 @@ class SafeFetcher:
         self._cache[norm] = (now, res)
         return res
 
+    def _firecrawl_endpoint(self) -> tuple[str, str]:
+        """Return the validated Firecrawl base URL and API key (empty when unset).
+
+        Raises SafetyError when the operator has not configured rendering.
+        """
+        if not self.firecrawl_url:
+            raise SafetyError(
+                "render=true requires an operator-configured Firecrawl "
+                "(set GSHELL_SAFE_FETCH_FIRECRAWL_URL)"
+            )
+        return validate_firecrawl_url(self.firecrawl_url), self.firecrawl_api_key or ""
+
+    def _firecrawl_scrape(self, base: str, api_key: str, target: str) -> dict[str, Any]:
+        """Ask Firecrawl to scrape target and return the validated scrape fields.
+
+        Enforces the response size cap and envelope shape. Errors never include
+        the API key or raw Firecrawl response text.
+        """
+        payload = json.dumps(
+            {
+                "url": target,
+                "formats": ["rawHtml"],
+                "onlyMainContent": False,
+                "skipTlsVerification": False,
+                "maxAge": 0,
+                "storeInCache": False,
+                "timeout": int(FIRECRAWL_RENDER_TIMEOUT_SECS * 1000),
+            }
+        ).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "penguintech-safe-fetch/1.0 (read-only)",
+        }
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        req = urllib.request.Request(
+            f"{base}/v2/scrape", data=payload, method="POST", headers=headers
+        )
+        cap = 4 * self.max_bytes + FIRECRAWL_RESPONSE_OVERHEAD_BYTES
+        try:
+            resp = self._firecrawl_opener(req, FIRECRAWL_HTTP_TIMEOUT_SECS)
+            raw = resp.read(cap + 1)
+        except urllib.error.HTTPError as exc:
+            raise SafetyError(f"Firecrawl returned HTTP status {exc.code}") from exc
+        except (http.client.HTTPException, OSError) as exc:
+            raise SafetyError("Firecrawl request failed") from exc
+        if len(raw) > cap:
+            raise SafetyError("Firecrawl response exceeds size cap")
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise SafetyError("Firecrawl returned invalid JSON") from exc
+        return _parse_firecrawl_scrape(body)
+
+    def _verify_firecrawl_egress(self, base: str, api_key: str) -> None:
+        """Prove Firecrawl egresses through the gshell proxy before any target is sent.
+
+        Scrapes the canary host, which only the proxy can answer, and requires its
+        marker. Success is cached for cache_ttl seconds; failures are never cached.
+        """
+        now = time.monotonic()
+        if (
+            self._canary_verified_at is not None
+            and (now - self._canary_verified_at) < self.cache_ttl
+        ):
+            return
+        refusal = (
+            "Firecrawl is not behind the gshell egress proxy "
+            "(egress canary failed); target was not sent"
+        )
+        try:
+            canary = self._firecrawl_scrape(base, api_key, FIRECRAWL_CANARY_URL)
+        except SafetyError as exc:
+            raise SafetyError(refusal) from exc
+        if FIRECRAWL_CANARY_MARKER not in canary["raw_html"]:
+            raise SafetyError(refusal)
+        self._canary_verified_at = time.monotonic()
+
+    def _fetch_rendered(self, url: str, *, extract_text: bool) -> dict[str, Any]:
+        """Fetch a page through Firecrawl after target, canary, and landing checks.
+
+        Validates the target before Firecrawl is contacted and the landed URL
+        before any content is returned. Fails closed on every error path.
+        """
+        base, api_key = self._firecrawl_endpoint()
+        parsed = validate_url_syntax(url)
+        if not parsed.hostname:
+            raise SafetyError("URL is missing a hostname")
+        rep = self.check_host(parsed.hostname)
+        if not rep.safe:
+            raise SafetyError(rep.reason)
+
+        self._verify_firecrawl_egress(base, api_key)
+        scraped = self._firecrawl_scrape(base, api_key, url.strip())
+
+        landed = validate_url_syntax(scraped["landed_url"])
+        if not landed.hostname:
+            raise SafetyError("Rendered URL is missing a hostname")
+        landed_rep = self.check_host(landed.hostname)
+        if not landed_rep.safe:
+            raise SafetyError(
+                f"Rendered page landed on a blocked host: {landed_rep.reason}"
+            )
+
+        raw = scraped["raw_html"].encode("utf-8")
+        truncated = len(raw) > self.max_bytes
+        if truncated:
+            raw = raw[: self.max_bytes]
+        text = raw.decode("utf-8", errors="replace")
+        content_type = scraped["content_type"]
+        if extract_text and content_type == "text/html":
+            text = html_to_text(text)
+        text, injection_warnings = sanitize_prompt_injections(text)
+        return {
+            "url": scraped["landed_url"],
+            "status": scraped["status"],
+            "content_type": content_type,
+            "body": text,
+            "truncated": truncated,
+            "injection_warnings": injection_warnings,
+            "rendered": True,
+        }
+
     def fetch(
-        self, url: str, *, method: str = "GET", extract_text: bool = True
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        extract_text: bool = True,
+        render: bool = False,
     ) -> dict[str, Any]:
         """Perform a validated, read-only HTTP GET or HEAD fetch.
 
         Validates every redirect hop, enforces allowed content types, caps body
-        size, strips HTML scripts/styles, and redacts prompt injections.
+        size, strips HTML scripts/styles, and redacts prompt injections. With
+        render=True, only GET is allowed and the page is fetched via Firecrawl.
         """
         verb = method.upper().strip()
         if verb not in ("GET", "HEAD"):
             raise SafetyError(
                 f"Blocked HTTP method '{verb}': only GET and HEAD are permitted"
             )
+        if render:
+            if verb != "GET":
+                raise SafetyError(
+                    "Blocked HTTP method for render=true: only GET is permitted"
+                )
+            return self._fetch_rendered(url, extract_text=extract_text)
 
         current_url = url.strip()
         for _ in range(self.max_redirects + 1):
@@ -611,7 +879,9 @@ class SafeFetcher:
                 resp.read(self.max_bytes).decode("utf-8", errors="replace")
             )
         except Exception as exc:
-            raise SafetyError(f"SearXNG search failed at '{base}': {exc}") from exc
+            raise SafetyError(
+                f"SearXNG search failed at '{base}' (start local SearXNG with 'scripts/setup-gshell.sh' or 'make setup'): {exc}"
+            ) from exc
 
         results = []
         for item in (payload.get("results") or [])[: max(1, min(max_results, 20))]:
@@ -635,6 +905,20 @@ class SafeFetcher:
 
         Never invokes a host shell and fails loudly when no runner is present.
         """
+        disable_run = (
+            get_env_pref(
+                "GSHELL_SAFE_FETCH_DISABLE_RUN",
+                "SAFE_FETCH_DISABLE_RUN",
+                default="0",
+            )
+            .strip()
+            .lower()
+            in ("1", "true")
+        )
+        if disable_run:
+            raise SafetyError(
+                "safe_exec 'run' op is disabled for sandboxed MCP sessions"
+            )
         if not isinstance(command, list) or not command:
             raise SafetyError("command must be a non-empty list of strings")
         if any(not isinstance(arg, str) or not arg for arg in command):
@@ -724,6 +1008,7 @@ class SafeFetcher:
                         str(step["url"]),
                         method=str(step.get("method", "GET")),
                         extract_text=bool(step.get("extract_text", True)),
+                        render=require_bool(step.get("render", False), "render"),
                     )
                     outputs.append({"index": idx, "op": op, "ok": True, "data": data})
                 elif op == "search":
@@ -798,16 +1083,76 @@ def _build_default_fetcher() -> SafeFetcher:
         == "1"
         and not skip_rep
     )
+    firecrawl_url = get_env_pref(
+        "GSHELL_SAFE_FETCH_FIRECRAWL_URL", "SAFE_FETCH_FIRECRAWL_URL"
+    )
+    firecrawl_key = get_env_pref(
+        "GSHELL_SAFE_FETCH_FIRECRAWL_API_KEY", "SAFE_FETCH_FIRECRAWL_API_KEY"
+    )
     return SafeFetcher(
         deny_domains=deny_set,
         enable_dnsbl=not skip_rep,
         enable_urlhaus=enable_urlhaus,
         enable_cloudflare_malware=enable_cf,
+        firecrawl_url=firecrawl_url or None,
+        firecrawl_api_key=firecrawl_key or None,
     )
 
 
+def _skill_instructions(fetcher: SafeFetcher, docker: Any | None = None) -> str:
+    """Return the agent guide, mentioning render only when Firecrawl is opted in.
+
+    The container-tools sentence is appended only when the opt-in docker tools are enabled.
+    """
+    text = SKILL_INSTRUCTIONS
+    if fetcher.firecrawl_url:
+        text = SKILL_INSTRUCTIONS + RENDER_INSTRUCTIONS
+    if docker is not None:
+        text = text + "\n" + docker.instruction
+    return text
+
+
+def _load_docker_tools() -> Any | None:
+    """Load the opt-in safe_docker tool set, but only when the user's config file exists.
+
+    The module is loaded by explicit path from this directory. Any load failure disables
+    the feature with one stderr line rather than serving partial tools.
+    """
+    home = pwd.getpwuid(os.getuid()).pw_dir
+    if not os.path.lexists(os.path.join(home, ".config", "gshell", "safe-docker.json")):
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "safe_docker", str(Path(__file__).with_name("safe_docker.py"))
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError("safe_docker.py not found next to safe_fetch.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        cfg = module.load_enabled_config()
+    except Exception as exc:  # noqa: BLE001 - fail closed: the feature stays off
+        sys.stderr.write(f"safe-docker disabled: {exc}\n")
+        return None
+    if cfg is None:
+        return None
+    return module.SafeDockerTools(cfg, sanitizer=sanitize_prompt_injections)
+
+
+def _render_schema(fetcher: SafeFetcher) -> dict[str, Any]:
+    """Return the render input property, or nothing unless Firecrawl is opted in."""
+    if not fetcher.firecrawl_url:
+        return {}
+    return {
+        "render": {
+            "type": "boolean",
+            "default": False,
+            "description": "Set true only for JavaScript-heavy pages; renders through Firecrawl.",
+        }
+    }
+
+
 def handle_mcp_request(
-    req: dict[str, Any], fetcher: SafeFetcher
+    req: dict[str, Any], fetcher: SafeFetcher, docker: Any | None = None
 ) -> dict[str, Any] | None:
     """Handle one JSON-RPC 2.0 MCP request and return a response dict.
 
@@ -828,7 +1173,7 @@ def handle_mcp_request(
                 "protocolVersion": "2025-03-26",
                 "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
                 "serverInfo": {"name": "penguintech-safe-fetch", "version": "2.0.0"},
-                "instructions": SKILL_INSTRUCTIONS,
+                "instructions": _skill_instructions(fetcher, docker),
             },
         }
 
@@ -859,7 +1204,7 @@ def handle_mcp_request(
                         {
                             "uri": SKILL_URI,
                             "mimeType": "text/markdown",
-                            "text": SKILL_INSTRUCTIONS,
+                            "text": _skill_instructions(fetcher, docker),
                         }
                     ]
                 },
@@ -894,7 +1239,7 @@ def handle_mcp_request(
                     "messages": [
                         {
                             "role": "user",
-                            "content": {"type": "text", "text": SKILL_INSTRUCTIONS},
+                            "content": {"type": "text", "text": _skill_instructions(fetcher, docker)},
                         }
                     ],
                 },
@@ -909,6 +1254,9 @@ def handle_mcp_request(
         }
 
     if method == "tools/list":
+        extra_tools: list[dict[str, Any]] = (
+            docker.tool_definitions() if docker is not None else []
+        )
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -930,6 +1278,7 @@ def handle_mcp_request(
                                     "default": "GET",
                                 },
                                 "extract_text": {"type": "boolean", "default": True},
+                                **_render_schema(fetcher),
                             },
                             "required": ["url"],
                         },
@@ -974,6 +1323,7 @@ def handle_mcp_request(
                         },
                     },
                 ]
+                + extra_tools
             },
         }
 
@@ -981,11 +1331,14 @@ def handle_mcp_request(
         name = params.get("name", "")
         args = params.get("arguments") or {}
         try:
-            if name == "safe_fetch":
-                data: dict[str, Any] = fetcher.fetch(
+            if docker is not None and docker.handles(name):
+                data: dict[str, Any] = docker.call(name, args)
+            elif name == "safe_fetch":
+                data = fetcher.fetch(
                     str(args["url"]),
                     method=str(args.get("method", "GET")),
                     extract_text=bool(args.get("extract_text", True)),
+                    render=require_bool(args.get("render", False), "render"),
                 )
             elif name == "check_url_safety":
                 parsed = validate_url_syntax(str(args["url"]))
@@ -1031,12 +1384,120 @@ def handle_mcp_request(
     }
 
 
+def parse_loopback_addr(addr: str) -> tuple[str, int]:
+    """Parse and validate a loopback TCP address (`host:port` or `[::1]:port`).
+
+    Allows only `127.0.0.1`, `localhost`, and `::1` with a valid port (1..65535).
+    """
+    trimmed = addr.strip()
+    if not trimmed:
+        raise SafetyError("Loopback MCP bridge address must not be empty")
+    if trimmed.startswith("["):
+        if "]" not in trimmed:
+            raise SafetyError(f"Invalid bracketed loopback address: '{trimmed}'")
+        host, tail = trimmed[1:].split("]", 1)
+        if not tail.startswith(":"):
+            raise SafetyError(f"Loopback address missing port: '{trimmed}'")
+        port_str = tail[1:]
+    else:
+        if ":" not in trimmed:
+            raise SafetyError(f"Loopback address missing port: '{trimmed}'")
+        host, port_str = trimmed.rsplit(":", 1)
+        if ":" in host:
+            raise SafetyError(f"Unbracketed IPv6 loopback address: '{trimmed}'")
+    norm_host = host.strip().lower()
+    if norm_host not in ("127.0.0.1", "localhost", "::1"):
+        raise SafetyError(
+            f"Refusing non-loopback MCP bridge address '{trimmed}'"
+        )
+    try:
+        port = int(port_str)
+    except ValueError as exc:
+        raise SafetyError(f"Invalid port in loopback address '{trimmed}'") from exc
+    if port <= 0 or port > 65535:
+        raise SafetyError(f"Port out of range in loopback address '{trimmed}'")
+    return norm_host, port
+
+
+def proxy_stdio_to_tcp(addr: str) -> int:
+    """Forward raw stdio JSON-RPC bytes to an in-guest loopback MCP bridge socket.
+
+    Uses unbuffered `os.read`/`os.write` so single-line JSON-RPC frames flush
+    immediately without stdio buffering deadlocks.
+    """
+    try:
+        host, port = parse_loopback_addr(addr)
+        sock = socket.create_connection((host, port), timeout=5.0)
+        sock.settimeout(None)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except (SafetyError, OSError) as exc:
+        sys.stderr.write(f"gshell-safe-fetch-mcp: {exc}\n")
+        return 1
+
+    stdin_fd = sys.stdin.fileno()
+    stdout_fd = sys.stdout.fileno()
+
+    def _stdin_to_sock() -> None:
+        try:
+            while True:
+                chunk = os.read(stdin_fd, 8192)
+                if not chunk:
+                    break
+                sock.sendall(chunk)
+        except OSError:
+            pass
+        finally:
+            try:
+                sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    reader_thread = threading.Thread(target=_stdin_to_sock, daemon=True)
+    reader_thread.start()
+
+    try:
+        while True:
+            data = sock.recv(8192)
+            if not data:
+                break
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                n = os.write(stdout_fd, view[written:])
+                if n <= 0:
+                    return 1
+                written += n
+    except OSError:
+        return 1
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    return 0
+
+
 def main() -> None:
     """Run the stdio JSON-RPC 2.0 MCP server loop until EOF.
 
-    Reads one JSON-RPC request per line and writes non-notification responses.
+    Forwards over `GSHELL_MCP_LOCAL_ADDR` when running inside a `gshell` sandbox,
+    and otherwise reads one JSON-RPC request per line and serves locally.
     """
+    local_addr = os.environ.get("GSHELL_MCP_LOCAL_ADDR", "").strip()
+    if local_addr:
+        sys.exit(proxy_stdio_to_tcp(local_addr))
+
     fetcher = _build_default_fetcher()
+    docker = _load_docker_tools()
+    try:
+        _serve_lines(fetcher, docker)
+    finally:
+        if docker is not None:
+            docker.close()
+
+
+def _serve_lines(fetcher: SafeFetcher, docker: Any | None) -> None:
+    """Answer one JSON-RPC request per stdin line until EOF."""
     for line in sys.stdin:
         stripped = line.strip()
         if not stripped:
@@ -1052,7 +1513,7 @@ def main() -> None:
             sys.stdout.write(json.dumps(err_resp) + "\n")
             sys.stdout.flush()
             continue
-        resp = handle_mcp_request(req, fetcher)
+        resp = handle_mcp_request(req, fetcher, docker)
         if resp is not None:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
