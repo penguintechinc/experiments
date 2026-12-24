@@ -166,7 +166,9 @@ printf '#!/bin/sh\nexit 0\n' > "$TMP/stubsvc/launchctl"
 chmod +x "$TMP/stubsvc/systemctl" "$TMP/stubsvc/launchctl"
 OPENSHELL_SYSTEMD_DIR="$TMP/systemd" PATH="$TMP/stubsvc:$PATH" setup_service_linux "$TMP/cfg" "$TMP/bin_cfg" 0 >/dev/null 2>&1
 OPENSHELL_LAUNCHD_DIR="$TMP/launchd" PATH="$TMP/stubsvc:$PATH" setup_service_darwin "$TMP/cfg" "$TMP/bin_cfg" 0 >/dev/null 2>&1
-if [ -f "$TMP/systemd/openshell-gateway.service" ] && [ -f "$TMP/launchd/io.penguintech.openshell-gateway.plist" ]; then
+if [ -f "$TMP/systemd/openshell-gateway.service" ] \
+  && grep -q "MemoryMax=32G" "$TMP/systemd/openshell-gateway.service" \
+  && [ -f "$TMP/launchd/io.penguintech.openshell-gateway.plist" ]; then
   pass
 else
   fail "systemd unit or launchd plist not generated"
