@@ -827,7 +827,7 @@ assert jobs["prepare"]["runs-on"]["group"] == "dal2alpha"
 assert jobs["publish"]["runs-on"]["group"] == "dal2alpha"
 assert "dal2alpha" in str(jobs["build-linux"]["runs-on"])
 assert "dal2-alpha-arm64" in str(jobs["build-linux"]["runs-on"])
-assert jobs["build-macos-arm64"]["runs-on"] == "macos-15"
+assert jobs["build-macos-arm64"]["runs-on"] == "macos-26"
 
 uses_count = 0
 for jname, job in jobs.items():
