@@ -316,14 +316,31 @@ fn build_sanitized_env(
         input.guest_proxy_port.to_string(),
     );
     env_map.insert("GSHELL_SANDBOX".to_string(), "1".to_string());
+    let shared_sock_dir = input
+        .egress_uds_host
+        .as_deref()
+        .and_then(|p| p.parent())
+        .filter(|d| !d.as_os_str().is_empty());
+
+    let resolve_guest_uds = |host_opt: &Option<PathBuf>, fallback_name: &str| -> String {
+        if let (Some(host), Some(sock_dir)) = (host_opt.as_deref(), shared_sock_dir) {
+            if host.parent() == Some(sock_dir) {
+                if let Some(name) = host.file_name().and_then(|n| n.to_str()) {
+                    return format!("/run/gshell/sock/{name}");
+                }
+            }
+        }
+        format!("/run/gshell/{fallback_name}")
+    };
+
     env_map.insert(
         "GSHELL_UPSTREAM_UDS".to_string(),
-        "/run/gshell/egress.sock".to_string(),
+        resolve_guest_uds(&input.egress_uds_host, "egress.sock"),
     );
     if input.mcp_uds_host.is_some() {
         env_map.insert(
             "GSHELL_MCP_UPSTREAM_UDS".to_string(),
-            "/run/gshell/mcp.sock".to_string(),
+            resolve_guest_uds(&input.mcp_uds_host, "mcp.sock"),
         );
     }
     if let Some(mcp_addr) = input.macos_mcp_addr {
@@ -332,7 +349,7 @@ fn build_sanitized_env(
     if input.mcp_gateway_uds_host.is_some() {
         env_map.insert(
             "GSHELL_MCP_GATEWAY_UPSTREAM_UDS".to_string(),
-            "/run/gshell/mcp-gateway.sock".to_string(),
+            resolve_guest_uds(&input.mcp_gateway_uds_host, "mcp-gateway.sock"),
         );
     }
     if let Some(gw_addr) = input.macos_mcp_gateway_addr {
@@ -344,7 +361,7 @@ fn build_sanitized_env(
     if input.git_sign_uds_host.is_some() {
         env_map.insert(
             "GSHELL_GIT_SIGN_UPSTREAM_UDS".to_string(),
-            "/run/gshell/git-sign.sock".to_string(),
+            resolve_guest_uds(&input.git_sign_uds_host, "git-sign.sock"),
         );
     }
     if let Some(gs_addr) = input.macos_git_sign_addr {
@@ -535,41 +552,50 @@ pub fn compile_linux_runsc(
         }));
     }
 
-    if let Some(uds_path) = &input.egress_uds_host {
+    // Bind-mount the per-sandbox socket directory rather than individual socket
+    // files so a gshelld restart can unlink and re-bind sockets at the same
+    // paths without stranding running containers on unlinked inodes.
+    let shared_sock_dir = input
+        .egress_uds_host
+        .as_deref()
+        .and_then(|p| p.parent())
+        .filter(|d| !d.as_os_str().is_empty());
+    if let Some(sock_dir) = shared_sock_dir {
         mounts.push(json!({
-            "destination": "/run/gshell/egress.sock",
+            "destination": "/run/gshell/sock",
             "type": "bind",
-            "source": uds_path.to_string_lossy(),
-            "options": ["rbind", "rw"]
+            "source": sock_dir.to_string_lossy(),
+            "options": ["rbind", "rw", "nosuid", "nodev"]
         }));
     }
 
-    if let Some(mcp_uds_path) = &input.mcp_uds_host {
-        mounts.push(json!({
-            "destination": "/run/gshell/mcp.sock",
-            "type": "bind",
-            "source": mcp_uds_path.to_string_lossy(),
-            "options": ["rbind", "rw"]
-        }));
-    }
+    let push_fallback_uds_mount =
+        |mounts: &mut Vec<Value>, host_opt: &Option<PathBuf>, dest: &str| {
+            if let Some(uds_path) = host_opt {
+                if shared_sock_dir.is_some() && uds_path.parent() == shared_sock_dir {
+                    return;
+                }
+                mounts.push(json!({
+                    "destination": dest,
+                    "type": "bind",
+                    "source": uds_path.to_string_lossy(),
+                    "options": ["rbind", "rw"]
+                }));
+            }
+        };
 
-    if let Some(gw_uds_path) = &input.mcp_gateway_uds_host {
-        mounts.push(json!({
-            "destination": "/run/gshell/mcp-gateway.sock",
-            "type": "bind",
-            "source": gw_uds_path.to_string_lossy(),
-            "options": ["rbind", "rw"]
-        }));
-    }
-
-    if let Some(gs_uds_path) = &input.git_sign_uds_host {
-        mounts.push(json!({
-            "destination": "/run/gshell/git-sign.sock",
-            "type": "bind",
-            "source": gs_uds_path.to_string_lossy(),
-            "options": ["rbind", "rw"]
-        }));
-    }
+    push_fallback_uds_mount(&mut mounts, &input.egress_uds_host, "/run/gshell/egress.sock");
+    push_fallback_uds_mount(&mut mounts, &input.mcp_uds_host, "/run/gshell/mcp.sock");
+    push_fallback_uds_mount(
+        &mut mounts,
+        &input.mcp_gateway_uds_host,
+        "/run/gshell/mcp-gateway.sock",
+    );
+    push_fallback_uds_mount(
+        &mut mounts,
+        &input.git_sign_uds_host,
+        "/run/gshell/git-sign.sock",
+    );
 
     if let Some(host_shim) = &input.guest_shim_host {
         mounts.push(json!({
@@ -1064,7 +1090,7 @@ mod tests {
         assert!(env_arr.iter().any(|v| v == "GSHELL_SANDBOX=1"));
         assert!(env_arr
             .iter()
-            .any(|v| v == "GSHELL_UPSTREAM_UDS=/run/gshell/egress.sock"));
+            .any(|v| v == "GSHELL_UPSTREAM_UDS=/run/gshell/sock/gshell-egress.sock"));
         assert!(!env_arr
             .iter()
             .any(|v| v.as_str().unwrap_or("").starts_with("GSHELL_MCP_UPSTREAM_")));
@@ -1135,13 +1161,12 @@ mod tests {
             .as_array()
             .expect("env array")
             .iter()
-            .any(|v| v == "GSHELL_MCP_UPSTREAM_UDS=/run/gshell/mcp.sock"));
+            .any(|v| v == "GSHELL_MCP_UPSTREAM_UDS=/run/gshell/sock/gshell-mcp.sock"));
         assert!(plan_with_shim.oci_config_json["mounts"]
             .as_array()
             .expect("mounts array")
             .iter()
-            .any(|m| m["destination"] == "/run/gshell/mcp.sock"
-                && m["source"] == "/tmp/gshell-mcp.sock"));
+            .any(|m| m["destination"] == "/run/gshell/sock" && m["source"] == "/tmp"));
         assert_eq!(
             plan_with_shim.oci_config_json["process"]["args"],
             json!([

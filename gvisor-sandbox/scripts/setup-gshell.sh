@@ -22,6 +22,7 @@
 #   --skip-service   Skip installing/starting systemd (Linux) or launchd (macOS) service
 #   --skip-aliases   Skip adding gs-<agent> shell aliases
 #   --skip-gvisor    Skip installing gVisor runsc/sentrydarwin
+#   --skip-orca-plugin Skip the final Orca plugin install (setup-orca-plugin.sh --skip-if-not-running)
 #   --agents <csv>   Comma-separated agents to install/stage (default: claude,codex,agy,opencode)
 #   --agent <name>   Add one agent to install/stage (repeatable)
 #   --profile <name> Org profile to install into {tools,policy}.d (minimal, penguintech, or dir path)
@@ -53,7 +54,7 @@ usage() {
 setup-gshell.sh — Install pinned gVisor (${GVISOR_LINUX_RELEASE} / sentrydarwin) and gshell
 
 Usage:
-  scripts/setup-gshell.sh [--agents <csv>] [--agent <name>] [--profile <minimal|penguintech|dir>] [--dry-run] [--build-rootfs] [--skip-rootfs] [--skip-searxng] [--skip-mcp] [--skip-service] [--skip-aliases] [--skip-gvisor] [--force-config] [--help]
+  scripts/setup-gshell.sh [--agents <csv>] [--agent <name>] [--profile <minimal|penguintech|dir>] [--dry-run] [--build-rootfs] [--skip-rootfs] [--skip-searxng] [--skip-mcp] [--skip-service] [--skip-aliases] [--skip-gvisor] [--skip-orca-plugin] [--force-config] [--help]
   scripts/setup-gshell.sh --firecrawl-only [--dry-run]   (same as: make firecrawl)
 
 Environment:
@@ -174,6 +175,34 @@ PY
   fi
 }
 
+# file_sha256 <path> — print lowercase sha256 hex digest of a file, or "missing" if absent.
+file_sha256() {
+  local path="$1"
+  if [ ! -f "$path" ]; then
+    echo "missing"
+    return 0
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$path"
+  fi
+}
+
+# atomic_install <mode> <src> <dst> — stage to a temp file in dst's dir and mv -f so running binaries keep their inode.
+atomic_install() {
+  local mode="$1" src="$2" dst="$3" dst_dir tmp
+  dst_dir="$(dirname "$dst")"
+  mkdir -p "$dst_dir"
+  tmp="$(mktemp "${dst_dir}/.$(basename "$dst").tmp.XXXXXX")"
+  if ! install -m "$mode" "$src" "$tmp" || ! mv -f "$tmp" "$dst"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
 # install_runsc_from_tarbz2 <archive> <sha256> <dest_dir> — verify sha256 and extract runsc + gvisor-bin/* via python3 tarfile.
 install_runsc_from_tarbz2() {
   local archive="$1" sha="$2" dest="$3" work helper
@@ -226,12 +255,12 @@ PY
     err "setup-gshell: failed to extract runsc from ${archive}" || return 1
   fi
 
-  install -m 0755 "${work}/runsc" "${dest}/runsc"
+  atomic_install 0755 "${work}/runsc" "${dest}/runsc"
   if [ -d "${work}/gvisor-bin" ]; then
     mkdir -p "${dest}/gvisor-bin"
     for helper in "${work}/gvisor-bin"/*; do
       [ -f "$helper" ] || continue
-      install -m 0755 "$helper" "${dest}/gvisor-bin/$(basename "$helper")"
+      atomic_install 0755 "$helper" "${dest}/gvisor-bin/$(basename "$helper")"
     done
   fi
   rm -rf "$work"
@@ -304,7 +333,7 @@ setup_gvisor_darwin() {
       err "setup-gshell: CHECKSUM MISMATCH for ${GSHELL_ASSET_DIR}/sentrydarwin — nothing installed" || return 1
     fi
     mkdir -p "$dest"
-    install -m 0755 "${GSHELL_ASSET_DIR}/sentrydarwin" "${dest}/sentrydarwin"
+    atomic_install 0755 "${GSHELL_ASSET_DIR}/sentrydarwin" "${dest}/sentrydarwin"
     ok "Installed offline ${dest}/sentrydarwin (sha256 verified)"
     return 0
   fi
@@ -343,7 +372,7 @@ setup_gvisor_darwin() {
 
   [ -f "$built_bin" ] || { rm -rf "$src_dir"; err "setup-gshell: built sentrydarwin binary missing"; }
   mkdir -p "$dest"
-  install -m 0755 "$built_bin" "${dest}/sentrydarwin"
+  atomic_install 0755 "$built_bin" "${dest}/sentrydarwin"
   if command -v codesign >/dev/null 2>&1 && [ -f "${src_dir}/cmd/sentrydarwin/entitlements.plist" ]; then
     codesign --entitlements "${src_dir}/cmd/sentrydarwin/entitlements.plist" -f --sign - "${dest}/sentrydarwin"
     ok "Signed ${dest}/sentrydarwin with Hypervisor.framework entitlements"
@@ -373,7 +402,7 @@ install_rust_binaries() {
   mkdir -p "$dest"
   if [ -n "${GSHELL_ASSET_DIR:-}" ] && [ -f "${GSHELL_ASSET_DIR}/gshell" ] && [ -f "${GSHELL_ASSET_DIR}/gshelld" ] && [ -f "${GSHELL_ASSET_DIR}/gshell-guest" ]; then
     for bin in gshell gshelld gshell-guest; do
-      install -m 0755 "${GSHELL_ASSET_DIR}/${bin}" "${dest}/${bin}"
+      atomic_install 0755 "${GSHELL_ASSET_DIR}/${bin}" "${dest}/${bin}"
       ok "Installed pre-staged ${dest}/${bin}"
     done
     return 0
@@ -393,7 +422,7 @@ install_rust_binaries() {
     for bin in gshell gshelld gshell-guest; do
       src="${target_dir}/release/${bin}"
       [ -f "$src" ] || err "setup-gshell: built binary missing at ${src}" || return 1
-      install -m 0755 "$src" "${dest}/${bin}"
+      atomic_install 0755 "$src" "${dest}/${bin}"
       ok "Installed ${dest}/${bin}"
     done
     return 0
@@ -406,7 +435,7 @@ install_rust_binaries() {
         ok "Using pre-installed gshell binaries in ${dest}"
       else
         for bin in gshell gshelld gshell-guest; do
-          install -m 0755 "${cand_dir}/${bin}" "${dest}/${bin}"
+          atomic_install 0755 "${cand_dir}/${bin}" "${dest}/${bin}"
           ok "Installed packaged ${dest}/${bin} (from ${cand_dir})"
         done
       fi
@@ -486,7 +515,7 @@ install_default_config() {
       info "[dry-run] Would install keychain helper ${helper_src} -> ${helper_dst}"
     else
       mkdir -p "$dest"
-      install -m 0755 "$helper_src" "$helper_dst"
+      atomic_install 0755 "$helper_src" "$helper_dst"
       ok "Installed keychain proxy helper: ${helper_dst}"
     fi
   fi
@@ -498,7 +527,7 @@ install_default_config() {
       info "[dry-run] Would install safe-fetch MCP server ${mcp_src} -> ${mcp_dst}"
     else
       mkdir -p "$dest"
-      install -m 0755 "$mcp_src" "$mcp_dst"
+      atomic_install 0755 "$mcp_src" "$mcp_dst"
       ok "Installed safe-fetch MCP server: ${mcp_dst}"
     fi
   fi
@@ -510,7 +539,7 @@ install_default_config() {
       info "[dry-run] Would install safe-docker helper ${safe_docker_src} -> ${safe_docker_dst}"
     else
       mkdir -p "$dest"
-      install -m 0644 "$safe_docker_src" "$safe_docker_dst"
+      atomic_install 0644 "$safe_docker_src" "$safe_docker_dst"
       ok "Installed safe-docker helper: ${safe_docker_dst}"
     fi
   fi
@@ -522,7 +551,7 @@ install_default_config() {
       info "[dry-run] Would install HTTP/OAuth2 MCP bridge ${gw_src} -> ${gw_dst}"
     else
       mkdir -p "$dest"
-      install -m 0755 "$gw_src" "$gw_dst"
+      atomic_install 0755 "$gw_src" "$gw_dst"
       ok "Installed HTTP/OAuth2 MCP bridge: ${gw_dst}"
     fi
   fi
@@ -635,6 +664,14 @@ _scratch_root=""
 if _scratch_tmp="\$(cd "\${_orca_cfg}/chat-scratch" 2>/dev/null && pwd -P)"; then
   _scratch_root="\$_scratch_tmp"
 fi
+_visuals_root=""
+if _visuals_tmp="\$(cd "\${_orca_cfg}/chat-visuals" 2>/dev/null && pwd -P)"; then
+  _visuals_root="\$_visuals_tmp"
+fi
+_orca_cfg_canon=""
+if _orca_cfg_tmp="\$(cd "\${_orca_cfg}" 2>/dev/null && pwd -P)"; then
+  _orca_cfg_canon="\$_orca_cfg_tmp"
+fi
 if _orca_shim="\$(cd "\${_orca_cfg}/linux-orca-cli-shim" 2>/dev/null && pwd -P)"; then
   case "\$_orca_shim" in
     *:*) ;;
@@ -663,6 +700,15 @@ for _orca_var in \
   ORCA_APP_VERSION \
   ORCA_WORKTREE_ID \
   ORCA_WORKSPACE_ID \
+  ORCA_WORKSPACE_ROOT \
+  ORCA_PROJECT_GROUP_ID \
+  ORCA_WORKTREE_PATH \
+  ORCA_ROOT_PATH \
+  ORCA_REPO_PATH \
+  ORCA_CHAT_SCRATCH_DIR \
+  ORCA_CHAT_VISUALS_DIR \
+  ORCA_CLAUDE_HOOK_PLUGIN_DIR \
+  ORCA_CLAUDE_AGENT_VIEW_PLUGIN_DIR \
   ORCA_TAB_ID \
   ORCA_PANE_KEY \
   ORCA_AGENT_PANE \
@@ -678,8 +724,11 @@ if [ -n "\${HOME:-}" ] && _home_tmp="\$(cd "\$HOME" 2>/dev/null && pwd -P)"; the
 fi
 _mounted_dirs=" "
 _add_dir_mount() {
-  local _raw="\$1" _cand="" _cand_tmp="" _allow=0 _rel=""
+  local _raw="\$1" _mode="\${2:-rw}" _cand="" _cand_tmp="" _allow=0 _rel=""
   [ -n "\$_raw" ] || return 0
+  if [ -f "\$_raw" ] && [ ! -d "\$_raw" ]; then
+    _raw="\$(dirname "\$_raw")"
+  fi
   if _cand_tmp="\$(cd "\$_raw" 2>/dev/null && pwd -P)"; then
     _cand="\$_cand_tmp"
   fi
@@ -690,6 +739,16 @@ _add_dir_mount() {
   if [ -n "\$_scratch_root" ] && [ "\$_cand" != "\$_scratch_root" ]; then
     case "\$_cand" in
       "\${_scratch_root}/"*) _allow=1 ;;
+    esac
+  fi
+  if [ "\$_allow" = "0" ] && [ -n "\$_visuals_root" ] && [ "\$_cand" != "\$_visuals_root" ]; then
+    case "\$_cand" in
+      "\${_visuals_root}/"*) _allow=1 ;;
+    esac
+  fi
+  if [ "\$_allow" = "0" ] && [ "\$_mode" = "ro" ] && [ -n "\$_orca_cfg_canon" ] && [ "\$_cand" != "\$_orca_cfg_canon" ]; then
+    case "\$_cand" in
+      "\${_orca_cfg_canon}/"*) _allow=1 ;;
     esac
   fi
   if [ "\$_allow" = "0" ] && [ -n "\$_home_canon" ]; then
@@ -708,28 +767,42 @@ _add_dir_mount() {
     *" \${_cand} "*) ;;
     *)
       _mounted_dirs="\${_mounted_dirs}\${_cand} "
-      _extra_args+=(--mount "\${_cand}:\${_cand}:rw")
+      _extra_args+=(--mount "\${_cand}:\${_cand}:\${_mode}")
       ;;
   esac
 }
 for _orca_ws_var in ORCA_WORKSPACE_ID ORCA_WORKTREE_ID; do
   _orca_ws_val="\${!_orca_ws_var:-}"
   case "\$_orca_ws_val" in
-    *::/*) _add_dir_mount "\${_orca_ws_val#*::}" ;;
+    *::/*) _add_dir_mount "\${_orca_ws_val#*::}" rw ;;
   esac
 done
+for _orca_path_var in \
+  ORCA_WORKSPACE_ROOT \
+  ORCA_WORKTREE_PATH \
+  ORCA_ROOT_PATH \
+  ORCA_REPO_PATH \
+  ORCA_CHAT_SCRATCH_DIR \
+  ORCA_CHAT_VISUALS_DIR; do
+  _add_dir_mount "\${!_orca_path_var:-}" rw
+done
+for _orca_plug_var in ORCA_CLAUDE_HOOK_PLUGIN_DIR ORCA_CLAUDE_AGENT_VIEW_PLUGIN_DIR; do
+  _add_dir_mount "\${!_orca_plug_var:-}" ro
+done
 if [ "\$#" -gt 0 ]; then
-  _expect_add_dir=0
+  _expect_dir_mode=""
   for _arg in "\$@"; do
-    if [ "\$_expect_add_dir" = "1" ]; then
-      _add_dir_mount "\$_arg"
-      _expect_add_dir=0
+    if [ -n "\$_expect_dir_mode" ]; then
+      _add_dir_mount "\$_arg" "\$_expect_dir_mode"
+      _expect_dir_mode=""
       continue
     fi
     case "\$_arg" in
       --) break ;;
-      --add-dir|-add-dir) _expect_add_dir=1 ;;
-      --add-dir=*|-add-dir=*) _add_dir_mount "\${_arg#*=}" ;;
+      --add-dir|-add-dir) _expect_dir_mode="rw" ;;
+      --add-dir=*|-add-dir=*) _add_dir_mount "\${_arg#*=}" rw ;;
+      --plugin-dir) _expect_dir_mode="ro" ;;
+      --plugin-dir=*) _add_dir_mount "\${_arg#*=}" ro ;;
     esac
   done
 fi
@@ -1183,7 +1256,22 @@ EOF
   if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
     systemctl --user daemon-reload
     systemctl --user enable penguintech-gshelld.service
+    local hash_file="${config_dir}/.gshelld-restart.sha256"
+    local cur_hashes prev_hashes=""
+    cur_hashes="$(printf 'gshelld=%s\ndaemon.toml=%s\nunit=%s\n' \
+      "$(file_sha256 "${dest}/gshelld")" \
+      "$(file_sha256 "${config_dir}/daemon.toml")" \
+      "$(file_sha256 "$unit_file")")"
+    if [ -f "$hash_file" ]; then
+      prev_hashes="$(cat "$hash_file" 2>/dev/null || true)"
+    fi
+    if systemctl --user is-active --quiet penguintech-gshelld.service \
+      && [ -n "$prev_hashes" ] && [ "$cur_hashes" = "$prev_hashes" ]; then
+      ok "gshelld unchanged; skipping restart"
+      return 0
+    fi
     if [ -x "${dest}/gshell" ] && "${dest}/gshell" healthcheck >/dev/null 2>&1; then
+      bash "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/warn-running-sandboxes.sh" --gshell "${dest}/gshell" || true
       if "${dest}/gshell" daemon stop >/dev/null 2>&1; then
         local _stop_i
         for _stop_i in 1 2 3 4 5 6 7 8 9 10; do
@@ -1210,6 +1298,8 @@ EOF
       sleep 0.15
     done
     if [ "$hc_ok" = "1" ]; then
+      mkdir -p "$config_dir"
+      printf '%s\n' "$cur_hashes" > "$hash_file"
       ok "Started and verified penguintech-gshelld.service (systemd --user, MainPID=${main_pid})"
     else
       if command -v journalctl >/dev/null 2>&1; then
@@ -1329,7 +1419,7 @@ setup_shell_aliases() {
 }
 
 main() {
-  local skip_rootfs=0 skip_rootfs_explicit=0 build_rootfs=0 skip_searxng=0 firecrawl_only=0 skip_mcp=0 skip_service=0 skip_aliases=0 skip_gvisor=0 force_cfg=0 dry_run=0
+  local skip_rootfs=0 skip_rootfs_explicit=0 build_rootfs=0 skip_searxng=0 firecrawl_only=0 skip_mcp=0 skip_service=0 skip_aliases=0 skip_gvisor=0 skip_orca_plugin=0 force_cfg=0 dry_run=0
   local agents_csv="${GSHELL_AGENTS:-}" agent_list normalized_csv="" a
   local profile="${GSHELL_PROFILE:-minimal}"
   local platform dest config_dir repo_root
@@ -1345,6 +1435,7 @@ main() {
       --skip-service) skip_service=1 ;;
       --skip-aliases) skip_aliases=1 ;;
       --skip-gvisor)  skip_gvisor=1 ;;
+      --skip-orca-plugin) skip_orca_plugin=1 ;;
       --force-config) force_cfg=1 ;;
       --profile)
         [ "$#" -ge 2 ] || err "setup-gshell: --profile requires a profile name or directory"
@@ -1476,6 +1567,18 @@ main() {
     fi
   else
     info "Skipping agent rootfs build (--skip-rootfs)"
+  fi
+
+  if [ "$skip_orca_plugin" = "0" ]; then
+    local plugin_args=(--skip-if-not-running)
+    if [ "$dry_run" = "1" ]; then
+      plugin_args+=(--dry-run)
+    fi
+    if ! bash "${repo_root}/scripts/setup-orca-plugin.sh" "${plugin_args[@]}"; then
+      warn "Orca plugin install failed; gshell setup itself is complete. Retry with: make orca-plugin"
+    fi
+  else
+    info "Skipping Orca plugin install (--skip-orca-plugin)"
   fi
 
   echo ""

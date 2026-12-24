@@ -1,5 +1,13 @@
 # gVisor Agent Sandbox (`gshell`) — Changelog
 
+## Unreleased — Orca Plugin Install and Service Targets
+
+- **Orca plugin installer (`scripts/setup-orca-plugin.sh`, `make orca-plugin`)**: validates and installs `integrations/orca-plugin` through the Orca CLI. It never passes `--approve`. When Orca requires approval (exit 3), it prints Orca's output and the command to run yourself. `--skip-if-not-running` skips the install when Orca is closed or unreachable. `--dry-run` prints the commands without running them. Bare `orca` on PATH is used only on macOS.
+- **Setup and update**: `make setup` runs the plugin step after the daemon setup (`--skip-orca-plugin` opts out). `make update` runs it with `--skip-if-not-running` and reports any skipped step at the end.
+- **Live sandbox warning**: before the daemon service is restarted on Linux, `setup-gshell.sh` runs `scripts/warn-running-sandboxes.sh`. Running sandboxes lose network access on restart and must be restarted afterwards.
+- **Service targets (`make service-start|stop|restart|status`)**: Linux `systemd --user` control for `penguintech-gshelld.service`. `service-stop` and `service-restart` print the running-sandbox warning first.
+- **Tests**: `test/test-gshell-scripts.sh` adds offline checks for the plugin installer, the warning helper, the service setup path, dry-run output, and Makefile targets. Each check uses fake CLIs and an isolated PATH.
+
 ## Unreleased — Optional Safe Docker (Linux, Local Only)
 
 - **Safe Docker module (`mcp/safe-fetch/safe_docker.py`)**: `docker_build`, `docker_run`, `docker_exec`, `docker_logs`, `docker_stop`, and `docker_list` tools in the safe-fetch MCP. Installed as `gshell_safe_docker.py`. Containers run under gVisor (`runsc`) on a rootless engine. The build context is a read-only snapshot of one project root with secret files excluded. Internet access is off unless `internet=true`, which uses an egress proxy (public addresses, ports 80/443). Published ports bind to loopback only.

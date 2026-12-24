@@ -25,7 +25,7 @@ use gshell_core::host_rootfs::{
 };
 use gshell_core::ipc::{
     default_control_socket_path, default_runtime_dir, send_daemon_request, DaemonRequest,
-    DaemonResponse,
+    DaemonResponse, OrcaLabels,
 };
 #[cfg(target_os = "linux")]
 use gshell_core::landlock::{
@@ -2064,6 +2064,7 @@ fn start_daemon_session(
             agent: opts.agent,
             policy_overlays: overlay_strings,
             extra_binary_aliases: extra_binary_aliases.clone(),
+            orca: OrcaLabels::from_process_env(),
         },
     )?;
 
@@ -2451,5 +2452,184 @@ fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
         128 + sig
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod daemon_start_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::SystemTime;
+
+    /// Fake `systemctl` script in a private temp directory, removed on drop.
+    struct FakeSystemctl {
+        dir: PathBuf,
+        bin: PathBuf,
+    }
+
+    impl FakeSystemctl {
+        fn new(name: &str, body: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = env::temp_dir().join(format!(
+                "gshell-fake-systemctl-{name}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).expect("mkdir fake systemctl dir");
+            let bin = dir.join("systemctl");
+            fs::write(&bin, format!("#!/bin/sh\n{body}\n")).expect("write fake systemctl");
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod fake");
+            Self { dir, bin }
+        }
+    }
+
+    impl Drop for FakeSystemctl {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const LOADED_SCRIPT: &str = r#"case "$*" in
+  *" show "*) echo loaded; exit 0 ;;
+  *" start "*) exit 0 ;;
+esac
+exit 2"#;
+
+    const NOT_FOUND_SCRIPT: &str = r#"case "$*" in
+  *" show "*) echo not-found; exit 0 ;;
+esac
+exit 1"#;
+
+    const START_FAILS_SCRIPT: &str = r#"case "$*" in
+  *" show "*) echo loaded; exit 0 ;;
+  *" start "*) echo "Job for penguintech-gshelld.service failed: boom" >&2; exit 1 ;;
+esac
+exit 2"#;
+
+    fn unused_socket() -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        env::temp_dir().join(format!(
+            "gshell-no-daemon-{}-{nanos}.sock",
+            std::process::id()
+        ))
+    }
+
+    fn inputs<'a>(systemctl: &'a Path, default_socket: &'a Path) -> SupervisorInputs<'a> {
+        SupervisorInputs {
+            systemctl,
+            default_socket,
+            env_override: false,
+            ready_timeout: Duration::from_millis(300),
+        }
+    }
+
+    #[test]
+    fn decision_uses_systemd_when_unit_loaded() {
+        let fake = FakeSystemctl::new("loaded", LOADED_SCRIPT);
+        let default = PathBuf::from("/run/user/1/gshell/gshelld.sock");
+        let inp = inputs(&fake.bin, &default);
+        assert_eq!(
+            choose_daemon_start_path(&default, &inp),
+            DaemonStartPath::SystemdUnit
+        );
+    }
+
+    #[test]
+    fn decision_spawns_directly_when_unit_not_found() {
+        let fake = FakeSystemctl::new("notfound", NOT_FOUND_SCRIPT);
+        let default = PathBuf::from("/run/user/1/gshell/gshelld.sock");
+        let inp = inputs(&fake.bin, &default);
+        assert_eq!(
+            choose_daemon_start_path(&default, &inp),
+            DaemonStartPath::DirectSpawn
+        );
+    }
+
+    #[test]
+    fn decision_spawns_directly_when_systemctl_missing() {
+        let default = PathBuf::from("/run/user/1/gshell/gshelld.sock");
+        let missing = PathBuf::from("/nonexistent-dir-for-test/systemctl");
+        let inp = inputs(&missing, &default);
+        assert_eq!(
+            choose_daemon_start_path(&default, &inp),
+            DaemonStartPath::DirectSpawn
+        );
+    }
+
+    #[test]
+    fn decision_spawns_directly_for_non_default_socket_or_env_override() {
+        let fake = FakeSystemctl::new("override", LOADED_SCRIPT);
+        let default = PathBuf::from("/run/user/1/gshell/gshelld.sock");
+        let other = PathBuf::from("/tmp/other-gshelld.sock");
+        let inp = inputs(&fake.bin, &default);
+        assert_eq!(
+            choose_daemon_start_path(&other, &inp),
+            DaemonStartPath::DirectSpawn
+        );
+
+        let mut overridden = inputs(&fake.bin, &default);
+        overridden.env_override = true;
+        assert_eq!(
+            choose_daemon_start_path(&default, &overridden),
+            DaemonStartPath::DirectSpawn
+        );
+    }
+
+    #[test]
+    fn start_failure_returns_stderr_and_never_spawns() {
+        let fake = FakeSystemctl::new("startfail", START_FAILS_SCRIPT);
+        let default = unused_socket();
+        let inp = inputs(&fake.bin, &default);
+        let spawns = Cell::new(0_u32);
+        let result = start_daemon_with(&default, &inp, |_| {
+            spawns.set(spawns.get() + 1);
+            Ok(())
+        });
+        let err = result.expect_err("start failure must be an error");
+        assert!(err.contains("boom"), "stderr missing from error: {err}");
+        assert!(
+            err.contains("systemctl --user status penguintech-gshelld.service"),
+            "status hint missing: {err}"
+        );
+        assert_eq!(
+            spawns.get(),
+            0,
+            "direct spawn must not run after unit failure"
+        );
+    }
+
+    #[test]
+    fn unit_that_never_answers_is_an_error_and_never_spawns() {
+        let fake = FakeSystemctl::new("noanswer", LOADED_SCRIPT);
+        let default = unused_socket();
+        let inp = inputs(&fake.bin, &default);
+        let spawns = Cell::new(0_u32);
+        let err = start_daemon_with(&default, &inp, |_| {
+            spawns.set(spawns.get() + 1);
+            Ok(())
+        })
+        .expect_err("no Ping answer must be an error");
+        assert!(err.contains("did not respond"), "unexpected error: {err}");
+        assert_eq!(spawns.get(), 0);
+    }
+
+    #[test]
+    fn absent_unit_falls_back_to_direct_spawn() {
+        let fake = FakeSystemctl::new("absent", NOT_FOUND_SCRIPT);
+        let default = unused_socket();
+        let inp = inputs(&fake.bin, &default);
+        let spawns = Cell::new(0_u32);
+        start_daemon_with(&default, &inp, |_| {
+            spawns.set(spawns.get() + 1);
+            Ok(())
+        })
+        .expect("direct spawn stub succeeds");
+        assert_eq!(spawns.get(), 1);
     }
 }

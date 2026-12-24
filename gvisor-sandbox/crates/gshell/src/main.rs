@@ -17,7 +17,7 @@ use gshell_core::agent::{AgentKind, GUEST_AGENT_MOUNT_DIR};
 use gshell_core::flags::FeatureFlags;
 use gshell_core::host_rootfs::{discover_host_agents, resolve_rootfs_mode, EffectiveRootfsMode};
 use gshell_core::ipc::{
-    default_control_socket_path, send_daemon_request, DaemonRequest, DaemonResponse,
+    default_control_socket_path, send_daemon_request, DaemonRequest, DaemonResponse, OrcaLabels,
 };
 use gshell_core::layering::LayerKind;
 use gshell_core::oci_pull::pull_and_extract_oci_base;
@@ -1182,6 +1182,7 @@ fn cmd_sandbox_register(
             agent,
             policy_overlays: overlay_strings,
             extra_binary_aliases: BTreeMap::new(),
+            orca: OrcaLabels::from_process_env(),
         },
     )? {
         DaemonResponse::SandboxRegistered {

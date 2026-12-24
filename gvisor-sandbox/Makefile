@@ -12,8 +12,11 @@ INSTALL_AGENTS ?= claude,codex,agy,opencode
 UPDATE_PROFILE ?= penguintech
 UPDATE_AGENTS  ?= claude,codex,agy
 UPDATE_ARGS    ?=
+ORCA_PLUGIN_ARGS ?=
+SERVICE_UNIT   := penguintech-gshelld.service
 
-.PHONY: help build install setup update firecrawl rootfs package orca lint test-no-stubs test-unit \
+.PHONY: help build install setup update firecrawl rootfs package orca orca-plugin \
+	service-start service-stop service-restart service-status lint test-no-stubs test-unit \
 	test-scripts test-orca test-safe-fetch-mcp test-mcp-http-bridge test-safe-docker-setup smoke-test live-test \
 	live-test-safe-fetch safe-docker safe-docker-off live-test-safe-docker test-security \
 	test pre-commit clean
@@ -34,10 +37,22 @@ install: build ## Install release binaries, wrappers, g<agent> symlinks, and mis
 	fi; \
 	target_dir="$${target_dir:-target}"; \
 	install -d "$(INSTALL_DIR)"; \
-	install -m 0755 "$$target_dir/release/gshell" "$$target_dir/release/gshelld" "$$target_dir/release/gshell-guest" "$(INSTALL_DIR)/"; \
-	install -m 0755 mcp/safe-fetch/safe_fetch.py "$(INSTALL_DIR)/gshell-safe-fetch-mcp"; \
-	install -m 0644 mcp/safe-fetch/safe_docker.py "$(INSTALL_DIR)/gshell_safe_docker.py"; \
-	install -m 0755 mcp/http-bridge/http_mcp_bridge.py "$(INSTALL_DIR)/gshell-mcp-bridge"; \
+	for bin in gshell gshelld gshell-guest; do \
+		tmp="$$(mktemp "$(INSTALL_DIR)/.$$bin.tmp.XXXXXX")"; \
+		if ! install -m 0755 "$$target_dir/release/$$bin" "$$tmp" || ! mv -f "$$tmp" "$(INSTALL_DIR)/$$bin"; then \
+			rm -f "$$tmp"; exit 1; \
+		fi; \
+	done; \
+	for pair in \
+		"0755:mcp/safe-fetch/safe_fetch.py:gshell-safe-fetch-mcp" \
+		"0644:mcp/safe-fetch/safe_docker.py:gshell_safe_docker.py" \
+		"0755:mcp/http-bridge/http_mcp_bridge.py:gshell-mcp-bridge"; do \
+		mode="$${pair%%:*}"; rest="$${pair#*:}"; src="$${rest%%:*}"; dst="$${rest#*:}"; \
+		tmp="$$(mktemp "$(INSTALL_DIR)/.$$dst.tmp.XXXXXX")"; \
+		if ! install -m "$$mode" "$$src" "$$tmp" || ! mv -f "$$tmp" "$(INSTALL_DIR)/$$dst"; then \
+			rm -f "$$tmp"; exit 1; \
+		fi; \
+	done; \
 	bash -c 'set -euo pipefail; source "$(SCRIPTS)/setup-gshell.sh"; install_default_config "$(CURDIR)" "$(CONFIG_DIR)" "$(INSTALL_DIR)" 0 0 "$(INSTALL_AGENTS)" "$${GSHELL_PROFILE:-minimal}"'
 
 setup: ## Install pinned gVisor (runsc/sentrydarwin), daemon service, SearXNG, wrappers, and rootfs
@@ -67,6 +82,27 @@ package: build ## Build local distributable packages (.tar.gz/.deb/.rpm or .tar.
 
 orca: ## Wire gshell wrappers into Orca IDE settings (pass ORCA_ARGS="--agents claude,codex,agy --force")
 	@bash $(SCRIPTS)/setup-orca.sh $(ORCA_ARGS)
+
+orca-plugin: ## Validate and install the Orca plugin (Orca must be running; ORCA_PLUGIN_ARGS="--dry-run" to preview)
+	@bash $(SCRIPTS)/setup-orca-plugin.sh $(ORCA_PLUGIN_ARGS)
+
+service-start: ## Start the gshelld systemd user service (Linux only)
+	@if [ "$$(uname -s)" != Linux ]; then echo "service-start: systemd --user services are Linux only" >&2; exit 1; fi
+	@systemctl --user start $(SERVICE_UNIT)
+
+service-stop: ## Stop the gshelld systemd user service; warns about running sandboxes first (Linux only)
+	@if [ "$$(uname -s)" != Linux ]; then echo "service-stop: systemd --user services are Linux only" >&2; exit 1; fi
+	@bash $(SCRIPTS)/warn-running-sandboxes.sh --gshell "$(INSTALL_DIR)/gshell"
+	@systemctl --user stop $(SERVICE_UNIT)
+
+service-restart: ## Restart the gshelld systemd user service; warns about running sandboxes first (Linux only)
+	@if [ "$$(uname -s)" != Linux ]; then echo "service-restart: systemd --user services are Linux only" >&2; exit 1; fi
+	@bash $(SCRIPTS)/warn-running-sandboxes.sh --gshell "$(INSTALL_DIR)/gshell"
+	@systemctl --user restart $(SERVICE_UNIT)
+
+service-status: ## Show the gshelld systemd user service status (Linux only)
+	@if [ "$$(uname -s)" != Linux ]; then echo "service-status: systemd --user services are Linux only" >&2; exit 1; fi
+	@systemctl --user status $(SERVICE_UNIT)
 
 lint: ## Run rustfmt, shellcheck, and ruff checks
 	@rustfmt --check crates/*/src/*.rs

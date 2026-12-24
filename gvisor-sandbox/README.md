@@ -41,6 +41,10 @@ Optional Orca IDE integration (run with Orca IDE closed; switch specific provide
 make orca ORCA_ARGS="--agents claude,codex,agy --force"
 ```
 
+Orca plugin install (`make orca-plugin`, also run by `make setup` and `make update`): validates and installs the bundled `integrations/orca-plugin`. The install never auto-approves. If Orca asks for approval, it prints the exact command to run yourself. Setup skips the plugin step with `--skip-orca-plugin`, and skips it when Orca is not running in the `make update` path.
+
+Daemon service control (Linux, `systemd --user`): `make service-start`, `make service-stop`, `make service-restart`, `make service-status`. Stopping or restarting the service cuts network access for running sandboxes, so the target warns how many are running and they must be restarted afterwards. To keep the daemon running without a login session, optionally run `loginctl enable-linger $USER`.
+
 After `make install` or `make setup`, launch sandboxes directly from any shell with `gclaude`, `gcodex`, `gagy`, or `gopencode` (symlinks in `~/.local/bin/` pointing to `gshell-wrap-<agent>`, plus matching `g<agent>` and `gs-<agent>` shell aliases). Wrappers enable `--mirror-workdir` by default (set `GSHELL_MIRROR_WORKDIR=0` to mount strictly at `/workspace`) and auto-mount Orca `chat-scratch/*` directories passed via `--add-dir`. `gshell-wrap-agy` defaults to `--no-server` for clean per-sandbox isolation (set `GSHELL_AGY_SHARED_SERVER=1` or pass `--server`/`server` to opt out).
 
 Full pre-commit gate (11 ordered checks with summary log):

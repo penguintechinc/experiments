@@ -9,6 +9,9 @@
 #      and install the targeted profile via `sudo scripts/install-apparmor-ubuntu.sh` if needed.
 #   3. Run `test/live-sandbox-test.sh` for each selected agent (default: claude,codex,agy).
 #   4. Update Orca IDE `agentCmdOverrides` via `setup-orca.sh --force --skip-if-running`.
+#   5. Install the Orca plugin via `setup-orca-plugin.sh --skip-if-not-running` (needs Orca running).
+#      Step 4 needs Orca closed and step 5 needs it running, so one run usually skips one of them;
+#      the final line says which, and the command to finish it.
 #
 # Bash 3.2 compatible.
 
@@ -35,6 +38,7 @@ Options:
   --skip-apparmor      Skip Ubuntu AppArmor userns check/install
   --skip-live          Skip test/live-sandbox-test.sh runs
   --skip-orca          Skip scripts/setup-orca.sh wiring
+  --skip-orca-plugin   Skip the Orca plugin install (scripts/setup-orca-plugin.sh)
   --dry-run            Print planned steps without modifying the host
   --help, -h           Show usage
 EOF
@@ -64,8 +68,8 @@ parse_agents_csv() {
 
 main() {
   local repo_root profile install_dir config_dir agents_csv
-  local skip_apparmor=0 skip_live=0 skip_orca=0 dry_run=0
-  local agent_list host_os
+  local skip_apparmor=0 skip_live=0 skip_orca=0 skip_orca_plugin=0 dry_run=0
+  local agent_list host_os orca_skipped=0 plugin_skipped=0 plugin_missing=0 orca_log plugin_log
 
   repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
   profile="${GSHELL_PROFILE:-penguintech}"
@@ -91,6 +95,7 @@ main() {
       --skip-apparmor) skip_apparmor=1; shift ;;
       --skip-live)     skip_live=1; shift ;;
       --skip-orca)     skip_orca=1; shift ;;
+      --skip-orca-plugin) skip_orca_plugin=1; shift ;;
       --dry-run)       dry_run=1; shift ;;
       --help|-h)       usage; exit 0 ;;
       *) err "update-gshell: unknown flag '$1' (try --help)" ;;
@@ -113,11 +118,13 @@ main() {
   elif [ "$host_os" = "Darwin" ] && [ -x "${install_dir}/sentrydarwin" ]; then
     setup_args+=(--skip-gvisor)
   fi
+  # The plugin step runs once, at the end of this script (step 5), not inside setup-gshell.sh.
+  setup_args+=(--skip-orca-plugin)
   if [ "$dry_run" = "1" ]; then
     setup_args+=(--dry-run)
     info "[dry-run] Would run: bash ${repo_root}/scripts/setup-gshell.sh ${setup_args[*]}"
   else
-    info "Step 1/4: Refreshing gshell via setup-gshell.sh..."
+    info "Step 1/5: Refreshing gshell via setup-gshell.sh..."
     bash "${repo_root}/scripts/setup-gshell.sh" "${setup_args[@]}"
   fi
 
@@ -143,17 +150,17 @@ PY
       if [ "$need_apparmor" = "1" ]; then
         warn "Ubuntu AppArmor is restricting unprivileged user namespaces for ${install_dir}."
         if [ -t 0 ] && command -v sudo >/dev/null 2>&1; then
-          info "Step 2/4: Installing scoped AppArmor profile (requires sudo)..."
+          info "Step 2/5: Installing scoped AppArmor profile (requires sudo)..."
           sudo bash "${repo_root}/scripts/install-apparmor-ubuntu.sh" --install-dir "$install_dir"
         else
           err "AppArmor blocks rootless userns for ${install_dir}. Run interactively: sudo ${repo_root}/scripts/install-apparmor-ubuntu.sh --install-dir ${install_dir}"
         fi
       else
-        ok "Step 2/4: Rootless user namespaces available (no AppArmor update needed)."
+        ok "Step 2/5: Rootless user namespaces available (no AppArmor update needed)."
       fi
     fi
   else
-    info "Step 2/4: Skipping AppArmor check."
+    info "Step 2/5: Skipping AppArmor check."
   fi
 
   # 3. Verify each selected agent live under gVisor.
@@ -163,12 +170,12 @@ PY
       if [ "$dry_run" = "1" ]; then
         info "[dry-run] Would run: bash ${repo_root}/test/live-sandbox-test.sh --agent ${a}"
       else
-        info "Step 3/4: Verifying agent '${a}' live..."
+        info "Step 3/5: Verifying agent '${a}' live..."
         bash "${repo_root}/test/live-sandbox-test.sh" --agent "$a"
       fi
     done
   else
-    info "Step 3/4: Skipping live sandbox checks (--skip-live)."
+    info "Step 3/5: Skipping live sandbox checks (--skip-live)."
   fi
 
   # 4. Update Orca IDE agentCmdOverrides (cleanly skips if Orca is open).
@@ -183,14 +190,50 @@ PY
       orca_args+=(--dry-run)
       info "[dry-run] Would run: bash ${repo_root}/scripts/setup-orca.sh ${orca_args[*]}"
     else
-      info "Step 4/4: Wiring Orca IDE for agents (${agent_list})..."
-      bash "${repo_root}/scripts/setup-orca.sh" "${orca_args[@]}"
+      info "Step 4/5: Wiring Orca IDE for agents (${agent_list})..."
+      orca_log="$(mktemp)"
+      bash "${repo_root}/scripts/setup-orca.sh" "${orca_args[@]}" 2>&1 | tee "$orca_log"
+      if grep -q "Skipping Orca DB edit" "$orca_log"; then
+        orca_skipped=1
+      fi
+      rm -f "$orca_log"
     fi
   else
-    info "Step 4/4: Skipping Orca IDE wiring (--skip-orca)."
+    info "Step 4/5: Skipping Orca IDE wiring (--skip-orca)."
+  fi
+
+  # 5. Install the Orca plugin last. It needs Orca running, so it skips cleanly otherwise.
+  if [ "$skip_orca_plugin" = "0" ]; then
+    if [ "$dry_run" = "1" ]; then
+      info "[dry-run] Would run: bash ${repo_root}/scripts/setup-orca-plugin.sh --skip-if-not-running"
+    else
+      info "Step 5/5: Installing Orca plugin (skipped if Orca is not running)..."
+      plugin_log="$(mktemp)"
+      if ! bash "${repo_root}/scripts/setup-orca-plugin.sh" --skip-if-not-running 2>&1 | tee "$plugin_log"; then
+        warn "Orca plugin install failed; the gshell update itself is complete. Retry with: make orca-plugin"
+      fi
+      if grep -q "Orca plugin install skipped" "$plugin_log"; then
+        plugin_skipped=1
+      fi
+      if grep -q "plugin not present, skipped" "$plugin_log"; then
+        plugin_missing=1
+      fi
+      rm -f "$plugin_log"
+    fi
+  else
+    info "Step 5/5: Skipping Orca plugin install (--skip-orca-plugin)."
   fi
 
   ok "gshell update complete."
+  if [ "$orca_skipped" = "1" ]; then
+    warn "Skipped Orca agent wiring because Orca is running: quit Orca, then run: make orca"
+  fi
+  if [ "$plugin_skipped" = "1" ]; then
+    warn "Skipped Orca plugin install (see the message above): start Orca, then run: make orca-plugin"
+  fi
+  if [ "$plugin_missing" = "1" ]; then
+    warn "Orca plugin is not built yet (nothing in integrations/orca-plugin); no plugin was installed."
+  fi
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then

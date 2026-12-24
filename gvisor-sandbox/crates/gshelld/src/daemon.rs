@@ -28,6 +28,7 @@ use gshell_core::proxy::{
 };
 use gshell_core::secure_channel::{server_handshake, ChannelPurpose, SecureWriter};
 use gshell_core::telemetry::{unix_time_secs, TelemetryHandle};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -42,6 +43,7 @@ use std::time::{Duration, Instant};
 
 const MAX_AUDIT_EVENTS: usize = 4096;
 const MAX_IPC_LINE_BYTES: usize = 1024 * 1024;
+const PROXY_DRAIN_GRACE_PERIOD: Duration = Duration::from_secs(2);
 
 static SIGNAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -98,6 +100,67 @@ pub struct ManagedSandbox {
     pub git_sign: Option<GitSignHandle>,
     /// Per-sandbox socket directory under `<state_dir>/sandboxes/<id>`.
     pub socket_dir: PathBuf,
+}
+
+fn default_require_hmac() -> bool {
+    true
+}
+
+fn default_recovery_status() -> String {
+    "running".to_string()
+}
+
+/// Sensitive recovery record persisted (`0600`) under `<state_dir>/recovery/<id>.json`.
+///
+/// Separate from redacted `sandboxes.json` so `gshelld` restarts can re-bind
+/// UDS proxies with the original `hmac_secret` and policy for still-alive PIDs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SandboxRecoveryRecord {
+    sandbox_id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    pid: Option<u32>,
+    #[serde(default)]
+    workdir: String,
+    policy_path: String,
+    #[serde(default)]
+    policy_overlays: Vec<String>,
+    #[serde(default)]
+    extra_binary_aliases: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    listen_tcp: Option<String>,
+    #[serde(default = "default_require_hmac")]
+    require_hmac: bool,
+    #[serde(default)]
+    agent: Option<AgentKind>,
+    #[serde(default)]
+    orca: Option<OrcaLabels>,
+    hmac_secret: String,
+    #[serde(default)]
+    created_at_secs: u64,
+    #[serde(default)]
+    last_activity_secs: u64,
+    #[serde(default = "default_recovery_status")]
+    status: String,
+}
+
+/// Started host-side service handles and endpoint addresses for one sandbox.
+struct StartedSandboxServices {
+    proxy: EgressProxyHandle,
+    egress_uds: Option<String>,
+    egress_tcp: Option<String>,
+    mcp_bridge: Option<McpBridgeHandle>,
+    mcp_uds: Option<String>,
+    mcp_tcp: Option<String>,
+    mcp_gateway: Option<McpBridgeHandle>,
+    mcp_gateway_uds: Option<String>,
+    mcp_gateway_tcp: Option<String>,
+    git_sign: Option<GitSignHandle>,
+    git_sign_uds: Option<String>,
+    git_sign_tcp: Option<String>,
+    applied_aliases: usize,
+    socket_dir: PathBuf,
 }
 
 /// Shared daemon state synchronized across IPC connections and the reaper thread.
@@ -166,9 +229,20 @@ impl DaemonState {
         }
     }
 
+    /// Returns `true` if any managed sandbox still holds an active proxy or bridge handle.
+    fn has_active_proxies(&self) -> bool {
+        self.sandboxes.values().any(|entry| {
+            entry.proxy.is_some()
+                || entry.mcp_bridge.is_some()
+                || entry.mcp_gateway.is_some()
+                || entry.git_sign.is_some()
+        })
+    }
+
     /// Shuts down all running egress proxies cleanly during daemon exit.
     ///
-    /// Prevents orphaned listener threads or leftover socket files on shutdown.
+    /// Preserves per-sandbox socket directories so still-running containers can
+    /// reconnect once `gshelld` restarts and re-binds their UDS proxies.
     fn shutdown_all_proxies(&mut self) {
         for entry in self.sandboxes.values_mut() {
             if let Some(gs) = entry.git_sign.take() {
@@ -183,9 +257,80 @@ impl DaemonState {
             if let Some(proxy) = entry.proxy.take() {
                 proxy.shutdown();
             }
-            if entry.socket_dir.exists() {
-                let _ = fs::remove_dir_all(&entry.socket_dir);
-            }
+        }
+    }
+}
+
+/// Returns the `0700` recovery directory path under `state_dir`.
+fn recovery_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("recovery")
+}
+
+/// Returns the per-sandbox `0600` recovery file path under `state_dir`.
+fn recovery_file_path(state_dir: &Path, sandbox_id: &str) -> PathBuf {
+    recovery_dir(state_dir).join(format!("{sandbox_id}.json"))
+}
+
+/// Atomically writes a `0600` recovery record for `sandbox_id`.
+fn write_recovery_record(state_dir: &Path, rec: &SandboxRecoveryRecord) -> Result<(), String> {
+    let dir = recovery_dir(state_dir);
+    ensure_user_scoped_dir(&dir)?;
+    let json = serde_json::to_string_pretty(rec)
+        .map_err(|e| format!("failed to serialize recovery record: {e}"))?;
+    let target = recovery_file_path(state_dir, &rec.sandbox_id);
+    let tmp = dir.join(format!("{}.json.tmp.{}", rec.sandbox_id, std::process::id()));
+    fs::write(&tmp, json.as_bytes())
+        .map_err(|e| format!("failed to write recovery temp {}: {e}", tmp.display()))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("failed to chmod recovery temp {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, &target)
+        .map_err(|e| format!("failed to rename recovery file {}: {e}", target.display()))?;
+    Ok(())
+}
+
+/// Updates `pid` and `last_activity_secs` in an existing recovery record if present.
+fn update_recovery_pid(state_dir: &Path, sandbox_id: &str, pid: u32, now: u64) {
+    let path = recovery_file_path(state_dir, sandbox_id);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(mut rec) = serde_json::from_str::<SandboxRecoveryRecord>(&raw) else {
+        return;
+    };
+    rec.pid = Some(pid);
+    rec.last_activity_secs = now;
+    if let Err(err) = write_recovery_record(state_dir, &rec) {
+        tracing::warn!(sandbox_id = %sandbox_id, error = %err, "failed updating recovery pid");
+    }
+}
+
+/// Removes the per-sandbox recovery file if it exists.
+fn remove_recovery_record(state_dir: &Path, sandbox_id: &str) {
+    let path = recovery_file_path(state_dir, sandbox_id);
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+}
+
+/// Removes recovery files for sandboxes that are no longer in `sandboxes`.
+fn prune_orphan_recovery_records(
+    state_dir: &Path,
+    sandboxes: &BTreeMap<String, ManagedSandbox>,
+) {
+    let dir = recovery_dir(state_dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !sandboxes.contains_key(id) {
+            let _ = fs::remove_file(&path);
         }
     }
 }
@@ -261,6 +406,7 @@ pub fn run_daemon(config: DaemonConfig, telemetry: TelemetryHandle) -> Result<()
     install_signal_handlers();
     ensure_user_scoped_dir(&config.state_dir)?;
     ensure_user_scoped_dir(&config.state_dir.join("sandboxes"))?;
+    ensure_user_scoped_dir(&recovery_dir(&config.state_dir))?;
 
     let control_key_path = default_control_key_path(&config.socket_path);
     prepare_control_socket(&config.socket_path, &control_key_path)?;
@@ -302,6 +448,10 @@ pub fn run_daemon(config: DaemonConfig, telemetry: TelemetryHandle) -> Result<()
         shutdown_requested: Arc::clone(&shutdown_requested),
     }));
 
+    if let Ok(mut guard) = state.lock() {
+        restore_live_sandboxes(&mut guard);
+    }
+
     tracing::info!(
         socket = %config.socket_path.display(),
         state_dir = %config.state_dir.display(),
@@ -328,6 +478,7 @@ pub fn run_daemon(config: DaemonConfig, telemetry: TelemetryHandle) -> Result<()
                         reaper::reap_sandboxes(&mut guard.sandboxes, max_age, false);
                     guard.trim_audit_buffer();
                     if cleaned > 0 {
+                        prune_orphan_recovery_records(&guard.config.state_dir, &guard.sandboxes);
                         if let Err(err) = guard.sync_and_persist() {
                             tracing::error!(error = %err, "failed persisting state after reap");
                         }
@@ -359,7 +510,21 @@ pub fn run_daemon(config: DaemonConfig, telemetry: TelemetryHandle) -> Result<()
     }
 
     shutdown_requested.store(true, Ordering::SeqCst);
+    // Stop accepting new IPC connections before draining active proxies.
+    drop(listener);
     let _ = bg_thread.join();
+
+    let has_proxies = state
+        .lock()
+        .map(|guard| guard.has_active_proxies())
+        .unwrap_or(false);
+    if has_proxies {
+        tracing::info!(
+            grace_ms = PROXY_DRAIN_GRACE_PERIOD.as_millis() as u64,
+            "draining active sandbox proxies before shutdown"
+        );
+        thread::sleep(PROXY_DRAIN_GRACE_PERIOD);
+    }
 
     if let Ok(mut guard) = state.lock() {
         guard.shutdown_all_proxies();
@@ -523,8 +688,10 @@ fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -> Daem
                     message: format!("unknown sandbox_id: {sandbox_id}"),
                 };
             };
+            let now = unix_time_secs();
             entry.record.pid = Some(pid);
-            entry.record.last_activity_secs = unix_time_secs();
+            entry.record.last_activity_secs = now;
+            update_recovery_pid(&guard.config.state_dir, &sandbox_id, pid, now);
             if let Err(err) = guard.sync_and_persist() {
                 tracing::error!(sandbox_id = %sandbox_id, error = %err, "persist failed");
                 return DaemonResponse::Error { message: err };
@@ -558,6 +725,7 @@ fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -> Daem
             entry.record.status = "exited".to_string();
             entry.record.pid = None;
             entry.record.last_activity_secs = unix_time_secs();
+            remove_recovery_record(&guard.config.state_dir, &sandbox_id);
             if let Err(err) = guard.sync_and_persist() {
                 tracing::error!(sandbox_id = %sandbox_id, error = %err, "persist failed");
                 return DaemonResponse::Error { message: err };
@@ -600,6 +768,7 @@ fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -> Daem
             entry.record.status = "stopped".to_string();
             entry.record.pid = None;
             entry.record.last_activity_secs = unix_time_secs();
+            remove_recovery_record(&guard.config.state_dir, &sandbox_id);
             if let Err(err) = guard.sync_and_persist() {
                 return DaemonResponse::Error { message: err };
             }
@@ -612,6 +781,7 @@ fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -> Daem
             let (examined, cleaned, skipped) =
                 reaper::reap_sandboxes(&mut guard.sandboxes, max_age_secs, all);
             if cleaned > 0 {
+                prune_orphan_recovery_records(&guard.config.state_dir, &guard.sandboxes);
                 if let Err(err) = guard.sync_and_persist() {
                     return DaemonResponse::Error { message: err };
                 }
@@ -656,12 +826,366 @@ fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -> Daem
         DaemonRequest::Shutdown => {
             tracing::info!("received IPC shutdown request");
             guard.shutdown_requested.store(true, Ordering::SeqCst);
-            guard.shutdown_all_proxies();
-            guard.telemetry.flush_otlp();
             DaemonResponse::Ok {
                 message: "shutting down".to_string(),
             }
         }
+    }
+}
+
+/// Compiles policy and starts host-side egress, MCP, and git-sign listeners for a sandbox.
+#[allow(clippy::too_many_arguments)]
+fn start_sandbox_services(
+    guard: &DaemonState,
+    sandbox_id: &str,
+    policy_path: &str,
+    policy_overlays: &[String],
+    extra_binary_aliases: &BTreeMap<String, Vec<String>>,
+    listen_tcp: Option<&str>,
+    require_hmac: bool,
+    agent: Option<AgentKind>,
+    hmac_secret: &str,
+) -> Result<StartedSandboxServices, String> {
+    let policy_file = Path::new(policy_path);
+    let overlay_paths: Vec<PathBuf> = policy_overlays.iter().map(PathBuf::from).collect();
+    let policy = PolicyManifest::load_with_overlays(policy_file, &overlay_paths)
+        .map_err(|err| format!("failed to load policy {policy_path}: {err}"))?;
+    if let Err(errs) = policy.validate() {
+        return Err(format!("invalid policy {policy_path}: {}", errs.join("; ")));
+    }
+    let mut effective_policy = match agent {
+        Some(a) => policy.scoped_for_agent(a),
+        None => policy,
+    };
+    let applied_aliases = effective_policy.apply_binary_aliases(extra_binary_aliases, agent);
+
+    let socket_dir = guard.config.state_dir.join("sandboxes").join(sandbox_id);
+    ensure_user_scoped_dir(&socket_dir)?;
+
+    let enabled_mcp_servers = effective_policy.enabled_mcp_servers();
+    let proxy_cfg = ProxySessionConfig {
+        sandbox_id: sandbox_id.to_string(),
+        policy: Arc::new(effective_policy),
+        hmac_secret: hmac_secret.to_string(),
+        require_hmac,
+        flags: guard.flags.clone(),
+        host_gateway_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+    };
+
+    let is_tcp = listen_tcp.is_some();
+    let (proxy, egress_uds, egress_tcp) = match listen_tcp {
+        Some(tcp_str) => {
+            let tcp_addr: SocketAddr = tcp_str.parse().map_err(|err| {
+                let _ = fs::remove_dir_all(&socket_dir);
+                format!("invalid listen_tcp '{tcp_str}': {err}")
+            })?;
+            match start_tcp_proxy(tcp_addr, proxy_cfg, Some(Arc::clone(&guard.audit_events))) {
+                Ok(handle) => {
+                    let bound = handle.local_tcp_addr().map(|a| a.to_string());
+                    (handle, None, bound)
+                }
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&socket_dir);
+                    return Err(format!("failed to start TCP egress proxy: {err}"));
+                }
+            }
+        }
+        None => {
+            let uds_path = socket_dir.join("egress.sock");
+            match start_uds_proxy(&uds_path, proxy_cfg, Some(Arc::clone(&guard.audit_events))) {
+                Ok(handle) => {
+                    let actual_uds = handle
+                        .uds_path()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| uds_path.to_string_lossy().into_owned());
+                    (handle, Some(actual_uds), None)
+                }
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&socket_dir);
+                    return Err(format!("failed to start UDS egress proxy: {err}"));
+                }
+            }
+        }
+    };
+
+    let (mcp_bridge, mcp_uds, mcp_tcp) = if let Some(mcp_binary) = find_host_safe_fetch_mcp() {
+        let mcp_cfg = McpBridgeConfig {
+            sandbox_id: sandbox_id.to_string(),
+            hmac_secret: hmac_secret.to_string(),
+            mcp_binary,
+            max_concurrent: 8,
+        };
+        if is_tcp {
+            let addr: SocketAddr = "127.0.0.1:0".parse().expect("valid loopback addr");
+            match start_tcp_mcp_bridge(addr, mcp_cfg) {
+                Ok(handle) => {
+                    let bound = handle.local_tcp_addr().map(|a| a.to_string());
+                    (Some(handle), None, bound)
+                }
+                Err(err) => {
+                    proxy.shutdown();
+                    let _ = fs::remove_dir_all(&socket_dir);
+                    return Err(format!("failed to start TCP MCP bridge: {err}"));
+                }
+            }
+        } else {
+            let mcp_sock = socket_dir.join("mcp.sock");
+            match start_uds_mcp_bridge(&mcp_sock, mcp_cfg) {
+                Ok(handle) => {
+                    let actual_mcp_uds = handle
+                        .uds_path()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| mcp_sock.to_string_lossy().into_owned());
+                    (Some(handle), Some(actual_mcp_uds), None)
+                }
+                Err(err) => {
+                    proxy.shutdown();
+                    let _ = fs::remove_dir_all(&socket_dir);
+                    return Err(format!("failed to start UDS MCP bridge: {err}"));
+                }
+            }
+        }
+    } else {
+        (None, None, None)
+    };
+
+    let (mcp_gateway, mcp_gateway_uds, mcp_gateway_tcp) =
+        if guard.flags.mcp_gateway_enabled() && !enabled_mcp_servers.is_empty() {
+            let gw_cfg = McpGatewayConfig {
+                sandbox_id: sandbox_id.to_string(),
+                hmac_secret: hmac_secret.to_string(),
+                servers: enabled_mcp_servers,
+                http_bridge_binary: find_host_mcp_http_bridge(),
+                max_concurrent: 16,
+            };
+            if is_tcp {
+                let addr: SocketAddr = "127.0.0.1:0".parse().expect("valid loopback addr");
+                match start_tcp_mcp_gateway(addr, gw_cfg) {
+                    Ok(handle) => {
+                        let bound = handle.local_tcp_addr().map(|a| a.to_string());
+                        (Some(handle), None, bound)
+                    }
+                    Err(err) => {
+                        if let Some(m) = mcp_bridge {
+                            m.shutdown();
+                        }
+                        proxy.shutdown();
+                        let _ = fs::remove_dir_all(&socket_dir);
+                        return Err(format!("failed to start TCP MCP gateway: {err}"));
+                    }
+                }
+            } else {
+                let gw_sock = socket_dir.join("mcp-gateway.sock");
+                match start_uds_mcp_gateway(&gw_sock, gw_cfg) {
+                    Ok(handle) => {
+                        let actual_gw_uds = handle
+                            .uds_path()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| gw_sock.to_string_lossy().into_owned());
+                        (Some(handle), Some(actual_gw_uds), None)
+                    }
+                    Err(err) => {
+                        if let Some(m) = mcp_bridge {
+                            m.shutdown();
+                        }
+                        proxy.shutdown();
+                        let _ = fs::remove_dir_all(&socket_dir);
+                        return Err(format!("failed to start UDS MCP gateway: {err}"));
+                    }
+                }
+            }
+        } else {
+            (None, None, None)
+        };
+
+    let (git_sign, git_sign_uds, git_sign_tcp) = if guard.flags.git_sign_enabled() {
+        let gs_cfg = GitSignBridgeConfig {
+            sandbox_id: sandbox_id.to_string(),
+            hmac_secret: hmac_secret.to_string(),
+            max_concurrent: 2,
+        };
+        if is_tcp {
+            let addr: SocketAddr = "127.0.0.1:0".parse().expect("valid loopback addr");
+            match start_tcp_git_sign_bridge(addr, gs_cfg, Some(Arc::clone(&guard.audit_events))) {
+                Ok(handle) => {
+                    let bound = handle.local_tcp_addr().map(|a| a.to_string());
+                    (Some(handle), None, bound)
+                }
+                Err(err) => {
+                    if let Some(g) = mcp_gateway {
+                        g.shutdown();
+                    }
+                    if let Some(m) = mcp_bridge {
+                        m.shutdown();
+                    }
+                    proxy.shutdown();
+                    let _ = fs::remove_dir_all(&socket_dir);
+                    return Err(format!("failed to start TCP git-sign bridge: {err}"));
+                }
+            }
+        } else {
+            let gs_sock = socket_dir.join("git-sign.sock");
+            match start_uds_git_sign_bridge(&gs_sock, gs_cfg, Some(Arc::clone(&guard.audit_events)))
+            {
+                Ok(handle) => {
+                    let actual_gs_uds = handle
+                        .uds_path()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| gs_sock.to_string_lossy().into_owned());
+                    (Some(handle), Some(actual_gs_uds), None)
+                }
+                Err(err) => {
+                    if let Some(g) = mcp_gateway {
+                        g.shutdown();
+                    }
+                    if let Some(m) = mcp_bridge {
+                        m.shutdown();
+                    }
+                    proxy.shutdown();
+                    let _ = fs::remove_dir_all(&socket_dir);
+                    return Err(format!("failed to start UDS git-sign bridge: {err}"));
+                }
+            }
+        }
+    } else {
+        (None, None, None)
+    };
+
+    Ok(StartedSandboxServices {
+        proxy,
+        egress_uds,
+        egress_tcp,
+        mcp_bridge,
+        mcp_uds,
+        mcp_tcp,
+        mcp_gateway,
+        mcp_gateway_uds,
+        mcp_gateway_tcp,
+        git_sign,
+        git_sign_uds,
+        git_sign_tcp,
+        applied_aliases,
+        socket_dir,
+    })
+}
+
+/// Restores host-side UDS proxies for still-alive sandboxes after a `gshelld` restart.
+///
+/// Cleans up recovery files and socket directories for any sandbox whose PID
+/// is missing or no longer alive.
+fn restore_live_sandboxes(guard: &mut DaemonState) {
+    let dir = recovery_dir(&guard.config.state_dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+
+    let mut restored = 0usize;
+    let mut cleaned = 0usize;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::warn!(path = %path.display(), error = %err, "removing unreadable recovery file");
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+        };
+        let rec: SandboxRecoveryRecord = match serde_json::from_str(&raw) {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::warn!(path = %path.display(), error = %err, "removing corrupt recovery file");
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+        };
+
+        let alive =
+            rec.status == "running" && rec.pid.map(reaper::is_process_alive).unwrap_or(false);
+        if !alive {
+            let sock_dir = guard.config.state_dir.join("sandboxes").join(&rec.sandbox_id);
+            if sock_dir.exists() {
+                let _ = fs::remove_dir_all(&sock_dir);
+            }
+            let _ = fs::remove_file(&path);
+            cleaned += 1;
+            continue;
+        }
+
+        // Only UDS proxies can be seamlessly re-bound at the same path; TCP
+        // proxies use ephemeral ports on macOS.
+        if rec.listen_tcp.is_some() {
+            tracing::warn!(
+                sandbox_id = %rec.sandbox_id,
+                "skipping TCP sandbox restore across gshelld restart"
+            );
+            continue;
+        }
+
+        match start_sandbox_services(
+            guard,
+            &rec.sandbox_id,
+            &rec.policy_path,
+            &rec.policy_overlays,
+            &rec.extra_binary_aliases,
+            None,
+            rec.require_hmac,
+            rec.agent,
+            &rec.hmac_secret,
+        ) {
+            Ok(services) => {
+                let record = SandboxRecord {
+                    sandbox_id: rec.sandbox_id.clone(),
+                    name: rec.name,
+                    pid: rec.pid,
+                    workdir: rec.workdir,
+                    policy_path: rec.policy_path,
+                    egress_uds: services.egress_uds,
+                    egress_tcp: services.egress_tcp,
+                    hmac_secret_redacted: redact_secret(&rec.hmac_secret),
+                    created_at_secs: rec.created_at_secs,
+                    last_activity_secs: unix_time_secs(),
+                    status: "running".to_string(),
+                    agent: rec.agent.map(|a| a.as_str().to_string()),
+                    orca: rec.orca.map(|labels| labels.sanitized()),
+                };
+                guard.sandboxes.insert(
+                    rec.sandbox_id.clone(),
+                    ManagedSandbox {
+                        record,
+                        proxy: Some(services.proxy),
+                        mcp_bridge: services.mcp_bridge,
+                        mcp_gateway: services.mcp_gateway,
+                        git_sign: services.git_sign,
+                        socket_dir: services.socket_dir,
+                    },
+                );
+                tracing::info!(
+                    sandbox_id = %rec.sandbox_id,
+                    pid = ?rec.pid,
+                    "restored live sandbox proxy after gshelld restart"
+                );
+                restored += 1;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    sandbox_id = %rec.sandbox_id,
+                    error = %err,
+                    "failed restoring live sandbox proxy after gshelld restart"
+                );
+            }
+        }
+    }
+
+    if restored > 0 || cleaned > 0 {
+        if let Err(err) = guard.sync_and_persist() {
+            tracing::error!(error = %err, "failed persisting state after sandbox restore");
+        }
+        tracing::info!(restored, cleaned, "gshelld startup sandbox recovery complete");
     }
 }
 
@@ -683,27 +1207,6 @@ fn register_sandbox(
     extra_binary_aliases: BTreeMap<String, Vec<String>>,
     orca: Option<OrcaLabels>,
 ) -> DaemonResponse {
-    let policy_file = Path::new(&policy_path);
-    let overlay_paths: Vec<PathBuf> = policy_overlays.iter().map(PathBuf::from).collect();
-    let policy = match PolicyManifest::load_with_overlays(policy_file, &overlay_paths) {
-        Ok(p) => p,
-        Err(err) => {
-            return DaemonResponse::Error {
-                message: format!("failed to load policy {policy_path}: {err}"),
-            }
-        }
-    };
-    if let Err(errs) = policy.validate() {
-        return DaemonResponse::Error {
-            message: format!("invalid policy {policy_path}: {}", errs.join("; ")),
-        };
-    }
-    let mut effective_policy = match agent {
-        Some(a) => policy.scoped_for_agent(a),
-        None => policy,
-    };
-    let applied_aliases = effective_policy.apply_binary_aliases(&extra_binary_aliases, agent);
-
     let sandbox_id = match requested_id.filter(|s| !s.trim().is_empty()) {
         Some(id) => {
             if guard.sandboxes.contains_key(&id) {
@@ -735,248 +1238,70 @@ fn register_sandbox(
         }
     };
 
-    let socket_dir = guard.config.state_dir.join("sandboxes").join(&sandbox_id);
-    if let Err(err) = ensure_user_scoped_dir(&socket_dir) {
-        return DaemonResponse::Error { message: err };
-    }
-
-    let enabled_mcp_servers = effective_policy.enabled_mcp_servers();
-    let proxy_cfg = ProxySessionConfig {
-        sandbox_id: sandbox_id.clone(),
-        policy: Arc::new(effective_policy),
-        hmac_secret: hmac_secret.clone(),
+    let services = match start_sandbox_services(
+        guard,
+        &sandbox_id,
+        &policy_path,
+        &policy_overlays,
+        &extra_binary_aliases,
+        listen_tcp.as_deref(),
         require_hmac,
-        flags: guard.flags.clone(),
-        host_gateway_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-    };
-
-    let is_tcp = listen_tcp.is_some();
-    let (proxy, egress_uds, egress_tcp) = match listen_tcp {
-        Some(tcp_str) => {
-            let tcp_addr: SocketAddr = match tcp_str.parse() {
-                Ok(a) => a,
-                Err(err) => {
-                    let _ = fs::remove_dir_all(&socket_dir);
-                    return DaemonResponse::Error {
-                        message: format!("invalid listen_tcp '{tcp_str}': {err}"),
-                    };
-                }
-            };
-            match start_tcp_proxy(tcp_addr, proxy_cfg, Some(Arc::clone(&guard.audit_events))) {
-                Ok(handle) => {
-                    let bound = handle.local_tcp_addr().map(|a| a.to_string());
-                    (handle, None, bound)
-                }
-                Err(err) => {
-                    let _ = fs::remove_dir_all(&socket_dir);
-                    return DaemonResponse::Error {
-                        message: format!("failed to start TCP egress proxy: {err}"),
-                    };
-                }
-            }
-        }
-        None => {
-            let uds_path = socket_dir.join("egress.sock");
-            match start_uds_proxy(&uds_path, proxy_cfg, Some(Arc::clone(&guard.audit_events))) {
-                Ok(handle) => {
-                    let actual_uds = handle
-                        .uds_path()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| uds_path.to_string_lossy().into_owned());
-                    (handle, Some(actual_uds), None)
-                }
-                Err(err) => {
-                    let _ = fs::remove_dir_all(&socket_dir);
-                    return DaemonResponse::Error {
-                        message: format!("failed to start UDS egress proxy: {err}"),
-                    };
-                }
-            }
-        }
-    };
-
-    let (mcp_bridge, mcp_uds, mcp_tcp) = if let Some(mcp_binary) = find_host_safe_fetch_mcp() {
-        let mcp_cfg = McpBridgeConfig {
-            sandbox_id: sandbox_id.clone(),
-            hmac_secret: hmac_secret.clone(),
-            mcp_binary,
-            max_concurrent: 8,
-        };
-        if is_tcp {
-            let addr: SocketAddr = "127.0.0.1:0".parse().expect("valid loopback addr");
-            match start_tcp_mcp_bridge(addr, mcp_cfg) {
-                Ok(handle) => {
-                    let bound = handle.local_tcp_addr().map(|a| a.to_string());
-                    (Some(handle), None, bound)
-                }
-                Err(err) => {
-                    proxy.shutdown();
-                    let _ = fs::remove_dir_all(&socket_dir);
-                    return DaemonResponse::Error {
-                        message: format!("failed to start TCP MCP bridge: {err}"),
-                    };
-                }
-            }
-        } else {
-            let mcp_sock = socket_dir.join("mcp.sock");
-            match start_uds_mcp_bridge(&mcp_sock, mcp_cfg) {
-                Ok(handle) => {
-                    let actual_mcp_uds = handle
-                        .uds_path()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| mcp_sock.to_string_lossy().into_owned());
-                    (Some(handle), Some(actual_mcp_uds), None)
-                }
-                Err(err) => {
-                    proxy.shutdown();
-                    let _ = fs::remove_dir_all(&socket_dir);
-                    return DaemonResponse::Error {
-                        message: format!("failed to start UDS MCP bridge: {err}"),
-                    };
-                }
-            }
-        }
-    } else {
-        (None, None, None)
-    };
-
-    let (mcp_gateway, mcp_gateway_uds, mcp_gateway_tcp) =
-        if guard.flags.mcp_gateway_enabled() && !enabled_mcp_servers.is_empty() {
-            let gw_cfg = McpGatewayConfig {
-                sandbox_id: sandbox_id.clone(),
-                hmac_secret: hmac_secret.clone(),
-                servers: enabled_mcp_servers,
-                http_bridge_binary: find_host_mcp_http_bridge(),
-                max_concurrent: 16,
-            };
-            if is_tcp {
-                let addr: SocketAddr = "127.0.0.1:0".parse().expect("valid loopback addr");
-                match start_tcp_mcp_gateway(addr, gw_cfg) {
-                    Ok(handle) => {
-                        let bound = handle.local_tcp_addr().map(|a| a.to_string());
-                        (Some(handle), None, bound)
-                    }
-                    Err(err) => {
-                        if let Some(m) = mcp_bridge {
-                            m.shutdown();
-                        }
-                        proxy.shutdown();
-                        let _ = fs::remove_dir_all(&socket_dir);
-                        return DaemonResponse::Error {
-                            message: format!("failed to start TCP MCP gateway: {err}"),
-                        };
-                    }
-                }
-            } else {
-                let gw_sock = socket_dir.join("mcp-gateway.sock");
-                match start_uds_mcp_gateway(&gw_sock, gw_cfg) {
-                    Ok(handle) => {
-                        let actual_gw_uds = handle
-                            .uds_path()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| gw_sock.to_string_lossy().into_owned());
-                        (Some(handle), Some(actual_gw_uds), None)
-                    }
-                    Err(err) => {
-                        if let Some(m) = mcp_bridge {
-                            m.shutdown();
-                        }
-                        proxy.shutdown();
-                        let _ = fs::remove_dir_all(&socket_dir);
-                        return DaemonResponse::Error {
-                            message: format!("failed to start UDS MCP gateway: {err}"),
-                        };
-                    }
-                }
-            }
-        } else {
-            (None, None, None)
-        };
-
-    let (git_sign, git_sign_uds, git_sign_tcp) = if guard.flags.git_sign_enabled() {
-        let gs_cfg = GitSignBridgeConfig {
-            sandbox_id: sandbox_id.clone(),
-            hmac_secret: hmac_secret.clone(),
-            max_concurrent: 2,
-        };
-        if is_tcp {
-            let addr: SocketAddr = "127.0.0.1:0".parse().expect("valid loopback addr");
-            match start_tcp_git_sign_bridge(addr, gs_cfg, Some(Arc::clone(&guard.audit_events))) {
-                Ok(handle) => {
-                    let bound = handle.local_tcp_addr().map(|a| a.to_string());
-                    (Some(handle), None, bound)
-                }
-                Err(err) => {
-                    if let Some(g) = mcp_gateway {
-                        g.shutdown();
-                    }
-                    if let Some(m) = mcp_bridge {
-                        m.shutdown();
-                    }
-                    proxy.shutdown();
-                    let _ = fs::remove_dir_all(&socket_dir);
-                    return DaemonResponse::Error {
-                        message: format!("failed to start TCP git-sign bridge: {err}"),
-                    };
-                }
-            }
-        } else {
-            let gs_sock = socket_dir.join("git-sign.sock");
-            match start_uds_git_sign_bridge(&gs_sock, gs_cfg, Some(Arc::clone(&guard.audit_events)))
-            {
-                Ok(handle) => {
-                    let actual_gs_uds = handle
-                        .uds_path()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| gs_sock.to_string_lossy().into_owned());
-                    (Some(handle), Some(actual_gs_uds), None)
-                }
-                Err(err) => {
-                    if let Some(g) = mcp_gateway {
-                        g.shutdown();
-                    }
-                    if let Some(m) = mcp_bridge {
-                        m.shutdown();
-                    }
-                    proxy.shutdown();
-                    let _ = fs::remove_dir_all(&socket_dir);
-                    return DaemonResponse::Error {
-                        message: format!("failed to start UDS git-sign bridge: {err}"),
-                    };
-                }
-            }
-        }
-    } else {
-        (None, None, None)
+        agent,
+        &hmac_secret,
+    ) {
+        Ok(s) => s,
+        Err(message) => return DaemonResponse::Error { message },
     };
 
     let now = unix_time_secs();
+    let sanitized_orca = orca.map(|labels| labels.sanitized());
+    let recovery = SandboxRecoveryRecord {
+        sandbox_id: sandbox_id.clone(),
+        name: name.clone(),
+        pid: None,
+        workdir: workdir.clone(),
+        policy_path: policy_path.clone(),
+        policy_overlays,
+        extra_binary_aliases: extra_binary_aliases.clone(),
+        listen_tcp,
+        require_hmac,
+        agent,
+        orca: sanitized_orca.clone(),
+        hmac_secret: hmac_secret.clone(),
+        created_at_secs: now,
+        last_activity_secs: now,
+        status: "running".to_string(),
+    };
+    if let Err(err) = write_recovery_record(&guard.config.state_dir, &recovery) {
+        tracing::warn!(sandbox_id = %sandbox_id, error = %err, "failed writing sandbox recovery record");
+    }
+
     let record = SandboxRecord {
         sandbox_id: sandbox_id.clone(),
         name,
         pid: None,
         workdir,
         policy_path,
-        egress_uds: egress_uds.clone(),
-        egress_tcp: egress_tcp.clone(),
+        egress_uds: services.egress_uds.clone(),
+        egress_tcp: services.egress_tcp.clone(),
         hmac_secret_redacted: redact_secret(&hmac_secret),
         created_at_secs: now,
         last_activity_secs: now,
         status: "running".to_string(),
         agent: agent.map(|a| a.as_str().to_string()),
         // Display and correlation hints only; re-validated here, never used for policy.
-        orca: orca.map(|labels| labels.sanitized()),
+        orca: sanitized_orca,
     };
 
     guard.sandboxes.insert(
         sandbox_id.clone(),
         ManagedSandbox {
             record,
-            proxy: Some(proxy),
-            mcp_bridge,
-            mcp_gateway,
-            git_sign,
-            socket_dir,
+            proxy: Some(services.proxy),
+            mcp_bridge: services.mcp_bridge,
+            mcp_gateway: services.mcp_gateway,
+            git_sign: services.git_sign,
+            socket_dir: services.socket_dir,
         },
     );
 
@@ -987,23 +1312,305 @@ fn register_sandbox(
     tracing::debug!(
         sandbox_id = %sandbox_id,
         alias_keys = extra_binary_aliases.len(),
-        binary_aliases_applied = applied_aliases,
-        mcp_enabled = mcp_uds.is_some() || mcp_tcp.is_some(),
-        git_sign_enabled = git_sign_uds.is_some() || git_sign_tcp.is_some(),
+        binary_aliases_applied = services.applied_aliases,
+        mcp_enabled = services.mcp_uds.is_some() || services.mcp_tcp.is_some(),
+        git_sign_enabled = services.git_sign_uds.is_some() || services.git_sign_tcp.is_some(),
         "applied host binary aliases to sandbox policy"
     );
     tracing::info!(sandbox_id = %sandbox_id, "registered sandbox and started egress proxy");
     DaemonResponse::SandboxRegistered {
         sandbox_id,
-        egress_uds,
-        egress_tcp,
+        egress_uds: services.egress_uds,
+        egress_tcp: services.egress_tcp,
         hmac_secret,
-        binary_aliases_applied: Some(applied_aliases),
-        mcp_uds,
-        mcp_tcp,
-        mcp_gateway_uds,
-        mcp_gateway_tcp,
-        git_sign_uds,
-        git_sign_tcp,
+        binary_aliases_applied: Some(services.applied_aliases),
+        mcp_uds: services.mcp_uds,
+        mcp_tcp: services.mcp_tcp,
+        mcp_gateway_uds: services.mcp_gateway_uds,
+        mcp_gateway_tcp: services.mcp_gateway_tcp,
+        git_sign_uds: services.git_sign_uds,
+        git_sign_tcp: services.git_sign_tcp,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gshell_core::policy::PolicyManifest;
+    use std::time::SystemTime;
+
+    #[test]
+    fn register_sandbox_stores_orca_labels_in_record() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "gshelld-orca-labels-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("mkdir test root");
+        let policy_path = root.join("policy.yaml");
+        let policy_yaml = PolicyManifest {
+            version: 1,
+            ..PolicyManifest::default()
+        }
+        .to_yaml_string()
+        .expect("serialize policy");
+        fs::write(&policy_path, policy_yaml).expect("write policy");
+
+        let mut state = DaemonState {
+            config: DaemonConfig {
+                socket_path: root.join("gshelld.sock"),
+                state_dir: root.join("state"),
+                max_age_secs: 3600,
+                reap_interval_secs: 60,
+            },
+            control_token: "test-token".to_string(),
+            sandboxes: BTreeMap::new(),
+            audit_events: Arc::new(Mutex::new(Vec::new())),
+            telemetry: TelemetryHandle::init("gshelld-test"),
+            flags: FeatureFlags::load(),
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
+        };
+        let register = |state: &mut DaemonState, id: &str, orca: Option<OrcaLabels>| {
+            register_sandbox(
+                state,
+                Some(id.to_string()),
+                None,
+                root.to_string_lossy().into_owned(),
+                policy_path.to_string_lossy().into_owned(),
+                None,
+                true,
+                None,
+                Vec::new(),
+                BTreeMap::new(),
+                orca,
+            )
+        };
+
+        let labels = OrcaLabels {
+            pane_key: Some("pane-1".to_string()),
+            workspace_id: Some("ws-1".to_string()),
+            worktree_id: None,
+            tab_id: None,
+        };
+        let resp = register(&mut state, "sb-orca-1", Some(labels.clone()));
+        assert!(
+            matches!(resp, DaemonResponse::SandboxRegistered { .. }),
+            "unexpected response: {resp:?}"
+        );
+        assert_eq!(state.sandboxes["sb-orca-1"].record.orca, Some(labels));
+
+        // Labels that fail the length/control-character rule are dropped daemon-side.
+        let hostile = OrcaLabels {
+            pane_key: Some("bad\npane".to_string()),
+            workspace_id: Some("w".repeat(1025)),
+            worktree_id: Some("wt-ok".to_string()),
+            tab_id: None,
+        };
+        let resp = register(&mut state, "sb-orca-2", Some(hostile));
+        assert!(
+            matches!(resp, DaemonResponse::SandboxRegistered { .. }),
+            "unexpected response: {resp:?}"
+        );
+        let stored = state.sandboxes["sb-orca-2"].record.orca.clone();
+        assert_eq!(
+            stored,
+            Some(OrcaLabels {
+                pane_key: None,
+                workspace_id: None,
+                worktree_id: Some("wt-ok".to_string()),
+                tab_id: None,
+            })
+        );
+
+        // No labels means the sandbox was not launched by Orca.
+        let resp = register(&mut state, "sb-plain", None);
+        assert!(
+            matches!(resp, DaemonResponse::SandboxRegistered { .. }),
+            "unexpected response: {resp:?}"
+        );
+        assert_eq!(state.sandboxes["sb-plain"].record.orca, None);
+
+        state.sandboxes.clear();
+        fs::remove_dir_all(&root).expect("cleanup test root");
+    }
+
+    #[test]
+    fn restore_live_sandboxes_rebinds_alive_pid_and_cleans_dead_pid() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "gshelld-restore-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("mkdir test root");
+        let policy_path = root.join("policy.yaml");
+        let policy_yaml = PolicyManifest {
+            version: 1,
+            ..PolicyManifest::default()
+        }
+        .to_yaml_string()
+        .expect("serialize policy");
+        fs::write(&policy_path, policy_yaml).expect("write policy");
+
+        let state_dir = root.join("state");
+        ensure_user_scoped_dir(&state_dir).expect("mkdir state_dir");
+        let now = unix_time_secs();
+
+        let live_rec = SandboxRecoveryRecord {
+            sandbox_id: "sb-live".to_string(),
+            name: None,
+            pid: Some(std::process::id()),
+            workdir: root.to_string_lossy().into_owned(),
+            policy_path: policy_path.to_string_lossy().into_owned(),
+            policy_overlays: Vec::new(),
+            extra_binary_aliases: BTreeMap::new(),
+            listen_tcp: None,
+            require_hmac: true,
+            agent: None,
+            orca: None,
+            hmac_secret: "secret-live-token-123456".to_string(),
+            created_at_secs: now,
+            last_activity_secs: now,
+            status: "running".to_string(),
+        };
+        write_recovery_record(&state_dir, &live_rec).expect("write live recovery");
+
+        let dead_rec = SandboxRecoveryRecord {
+            sandbox_id: "sb-dead".to_string(),
+            pid: Some(u32::MAX / 2),
+            ..live_rec.clone()
+        };
+        write_recovery_record(&state_dir, &dead_rec).expect("write dead recovery");
+
+        let mut state = DaemonState {
+            config: DaemonConfig {
+                socket_path: root.join("gshelld.sock"),
+                state_dir: state_dir.clone(),
+                max_age_secs: 3600,
+                reap_interval_secs: 60,
+            },
+            control_token: "test-token".to_string(),
+            sandboxes: BTreeMap::new(),
+            audit_events: Arc::new(Mutex::new(Vec::new())),
+            telemetry: TelemetryHandle::init("gshelld-test"),
+            flags: FeatureFlags::load(),
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
+        };
+
+        restore_live_sandboxes(&mut state);
+
+        assert!(
+            state.sandboxes.contains_key("sb-live"),
+            "live PID sandbox must be restored"
+        );
+        assert!(
+            !state.sandboxes.contains_key("sb-dead"),
+            "dead PID sandbox must not be restored"
+        );
+        assert!(
+            !recovery_file_path(&state_dir, "sb-dead").exists(),
+            "dead PID recovery file must be removed"
+        );
+        let egress_sock = state_dir.join("sandboxes").join("sb-live").join("egress.sock");
+        assert!(egress_sock.exists(), "restored UDS socket must be bound");
+
+        state.shutdown_all_proxies();
+        fs::remove_dir_all(&root).expect("cleanup test root");
+    }
+
+    #[test]
+    fn recovery_record_deserializes_legacy_and_forward_compatible_fields() {
+        let minimal_json = r#"{
+            "sandbox_id": "sb-legacy",
+            "policy_path": "/etc/gshell/policy.yaml",
+            "hmac_secret": "legacy-secret-1234",
+            "future_v2_field": { "enabled": true }
+        }"#;
+        let rec: SandboxRecoveryRecord =
+            serde_json::from_str(minimal_json).expect("deserialize legacy recovery record");
+        assert_eq!(rec.sandbox_id, "sb-legacy");
+        assert_eq!(rec.name, None);
+        assert_eq!(rec.pid, None);
+        assert_eq!(rec.workdir, "");
+        assert_eq!(rec.policy_path, "/etc/gshell/policy.yaml");
+        assert!(rec.policy_overlays.is_empty());
+        assert!(rec.extra_binary_aliases.is_empty());
+        assert_eq!(rec.listen_tcp, None);
+        assert!(rec.require_hmac);
+        assert_eq!(rec.agent, None);
+        assert_eq!(rec.orca, None);
+        assert_eq!(rec.hmac_secret, "legacy-secret-1234");
+        assert_eq!(rec.created_at_secs, 0);
+        assert_eq!(rec.last_activity_secs, 0);
+        assert_eq!(rec.status, "running");
+    }
+
+    #[test]
+    fn has_active_proxies_tracks_handles_and_shutdown_preserves_socket_dir() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "gshelld-drain-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("mkdir test root");
+        let policy_path = root.join("policy.yaml");
+        let policy_yaml = PolicyManifest {
+            version: 1,
+            ..PolicyManifest::default()
+        }
+        .to_yaml_string()
+        .expect("serialize policy");
+        fs::write(&policy_path, policy_yaml).expect("write policy");
+
+        let mut state = DaemonState {
+            config: DaemonConfig {
+                socket_path: root.join("gshelld.sock"),
+                state_dir: root.join("state"),
+                max_age_secs: 3600,
+                reap_interval_secs: 60,
+            },
+            control_token: "test-token".to_string(),
+            sandboxes: BTreeMap::new(),
+            audit_events: Arc::new(Mutex::new(Vec::new())),
+            telemetry: TelemetryHandle::init("gshelld-test"),
+            flags: FeatureFlags::load(),
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
+        };
+
+        assert!(!state.has_active_proxies());
+
+        let resp = register_sandbox(
+            &mut state,
+            Some("sb-drain".to_string()),
+            None,
+            root.to_string_lossy().into_owned(),
+            policy_path.to_string_lossy().into_owned(),
+            None,
+            true,
+            None,
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+        );
+        assert!(matches!(resp, DaemonResponse::SandboxRegistered { .. }));
+        assert!(state.has_active_proxies());
+
+        let socket_dir = state.sandboxes["sb-drain"].socket_dir.clone();
+        state.shutdown_all_proxies();
+        assert!(!state.has_active_proxies());
+        assert!(
+            socket_dir.exists(),
+            "socket_dir must be preserved across daemon proxy shutdown"
+        );
+
+        fs::remove_dir_all(&root).expect("cleanup test root");
     }
 }

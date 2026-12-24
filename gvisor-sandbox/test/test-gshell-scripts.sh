@@ -31,7 +31,7 @@ fi
 
 # 2. setup-gshell.sh --dry-run on Linux x86_64.
 if GSHELL_INSTALL_DIR="$TMP/dry_bin_x64" GSHELL_CONFIG_DIR="$TMP/dry_cfg_x64" bash -c \
-  'uname() { if [ "$1" = -s ]; then echo Linux; else echo x86_64; fi; }; export -f uname; exec bash "$0" --dry-run --skip-rootfs --skip-searxng' \
+  'uname() { if [ "$1" = -s ]; then echo Linux; else echo x86_64; fi; }; export -f uname; exec bash "$0" --dry-run --skip-rootfs --skip-searxng --skip-orca-plugin' \
   "$SETUP_SCRIPT" >"$TMP/dry_x64.out" 2>&1; then
   if [ ! -e "$TMP/dry_bin_x64/runsc" ] && grep -q "x86_64/gvisor.tar.bz2" "$TMP/dry_x64.out" && grep -q "\[dry-run\]" "$TMP/dry_x64.out"; then
     pass
@@ -44,7 +44,7 @@ fi
 
 # 3. setup-gshell.sh --dry-run on Linux aarch64.
 if GSHELL_INSTALL_DIR="$TMP/dry_bin_arm" GSHELL_CONFIG_DIR="$TMP/dry_cfg_arm" bash -c \
-  'uname() { if [ "$1" = -s ]; then echo Linux; else echo aarch64; fi; }; export -f uname; exec bash "$0" --dry-run --skip-rootfs --skip-searxng' \
+  'uname() { if [ "$1" = -s ]; then echo Linux; else echo aarch64; fi; }; export -f uname; exec bash "$0" --dry-run --skip-rootfs --skip-searxng --skip-orca-plugin' \
   "$SETUP_SCRIPT" >"$TMP/dry_arm.out" 2>&1; then
   if [ ! -e "$TMP/dry_bin_arm/runsc" ] && grep -q "aarch64/gvisor.tar.bz2" "$TMP/dry_arm.out"; then
     pass
@@ -63,7 +63,7 @@ echo 1
 EOF
 chmod +x "$TMP/mac_shim/sysctl"
 if PATH="$TMP/mac_shim:$PATH" GSHELL_INSTALL_DIR="$TMP/dry_bin_mac" GSHELL_CONFIG_DIR="$TMP/dry_cfg_mac" bash -c \
-  'uname() { if [ "$1" = -s ]; then echo Darwin; else echo arm64; fi; }; export -f uname; exec bash "$0" --dry-run --skip-rootfs --skip-searxng' \
+  'uname() { if [ "$1" = -s ]; then echo Darwin; else echo arm64; fi; }; export -f uname; exec bash "$0" --dry-run --skip-rootfs --skip-searxng --skip-orca-plugin' \
   "$SETUP_SCRIPT" >"$TMP/dry_mac.out" 2>&1; then
   if [ ! -e "$TMP/dry_bin_mac/sentrydarwin" ] && grep -q "sentrydarwin" "$TMP/dry_mac.out" && grep -q "771270e24ac0e0076b9095c56cf96b056290c992" "$TMP/dry_mac.out"; then
     pass
@@ -167,7 +167,8 @@ if grep -q 'KEYCHAIN_ENV=.*gshell-keychain-env' "$TMP/bin_cfg/gshell-wrap-claude
   && bash -n "$TMP/bin_cfg/gshell-wrap-agy" \
   && bash -n "$TMP/bin_cfg/gshell-wrap-opencode"; then
   # Exercise gshell-wrap-claude directly with stubbed gshell/keychain to verify --mirror-workdir & chat-scratch guard.
-  mkdir -p "$TMP/wrap_stub" "$TMP/wrap_home/code" "$TMP/wrap_home/orca/workspaces/proj" "$TMP/wrap_home/.ssh" "$TMP/wrap_orca/chat-scratch/abc123" "$TMP/wrap_orca/linux-orca-cli-shim" "$TMP/wrap_orca/claude-hook-plugin" "$TMP/wrap_orca/claude-agent-view" "$TMP/wrap_orca/agy-sessions" "$TMP/wrap_orca/agy-discovery" "$TMP/wrap_secret_ssh"
+  mkdir -p "$TMP/wrap_stub" "$TMP/wrap_home/code" "$TMP/wrap_home/orca/workspaces/proj" "$TMP/wrap_home/orca/folder_ws" "$TMP/wrap_home/.ssh" "$TMP/wrap_orca/chat-scratch/abc123" "$TMP/wrap_orca/chat-visuals/vis123" "$TMP/wrap_orca/plugins/plug123" "$TMP/wrap_orca/linux-orca-cli-shim" "$TMP/wrap_orca/claude-hook-plugin" "$TMP/wrap_orca/claude-agent-view" "$TMP/wrap_orca/agy-sessions" "$TMP/wrap_orca/agy-discovery" "$TMP/wrap_secret_ssh"
+  touch "$TMP/wrap_home/code/assoc.txt"
   ln -sfn "$TMP/wrap_secret_ssh" "$TMP/wrap_orca/chat-scratch/escape-link"
   cat > "$TMP/wrap_stub/gshell" <<'EOF'
 #!/usr/bin/env bash
@@ -175,14 +176,17 @@ printf '%s\n' "$@"
 EOF
   chmod 0755 "$TMP/wrap_stub/gshell"
   wrap_scratch_canon="$(cd "$TMP/wrap_orca/chat-scratch/abc123" && pwd -P)"
+  wrap_visuals_canon="$(cd "$TMP/wrap_orca/chat-visuals/vis123" && pwd -P)"
+  wrap_plug_canon="$(cd "$TMP/wrap_orca/plugins/plug123" && pwd -P)"
   wrap_code_canon="$(cd "$TMP/wrap_home/code" && pwd -P)"
   wrap_ws_canon="$(cd "$TMP/wrap_home/orca/workspaces/proj" && pwd -P)"
+  wrap_folder_ws_canon="$(cd "$TMP/wrap_home/orca/folder_ws" && pwd -P)"
   wrap_shim_canon="$(cd "$TMP/wrap_orca/linux-orca-cli-shim" && pwd -P)"
   wrap_hook_canon="$(cd "$TMP/wrap_orca/claude-hook-plugin" && pwd -P)"
   wrap_view_canon="$(cd "$TMP/wrap_orca/claude-agent-view" && pwd -P)"
   wrap_agy_sessions_canon="$(cd "$TMP/wrap_orca/agy-sessions" && pwd -P)"
   wrap_agy_discovery_canon="$(cd "$TMP/wrap_orca/agy-discovery" && pwd -P)"
-  wrap_def="$(HOME="$TMP/wrap_home" ORCA_CONFIG_DIR="$TMP/wrap_orca" ORCA_CLI_COMMAND="$wrap_shim_canon/orca" ORCA_WORKTREE_ID="wt-123" ORCA_WORKSPACE_ID="ws-1::${TMP}/wrap_home/orca/workspaces/proj" TERM_PROGRAM="Orca" GSHELL_KEYCHAIN_ENV="$TMP/wrap_stub/no-kc" GSHELL_BIN="$TMP/wrap_stub/gshell" bash "$TMP/bin_cfg/gshell-wrap-claude" --add-dir "$TMP/wrap_orca/chat-scratch/abc123" --add-dir "$TMP/wrap_home/code" --add-dir "$TMP/wrap_home/.ssh" --add-dir "$TMP/wrap_orca/chat-scratch" --add-dir "$TMP/wrap_orca/chat-scratch/escape-link" -- --add-dir "$TMP/wrap_orca/chat-scratch/abc123")"
+  wrap_def="$(HOME="$TMP/wrap_home" ORCA_CONFIG_DIR="$TMP/wrap_orca" ORCA_CLI_COMMAND="$wrap_shim_canon/orca" ORCA_WORKTREE_ID="wt-123" ORCA_WORKSPACE_ID="ws-1::${TMP}/wrap_home/orca/workspaces/proj" ORCA_WORKSPACE_ROOT="$TMP/wrap_home/orca/folder_ws" ORCA_CHAT_VISUALS_DIR="$TMP/wrap_orca/chat-visuals/vis123" TERM_PROGRAM="Orca" GSHELL_KEYCHAIN_ENV="$TMP/wrap_stub/no-kc" GSHELL_BIN="$TMP/wrap_stub/gshell" bash "$TMP/bin_cfg/gshell-wrap-claude" --add-dir "$TMP/wrap_orca/chat-scratch/abc123" --add-dir "$TMP/wrap_home/code/assoc.txt" --plugin-dir "$TMP/wrap_orca/plugins/plug123" --add-dir "$TMP/wrap_home/.ssh" --add-dir "$TMP/wrap_orca/chat-scratch" --add-dir "$TMP/wrap_orca/chat-scratch/escape-link" -- --add-dir "$TMP/wrap_orca/chat-scratch/abc123")"
   wrap_nomirror="$(ORCA_CONFIG_DIR="$TMP/wrap_orca" GSHELL_MIRROR_WORKDIR=0 GSHELL_KEYCHAIN_ENV="$TMP/wrap_stub/no-kc" GSHELL_BIN="$TMP/wrap_stub/gshell" bash "$TMP/bin_cfg/gshell-wrap-claude")"
   agy_wrap_def="$(ORCA_CONFIG_DIR="$TMP/wrap_orca" GSHELL_KEYCHAIN_ENV="$TMP/wrap_stub/no-kc" GSHELL_BIN="$TMP/wrap_stub/gshell" bash "$TMP/bin_cfg/gshell-wrap-agy" --add-dir "$TMP/wrap_orca/chat-scratch/abc123")"
   agy_wrap_acp="$(ORCA_CONFIG_DIR="$TMP/wrap_orca" GSHELL_KEYCHAIN_ENV="$TMP/wrap_stub/no-kc" GSHELL_BIN="$TMP/wrap_stub/gshell" bash "$TMP/bin_cfg/gshell-wrap-agy" acp --stdio)"
@@ -193,8 +197,13 @@ EOF
   wrap_ok=1
   if ! printf '%s\n' "$wrap_def" | grep -qxF -- '--mirror-workdir' \
     || ! printf '%s\n' "$wrap_def" | grep -qxF -- "${wrap_scratch_canon}:${wrap_scratch_canon}:rw" \
+    || ! printf '%s\n' "$wrap_def" | grep -qxF -- "${wrap_visuals_canon}:${wrap_visuals_canon}:rw" \
+    || ! printf '%s\n' "$wrap_def" | grep -qxF -- "${wrap_plug_canon}:${wrap_plug_canon}:ro" \
     || ! printf '%s\n' "$wrap_def" | grep -qxF -- "${wrap_code_canon}:${wrap_code_canon}:rw" \
     || ! printf '%s\n' "$wrap_def" | grep -qxF -- "${wrap_ws_canon}:${wrap_ws_canon}:rw" \
+    || ! printf '%s\n' "$wrap_def" | grep -qxF -- "${wrap_folder_ws_canon}:${wrap_folder_ws_canon}:rw" \
+    || ! printf '%s\n' "$wrap_def" | grep -qxF -- 'ORCA_WORKSPACE_ROOT' \
+    || ! printf '%s\n' "$wrap_def" | grep -qxF -- 'ORCA_CHAT_VISUALS_DIR' \
     || ! printf '%s\n' "$wrap_def" | grep -qxF -- "${wrap_shim_canon}:${wrap_shim_canon}:ro" \
     || ! printf '%s\n' "$wrap_def" | grep -qxF -- "${wrap_hook_canon}:${wrap_hook_canon}:ro" \
     || ! printf '%s\n' "$wrap_def" | grep -qxF -- "${wrap_view_canon}:${wrap_view_canon}:ro" \
@@ -985,7 +994,7 @@ fi
 # 24. `make setup` never touches Firecrawl.
 if make -n -C "$REPO_ROOT" setup >"$TMP/make_setup.out" 2>&1 \
   && GSHELL_INSTALL_DIR="$TMP/dry_bin_nofc" GSHELL_CONFIG_DIR="$TMP/dry_cfg_nofc" bash -c \
-  'uname() { if [ "$1" = -s ]; then echo Linux; else echo x86_64; fi; }; export -f uname; exec bash "$0" --dry-run --skip-rootfs --skip-searxng --skip-gvisor' \
+  'uname() { if [ "$1" = -s ]; then echo Linux; else echo x86_64; fi; }; export -f uname; exec bash "$0" --dry-run --skip-rootfs --skip-searxng --skip-orca-plugin --skip-gvisor' \
   "$SETUP_SCRIPT" >"$TMP/dry_nofc.out" 2>&1 \
   && ! grep -qi "firecrawl" "$TMP/make_setup.out" "$TMP/dry_nofc.out"; then
   pass
@@ -1106,6 +1115,409 @@ if [ -x "$UPDATE_SCRIPT" ] \
   pass
 else
   fail "update-gshell.sh --help / --dry-run / --skip-* / invalid agent validation failed"
+fi
+
+# 28. Orca plugin installer: CLI lookup, running checks, validate/install, approval, dry run, missing plugin.
+ORCA_PLUGIN_SCRIPT="${REPO_ROOT}/scripts/setup-orca-plugin.sh"
+WARN_SANDBOXES_SCRIPT="${REPO_ROOT}/scripts/warn-running-sandboxes.sh"
+PLUG_DIR="$TMP/orca-plugin-ok"
+mkdir -p "$PLUG_DIR"
+printf '{"id":"test"}\n' > "$PLUG_DIR/orca-plugin.json"
+# Tools-only PATH: no orca-ide, no bare orca. Symlink just what the scripts call.
+TOOLS_BIN="$TMP/tools_bin"
+mkdir -p "$TOOLS_BIN"
+for t in bash python3 uname dirname cat sleep mkdir; do
+  ln -sf "$(command -v "$t")" "$TOOLS_BIN/$t"
+done
+NOCLI_BIN="$TMP/nocli_bin"
+mkdir -p "$NOCLI_BIN"
+printf '#!/bin/sh\necho "bare orca ran: GNOME reader" >&2\nexit 97\n' > "$NOCLI_BIN/orca"
+chmod +x "$NOCLI_BIN/orca"
+FAKE_ORCA_DIR="$TMP/fake_orca"
+mkdir -p "$FAKE_ORCA_DIR"
+cat > "$FAKE_ORCA_DIR/orca-cli" <<'FAKE_ORCA'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_LOG"
+case "$1 $2" in
+  "status --json")
+    printf '%s\n' "$FAKE_STATUS"
+    exit 0 ;;
+  "plugin validate")
+    echo "validate ok"
+    exit "${FAKE_VALIDATE_RC:-0}" ;;
+  "plugin install")
+    if [ "${FAKE_INSTALL_RC:-0}" = 3 ]; then
+      echo "Approval required. Review, then run: orca plugin approve --fingerprint deadbeef"
+    fi
+    echo "install output"
+    exit "${FAKE_INSTALL_RC:-0}" ;;
+esac
+exit 0
+FAKE_ORCA
+chmod +x "$FAKE_ORCA_DIR/orca-cli"
+FAKE_RUNNING='{"result":{"app":{"running":true},"runtime":{"reachable":true}}}'
+FAKE_CLOSED='{"result":{"app":{"running":false},"runtime":{"reachable":false}}}'
+FAKE_UNREACHABLE='{"result":{"app":{"running":true},"runtime":{"reachable":false}}}'
+
+# run_plugin <case> [VAR=value ...] -- <script args...>: runs with only TOOLS_BIN on PATH and a temp HOME.
+# Sets RP_RC (exit code), RP_OUT (combined output file), RP_LOG (fake CLI invocation log).
+run_plugin() {
+  local name="$1"; shift
+  local envs=()
+  while [ "$1" != "--" ]; do envs+=("$1"); shift; done
+  shift
+  local home="$TMP/home_$name"
+  mkdir -p "$home"
+  RP_LOG="$TMP/$name.log"; : > "$RP_LOG"
+  RP_OUT="$TMP/$name.out"
+  RP_RC=0
+  env -i HOME="$home" PATH="$TOOLS_BIN" FAKE_LOG="$RP_LOG" "${envs[@]}" \
+    bash "$ORCA_PLUGIN_SCRIPT" "$@" >"$RP_OUT" 2>&1 || RP_RC=$?
+}
+
+# 28a. No CLI anywhere: a bare orca on PATH is never used on Linux.
+run_plugin nocli PATH="$NOCLI_BIN:$TOOLS_BIN" ORCA_CLI_COMMAND= -- --plugin-dir "$PLUG_DIR"
+if [ "$RP_RC" = 1 ] && grep -q "Orca CLI not found" "$RP_OUT" && ! grep -q "GNOME" "$RP_OUT"; then pass; else cat "$RP_OUT" >&2; fail "no-CLI case should fail without running bare orca (rc=$RP_RC)"; fi
+run_plugin nocli_skip PATH="$NOCLI_BIN:$TOOLS_BIN" ORCA_CLI_COMMAND= -- --plugin-dir "$PLUG_DIR" --skip-if-not-running
+if [ "$RP_RC" = 0 ] && grep -q "make orca-plugin" "$RP_OUT" && ! grep -q "GNOME" "$RP_OUT"; then pass; else cat "$RP_OUT" >&2; fail "no-CLI skip mode should exit 0 with make orca-plugin hint (rc=$RP_RC)"; fi
+
+# 28b. orca-ide on PATH is used when the Linux shim is absent.
+mkdir -p "$TMP/ide_bin"
+ln -sf "$FAKE_ORCA_DIR/orca-cli" "$TMP/ide_bin/orca-ide"
+run_plugin ide PATH="$TMP/ide_bin:$TOOLS_BIN" ORCA_CLI_COMMAND= FAKE_STATUS="$FAKE_RUNNING" -- --plugin-dir "$PLUG_DIR"
+if [ "$RP_RC" = 0 ] && grep -q "plugin install $PLUG_DIR" "$RP_LOG"; then pass; else cat "$RP_OUT" >&2; fail "orca-ide on PATH was not used as the CLI (rc=$RP_RC)"; fi
+
+# 28c. Orca not running: fails without skip, exits 0 with skip; never validates or installs.
+run_plugin closed ORCA_CLI_COMMAND="$FAKE_ORCA_DIR/orca-cli" FAKE_STATUS="$FAKE_CLOSED" -- --plugin-dir "$PLUG_DIR"
+if [ "$RP_RC" = 1 ] && ! grep -q "plugin install\|plugin validate" "$RP_LOG"; then pass; else cat "$RP_OUT" >&2; fail "closed Orca without skip should fail before any plugin command (rc=$RP_RC)"; fi
+run_plugin closed_skip ORCA_CLI_COMMAND="$FAKE_ORCA_DIR/orca-cli" FAKE_STATUS="$FAKE_CLOSED" -- --plugin-dir "$PLUG_DIR" --skip-if-not-running
+if [ "$RP_RC" = 0 ] && grep -q "make orca-plugin" "$RP_OUT" && ! grep -q "plugin install\|plugin validate" "$RP_LOG"; then pass; else cat "$RP_OUT" >&2; fail "closed Orca with skip should exit 0 with hint and install nothing (rc=$RP_RC)"; fi
+
+# 28d. Runtime unreachable counts as not running, in both modes.
+run_plugin unreach ORCA_CLI_COMMAND="$FAKE_ORCA_DIR/orca-cli" FAKE_STATUS="$FAKE_UNREACHABLE" -- --plugin-dir "$PLUG_DIR"
+if [ "$RP_RC" = 1 ] && ! grep -q "plugin install" "$RP_LOG"; then pass; else cat "$RP_OUT" >&2; fail "unreachable runtime without skip should fail (rc=$RP_RC)"; fi
+run_plugin unreach_skip ORCA_CLI_COMMAND="$FAKE_ORCA_DIR/orca-cli" FAKE_STATUS="$FAKE_UNREACHABLE" -- --plugin-dir "$PLUG_DIR" --skip-if-not-running
+if [ "$RP_RC" = 0 ] && grep -q "not reachable" "$RP_OUT" && ! grep -q "plugin install" "$RP_LOG"; then pass; else cat "$RP_OUT" >&2; fail "unreachable runtime with skip should exit 0 and install nothing (rc=$RP_RC)"; fi
+
+# 28e. validate fails: its exit code is returned and install is not attempted.
+run_plugin validate_fail ORCA_CLI_COMMAND="$FAKE_ORCA_DIR/orca-cli" FAKE_STATUS="$FAKE_RUNNING" FAKE_VALIDATE_RC=4 -- --plugin-dir "$PLUG_DIR"
+if [ "$RP_RC" = 4 ] && ! grep -q "plugin install" "$RP_LOG"; then pass; else cat "$RP_OUT" >&2; fail "validate failure should exit 4 without install (rc=$RP_RC)"; fi
+
+# 28f. install ok.
+run_plugin install_ok ORCA_CLI_COMMAND="$FAKE_ORCA_DIR/orca-cli" FAKE_STATUS="$FAKE_RUNNING" -- --plugin-dir "$PLUG_DIR"
+if [ "$RP_RC" = 0 ] && grep -q "plugin validate $PLUG_DIR" "$RP_LOG" && grep -q "plugin install $PLUG_DIR" "$RP_LOG" && grep -q "Orca plugin installed" "$RP_OUT"; then pass; else cat "$RP_OUT" >&2; fail "install ok case failed (rc=$RP_RC)"; fi
+
+# 28g. approval needed (exit 3): output passed through, exit 0, and --approve / approve never run.
+run_plugin approval ORCA_CLI_COMMAND="$FAKE_ORCA_DIR/orca-cli" FAKE_STATUS="$FAKE_RUNNING" FAKE_INSTALL_RC=3 -- --plugin-dir "$PLUG_DIR"
+if [ "$RP_RC" = 0 ] && grep -q "orca plugin approve --fingerprint deadbeef" "$RP_OUT" && grep -q "approval" "$RP_OUT" \
+  && ! grep -q -- "--approve" "$RP_LOG" && ! grep -q "approve" "$RP_LOG"; then
+  pass
+else
+  cat "$RP_OUT" >&2; fail "approval case must exit 0, print Orca's command, and never approve (rc=$RP_RC)"
+fi
+
+# 28h. dry run plans the commands and installs nothing.
+run_plugin dry ORCA_CLI_COMMAND="$FAKE_ORCA_DIR/orca-cli" FAKE_STATUS="$FAKE_RUNNING" -- --plugin-dir "$PLUG_DIR" --dry-run
+if [ "$RP_RC" = 0 ] && grep -q "Would run: $FAKE_ORCA_DIR/orca-cli plugin install $PLUG_DIR" "$RP_OUT" \
+  && ! grep -q "plugin install\|plugin validate" "$RP_LOG"; then
+  pass
+else
+  cat "$RP_OUT" >&2; fail "dry run should print planned commands and run no install (rc=$RP_RC)"
+fi
+
+# 28i. Missing plugin: error without the skip flag, "plugin not present, skipped" with it.
+run_plugin missing ORCA_CLI_COMMAND="$FAKE_ORCA_DIR/orca-cli" FAKE_STATUS="$FAKE_RUNNING" -- --plugin-dir "$TMP/no-such-plugin"
+if [ "$RP_RC" = 1 ] && grep -q "orca-plugin.json" "$RP_OUT"; then pass; else cat "$RP_OUT" >&2; fail "missing plugin without skip should fail (rc=$RP_RC)"; fi
+run_plugin missing_skip ORCA_CLI_COMMAND="$FAKE_ORCA_DIR/orca-cli" FAKE_STATUS="$FAKE_RUNNING" -- --plugin-dir "$TMP/no-such-plugin" --skip-if-not-running
+if [ "$RP_RC" = 0 ] && grep -q "plugin not present, skipped" "$RP_OUT" && [ ! -s "$RP_LOG" ]; then pass; else cat "$RP_OUT" >&2; fail "missing plugin with skip should exit 0 with 'plugin not present, skipped' (rc=$RP_RC)"; fi
+
+# 29. warn-running-sandboxes.sh: N>0, 0, and unknown (never prints 0 when unknown).
+FAKE_GSHELL_DIR="$TMP/fake_gshell"
+mkdir -p "$FAKE_GSHELL_DIR"
+cat > "$FAKE_GSHELL_DIR/gshell" <<'FAKE_GS'
+#!/usr/bin/env bash
+[ "$1 $2" = "ps --json" ] || exit 2
+[ "${FAKE_PS_RC:-0}" = 0 ] || exit "$FAKE_PS_RC"
+printf '%s\n' "$FAKE_PS"
+FAKE_GS
+chmod +x "$FAKE_GSHELL_DIR/gshell"
+warn_case() { # <name> <expect grep> <extra env...>
+  local name="$1" want="$2"; shift 2
+  env -i PATH="$TOOLS_BIN" "$@" bash "$WARN_SANDBOXES_SCRIPT" --gshell "$FAKE_GSHELL_DIR/gshell" >"$TMP/warn_$name.out" 2>&1
+  if grep -q "$want" "$TMP/warn_$name.out" && { [ "$name" = unknown ] || ! grep -q "Could not determine" "$TMP/warn_$name.out"; }; then
+    pass
+  else
+    cat "$TMP/warn_$name.out" >&2; fail "running-sandbox warning case '$name' failed"
+  fi
+}
+PS_TWO='[{"sandbox_id":"gs-1a2b3c4d5e6f","status":"running"},{"sandbox_id":"gs-9f0e1d2c3b4a","status":"running"},{"sandbox_id":"gs-000000000000","status":"exited"}]'
+PS_NONE='[{"sandbox_id":"gs-000000000000","status":"exited"}]'
+warn_case two "2 running sandboxes will lose network access" FAKE_PS="$PS_TWO"
+warn_case zero "No running sandboxes." FAKE_PS="$PS_NONE"
+warn_case unknown "Could not determine" FAKE_PS="" FAKE_PS_RC=1
+
+# 30. setup_service_linux warns before stopping an answering daemon (fake systemctl and gshell only).
+# Inner-shell bodies: their $N expansions belong to the bash -c they are passed to.
+# shellcheck disable=SC2016
+SVC_BODY='source "$1"; setup_service_linux "$2" "$3" 0'
+# shellcheck disable=SC2016
+SHIM_SETUP_DRY='uname() { if [ "$1" = -s ]; then echo Linux; else echo x86_64; fi; }; export -f uname; exec bash "$0" --dry-run --skip-rootfs --skip-searxng'
+svc_case() { # <name> <expect grep> <FAKE_PS value> [FAKE_PS_RC]
+  local name="$1" want="$2" ps="$3" psrc="${4:-0}"
+  local root="$TMP/svc_$name" out="$TMP/svc_$name.out"
+  mkdir -p "$root/bin" "$root/sysbin"
+  cat > "$root/bin/gshell" <<'FAKE_SVC_GS'
+#!/usr/bin/env bash
+case "$1" in
+  healthcheck) echo "ok pid=4321"; exit 0 ;;
+  ps) [ "${FAKE_PS_RC:-0}" = 0 ] || exit "$FAKE_PS_RC"; printf '%s\n' "$FAKE_PS"; exit 0 ;;
+  daemon) exit 0 ;;
+esac
+exit 0
+FAKE_SVC_GS
+  chmod +x "$root/bin/gshell"
+  cat > "$root/sysbin/systemctl" <<'FAKE_SVC_SC'
+#!/usr/bin/env bash
+case "$*" in
+  *"show -p MainPID"*) echo 4321 ;;
+esac
+exit 0
+FAKE_SVC_SC
+  chmod +x "$root/sysbin/systemctl"
+  ( env -i PATH="$root/sysbin:$TOOLS_BIN:/usr/bin:/bin" HOME="$root/home" FAKE_PS="$ps" FAKE_PS_RC="$psrc" \
+      GSHELL_SYSTEMD_DIR="$root/systemd" \
+      bash -c "$SVC_BODY" svc-test "$SETUP_SCRIPT" "$root/cfg" "$root/bin" ) >"$out" 2>&1 || true
+  if grep -q "$want" "$out" && grep -q "Started and verified" "$out"; then
+    pass
+  else
+    cat "$out" >&2; fail "setup_service_linux live-sandbox case '$name' failed"
+  fi
+}
+svc_case live2 "2 running sandboxes will lose network access" "$PS_TWO"
+svc_case live0 "No running sandboxes." "$PS_NONE"
+svc_case liveunknown "Could not determine how many sandboxes" "" 1
+
+# 31. setup-gshell.sh runs the Orca plugin step last (dry run shows it), --skip-orca-plugin removes it,
+#     and --help documents the flag. The fake CLI is pinned so nothing real is probed.
+SETUP_PLUG_HOME="$TMP/setup_plugin_home"
+mkdir -p "$SETUP_PLUG_HOME"
+if env -i HOME="$SETUP_PLUG_HOME" PATH="$TOOLS_BIN:/usr/bin:/bin" ORCA_CLI_COMMAND="$FAKE_ORCA_DIR/orca-cli" FAKE_LOG="$TMP/setup_plugin.log" \
+  GSHELL_INSTALL_DIR="$TMP/setup_plugin_bin" GSHELL_CONFIG_DIR="$TMP/setup_plugin_cfg" bash -c "$SHIM_SETUP_DRY" \
+  "$SETUP_SCRIPT" >"$TMP/setup_plugin.out" 2>&1 \
+  && grep -qE "plugin not present, skipped|Would run: .*plugin install" "$TMP/setup_plugin.out" \
+  && [ ! -s "$TMP/setup_plugin.log" ] \
+  && env -i HOME="$SETUP_PLUG_HOME" PATH="$TOOLS_BIN:/usr/bin:/bin" ORCA_CLI_COMMAND="$FAKE_ORCA_DIR/orca-cli" FAKE_LOG="$TMP/setup_plugin2.log" \
+  GSHELL_INSTALL_DIR="$TMP/setup_plugin_bin" GSHELL_CONFIG_DIR="$TMP/setup_plugin_cfg" bash -c "${SHIM_SETUP_DRY} --skip-orca-plugin" \
+  "$SETUP_SCRIPT" >"$TMP/setup_plugin2.out" 2>&1 \
+  && grep -q "Skipping Orca plugin install" "$TMP/setup_plugin2.out" \
+  && ! grep -q "setup-orca-plugin" "$TMP/setup_plugin2.out" \
+  && bash "$SETUP_SCRIPT" --help 2>&1 | grep -q -- "--skip-orca-plugin"; then
+  pass
+else
+  cat "$TMP/setup_plugin.out" "$TMP/setup_plugin2.out" >&2 2>/dev/null || true
+  fail "setup-gshell.sh Orca plugin step / --skip-orca-plugin / --help check failed"
+fi
+
+# 32. update-gshell.sh dry run shows the plugin step as step 5/5; --skip-orca-plugin removes it and passes through to setup.
+if bash "$UPDATE_SCRIPT" --dry-run --skip-live --skip-apparmor --install-dir "$TMP/upd_bin" --config-dir "$TMP/upd_cfg" >"$TMP/upd_plug.out" 2>&1 \
+  && grep -qF "Would run: bash $REPO_ROOT/scripts/setup-orca-plugin.sh --skip-if-not-running" "$TMP/upd_plug.out" \
+  && grep -qF -- "--skip-searxng --skip-orca-plugin" "$TMP/upd_plug.out" \
+  && bash "$UPDATE_SCRIPT" --dry-run --skip-live --skip-apparmor --skip-orca-plugin --install-dir "$TMP/upd_bin" --config-dir "$TMP/upd_cfg" >"$TMP/upd_plug_skip.out" 2>&1 \
+  && ! grep -qF "setup-orca-plugin" "$TMP/upd_plug_skip.out" \
+  && grep -qF "Skipping Orca plugin install" "$TMP/upd_plug_skip.out" \
+  && bash "$UPDATE_SCRIPT" --help 2>&1 | grep -qF -- "--skip-orca-plugin"; then
+  pass
+else
+  cat "$TMP/upd_plug.out" >&2; fail "update-gshell.sh plugin step / --skip-orca-plugin check failed"
+fi
+
+# 33. Makefile: new targets are wired, service targets use the one unit name, and make -n runs nothing.
+if make -n -C "$REPO_ROOT" orca-plugin ORCA_PLUGIN_ARGS=--dry-run >"$TMP/mk_plugin.out" 2>&1 \
+  && grep -qF "setup-orca-plugin.sh --dry-run" "$TMP/mk_plugin.out" \
+  && make -n -C "$REPO_ROOT" service-stop >"$TMP/mk_stop.out" 2>&1 \
+  && grep -qF "warn-running-sandboxes.sh" "$TMP/mk_stop.out" \
+  && grep -qF "systemctl --user stop penguintech-gshelld.service" "$TMP/mk_stop.out" \
+  && make -n -C "$REPO_ROOT" service-restart >"$TMP/mk_restart.out" 2>&1 \
+  && grep -qF "systemctl --user restart penguintech-gshelld.service" "$TMP/mk_restart.out" \
+  && make -n -C "$REPO_ROOT" service-status >"$TMP/mk_status.out" 2>&1 \
+  && ! grep -qF "warn-running-sandboxes.sh" "$TMP/mk_status.out" \
+  && grep -qF "systemctl --user status penguintech-gshelld.service" "$TMP/mk_status.out" \
+  && make -n -C "$REPO_ROOT" service-start >"$TMP/mk_start.out" 2>&1 \
+  && grep -qF "systemctl --user start penguintech-gshelld.service" "$TMP/mk_start.out" \
+  && make -C "$REPO_ROOT" help >"$TMP/mk_help.out" 2>/dev/null \
+  && grep -E "orca-plugin .*Validate and install" "$TMP/mk_help.out" >/dev/null \
+  && grep -E "service-restart .*Restart" "$TMP/mk_help.out" >/dev/null; then
+  pass
+else
+  fail "Makefile orca-plugin / service-* targets are not wired as expected"
+fi
+
+# 34. update-gshell.sh final hint: a missing plugin says "not built yet" (no start-Orca/make hint); a closed Orca keeps the start-Orca hint.
+# Runs a copy of update-gshell.sh and the real setup-orca-plugin.sh in a temp repo with a stub setup-gshell.sh.
+UPD_FAKE_REPO="$TMP/upd_plugin_repo"
+UPD_BIN="$TMP/upd_plugin_bin"
+mkdir -p "$UPD_FAKE_REPO/scripts" "$UPD_BIN"
+cp "$UPDATE_SCRIPT" "$ORCA_PLUGIN_SCRIPT" "$UPD_FAKE_REPO/scripts/"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$UPD_FAKE_REPO/scripts/setup-gshell.sh"
+for t in bash python3 uname dirname cat sleep mkdir tr grep tee mktemp rm; do
+  ln -sf "$(command -v "$t")" "$UPD_BIN/$t"
+done
+# run_upd <case> [VAR=value ...] -- <args...>: runs the temp-repo update script with only UPD_BIN on PATH.
+# Sets UPD_RC (exit code), UPD_OUT (combined output), UPD_LOG (fake Orca CLI invocations).
+run_upd() {
+  local name="$1"; shift
+  local envs=()
+  while [ "$1" != "--" ]; do envs+=("$1"); shift; done
+  shift
+  mkdir -p "$TMP/upd_home_$name"
+  UPD_LOG="$TMP/upd_$name.log"; : > "$UPD_LOG"
+  UPD_OUT="$TMP/upd_$name.out"
+  UPD_RC=0
+  env -i HOME="$TMP/upd_home_$name" PATH="$UPD_BIN" FAKE_LOG="$UPD_LOG" "${envs[@]}" \
+    bash "$UPD_FAKE_REPO/scripts/update-gshell.sh" "$@" >"$UPD_OUT" 2>&1 || UPD_RC=$?
+}
+UPD_ARGS=(--skip-live --skip-apparmor --skip-orca --install-dir "$TMP/upd_plugin_bin_dir" --config-dir "$TMP/upd_plugin_cfg")
+
+# 34a. Plugin not built (no integrations/orca-plugin): no start-Orca or make orca-plugin hint.
+run_upd plugin_missing FAKE_STATUS="$FAKE_RUNNING" -- "${UPD_ARGS[@]}"
+if [ "$UPD_RC" = 0 ] && grep -qF "not built yet" "$UPD_OUT" \
+  && ! grep -qF "make orca-plugin" "$UPD_OUT" && ! grep -qF "start Orca" "$UPD_OUT"; then
+  pass
+else
+  cat "$UPD_OUT" >&2; fail "missing plugin should end with 'not built yet' and no start-Orca/make orca-plugin hint (rc=$UPD_RC)"
+fi
+
+# 34b. Plugin present but Orca closed: keeps the start-Orca hint, and does not say not built yet.
+mkdir -p "$UPD_FAKE_REPO/integrations/orca-plugin"
+printf '{"id":"test"}\n' > "$UPD_FAKE_REPO/integrations/orca-plugin/orca-plugin.json"
+run_upd plugin_closed ORCA_CLI_COMMAND="$FAKE_ORCA_DIR/orca-cli" FAKE_STATUS="$FAKE_CLOSED" -- "${UPD_ARGS[@]}"
+if [ "$UPD_RC" = 0 ] && grep -qF "start Orca, then run: make orca-plugin" "$UPD_OUT" \
+  && ! grep -qF "not built yet" "$UPD_OUT" && ! grep -q "plugin install" "$UPD_LOG"; then
+  pass
+else
+  cat "$UPD_OUT" >&2; fail "closed Orca should keep the start-Orca hint and install nothing (rc=$UPD_RC)"
+fi
+
+# 35. Atomic binary installation: setup-gshell.sh and Makefile install via temp file + mv -f so open fds keep old inode.
+ATOM_ASSETS="$TMP/atom_assets"
+ATOM_DEST="$TMP/atom_dest"
+mkdir -p "$ATOM_ASSETS" "$ATOM_DEST"
+for b in gshell gshelld gshell-guest; do
+  printf '#!/bin/sh\necho %s-v1\n' "$b" > "$ATOM_ASSETS/$b"
+  chmod 0755 "$ATOM_ASSETS/$b"
+done
+GSHELL_ASSET_DIR="$ATOM_ASSETS" install_rust_binaries "$REPO_ROOT" "$ATOM_DEST" 0 >/dev/null 2>&1
+old_inode="$(stat -c '%i' "$ATOM_DEST/gshell-guest" 2>/dev/null || stat -f '%i' "$ATOM_DEST/gshell-guest")"
+exec 9< "$ATOM_DEST/gshell-guest"
+for b in gshell gshelld gshell-guest; do
+  printf '#!/bin/sh\necho %s-v2\n' "$b" > "$ATOM_ASSETS/$b"
+  chmod 0755 "$ATOM_ASSETS/$b"
+done
+GSHELL_ASSET_DIR="$ATOM_ASSETS" install_rust_binaries "$REPO_ROOT" "$ATOM_DEST" 0 >/dev/null 2>&1
+new_inode="$(stat -c '%i' "$ATOM_DEST/gshell-guest" 2>/dev/null || stat -f '%i' "$ATOM_DEST/gshell-guest")"
+old_fd_content="$(cat <&9)"
+exec 9<&-
+leftover_tmps="$(find "$ATOM_DEST" -name '.*.tmp.*' | wc -l | tr -d ' ')"
+if [ "$old_inode" != "$new_inode" ] \
+  && printf '%s\n' "$old_fd_content" | grep -qF "gshell-guest-v1" \
+  && grep -qF "gshell-guest-v2" "$ATOM_DEST/gshell-guest" \
+  && [ "$leftover_tmps" = "0" ] \
+  && make -n -C "$REPO_ROOT" install >"$TMP/mk_install.out" 2>&1 \
+  && grep -qF "mktemp" "$TMP/mk_install.out" \
+  && grep -qF "mv -f" "$TMP/mk_install.out"; then
+  pass
+else
+  fail "atomic binary installation check failed (old=$old_inode new=$new_inode leftover=$leftover_tmps)"
+fi
+
+# 36. Conditional gshelld restart: skips restart when active & unchanged, restarts on binary/daemon.toml/unit change or inactive.
+CR_ROOT="$TMP/cond_restart"
+mkdir -p "$CR_ROOT/bin" "$CR_ROOT/cfg" "$CR_ROOT/sysbin" "$CR_ROOT/home"
+printf '#!/bin/sh\necho gshelld-v1\n' > "$CR_ROOT/bin/gshelld"
+chmod +x "$CR_ROOT/bin/gshelld"
+printf '[gshell]\nversion = 1\n' > "$CR_ROOT/cfg/daemon.toml"
+cat > "$CR_ROOT/bin/gshell" <<'FAKE_CR_GS'
+#!/usr/bin/env bash
+case "$1" in
+  healthcheck) echo "ok pid=5432"; exit 0 ;;
+  ps) echo '[]'; exit 0 ;;
+  daemon)
+    printf 'gshell %s\n' "$*" >> "$CR_LOG"
+    exit 0 ;;
+esac
+exit 0
+FAKE_CR_GS
+chmod +x "$CR_ROOT/bin/gshell"
+cat > "$CR_ROOT/sysbin/systemctl" <<'FAKE_CR_SC'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >> "$CR_LOG"
+case "$*" in
+  *"restart"*)
+    [ -n "${CR_STARTED_FILE:-}" ] && : > "$CR_STARTED_FILE"
+    exit 0 ;;
+  *"is-active"*)
+    if [ "${FAKE_ACTIVE:-0}" = "0" ] || { [ -n "${CR_STARTED_FILE:-}" ] && [ -f "$CR_STARTED_FILE" ]; }; then
+      exit 0
+    fi
+    exit 1 ;;
+  *"show -p MainPID"*) echo 5432 ;;
+esac
+exit 0
+FAKE_CR_SC
+chmod +x "$CR_ROOT/sysbin/systemctl"
+run_cr() {
+  local name="$1" active="$2" extra_sock="${3:-}"
+  CR_LOG="$CR_ROOT/${name}.log"
+  CR_OUT="$CR_ROOT/${name}.out"
+  CR_STARTED_FILE="$CR_ROOT/${name}.started"
+  : > "$CR_LOG"
+  rm -f "$CR_STARTED_FILE"
+  # shellcheck disable=SC2016
+  env -i PATH="$CR_ROOT/sysbin:$TOOLS_BIN:/usr/bin:/bin" HOME="$CR_ROOT/home" \
+    FAKE_ACTIVE="$active" CR_LOG="$CR_LOG" CR_STARTED_FILE="$CR_STARTED_FILE" \
+    GSHELL_SYSTEMD_DIR="$CR_ROOT/systemd" \
+    ${extra_sock:+GSHELL_CONTROL_SOCK="$extra_sock"} \
+    bash -c 'source "$1"; setup_service_linux "$2" "$3" 0' cr-test "$SETUP_SCRIPT" "$CR_ROOT/cfg" "$CR_ROOT/bin" \
+    >"$CR_OUT" 2>&1
+}
+cr_ok=1
+# 36a: Initial run (no hash file) restarts and records hashes.
+run_cr init 0
+if ! grep -qF "systemctl --user restart penguintech-gshelld.service" "$CR_ROOT/init.log" \
+  || [ ! -f "$CR_ROOT/cfg/.gshelld-restart.sha256" ]; then
+  cr_ok=0; fail "cond_restart init should restart and write hash file"
+fi
+# 36b: Second run (active, unchanged) skips restart and daemon stop.
+run_cr unchanged 0
+if grep -qF "systemctl --user restart" "$CR_ROOT/unchanged.log" \
+  || grep -qF "gshell daemon stop" "$CR_ROOT/unchanged.log" \
+  || ! grep -qF "gshelld unchanged; skipping restart" "$CR_ROOT/unchanged.out"; then
+  cr_ok=0; fail "cond_restart unchanged should skip restart and log message"
+fi
+# 36c: gshelld binary changed -> restarts.
+printf '#!/bin/sh\necho gshelld-v2\n' > "$CR_ROOT/bin/gshelld"
+run_cr bin_changed 0
+if ! grep -qF "systemctl --user restart penguintech-gshelld.service" "$CR_ROOT/bin_changed.log"; then
+  cr_ok=0; fail "cond_restart should restart when gshelld binary changes"
+fi
+# 36d: daemon.toml changed -> restarts.
+printf '[gshell]\nversion = 2\n' > "$CR_ROOT/cfg/daemon.toml"
+run_cr cfg_changed 0
+if ! grep -qF "systemctl --user restart penguintech-gshelld.service" "$CR_ROOT/cfg_changed.log"; then
+  cr_ok=0; fail "cond_restart should restart when daemon.toml changes"
+fi
+# 36e: unit file changed (GSHELL_CONTROL_SOCK added) -> restarts.
+run_cr unit_changed 0 "/tmp/custom.sock"
+if ! grep -qF "systemctl --user restart penguintech-gshelld.service" "$CR_ROOT/unit_changed.log"; then
+  cr_ok=0; fail "cond_restart should restart when unit file changes"
+fi
+# 36f: service not active (even with unchanged files) -> restarts.
+run_cr inactive 1 "/tmp/custom.sock"
+if ! grep -qF "systemctl --user restart penguintech-gshelld.service" "$CR_ROOT/inactive.log"; then
+  cr_ok=0; fail "cond_restart should restart when service is not active"
+fi
+if [ "$cr_ok" -eq 1 ]; then
+  pass
 fi
 
 echo "gshell scripts tests: $PASS passed, $FAIL failed"

@@ -8,10 +8,10 @@ use crate::secure_channel;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SHA256_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -25,6 +25,43 @@ const SHA256_K: [u32; 64] = [
 ];
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const UDS_CONNECT_RETRY_TIMEOUT: Duration = Duration::from_millis(2500);
+const UDS_CONNECT_RETRY_STEP: Duration = Duration::from_millis(50);
+
+/// Connects to an upstream Unix domain socket, retrying transient bind/restart
+/// errors (`NotFound`, `ConnectionRefused`) for up to ~2.5s.
+fn connect_uds_with_retry(path: &Path) -> io::Result<UnixStream> {
+    connect_uds_with_retry_for(path, UDS_CONNECT_RETRY_TIMEOUT, UDS_CONNECT_RETRY_STEP)
+}
+
+/// Connects to a Unix domain socket, retrying `NotFound` and `ConnectionRefused`
+/// every `step` until `max_wait` elapses; fails immediately on other errors.
+fn connect_uds_with_retry_for(
+    path: &Path,
+    max_wait: Duration,
+    step: Duration,
+) -> io::Result<UnixStream> {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        match UnixStream::connect(path) {
+            Ok(stream) => return Ok(stream),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(err);
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(step.min(remaining));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
 
 /// Upstream proxy transport dialed by the in-guest bridge.
 ///
@@ -385,7 +422,7 @@ fn handle_local_forward_client(
 
     match &config.upstream {
         UpstreamTarget::Uds(path) => {
-            let upstream = UnixStream::connect(path)
+            let upstream = connect_uds_with_retry(path)
                 .map_err(|e| format!("upstream UDS {} failed: {e}", path.display()))?;
             let up_writer = upstream
                 .try_clone()
@@ -502,7 +539,7 @@ fn handle_mcp_client(client: TcpStream, config: &McpLocalBridgeConfig) -> Result
     let _ = client.set_nodelay(true);
     match &config.upstream {
         UpstreamTarget::Uds(path) => {
-            let upstream = UnixStream::connect(path)
+            let upstream = connect_uds_with_retry(path)
                 .map_err(|e| format!("upstream MCP UDS {} failed: {e}", path.display()))?;
             let up_writer = upstream
                 .try_clone()
@@ -662,7 +699,7 @@ fn handle_client(mut client: TcpStream, config: &BridgeConfig) -> Result<(), Str
 
     match &config.upstream {
         UpstreamTarget::Uds(path) => {
-            let upstream = match UnixStream::connect(path) {
+            let upstream = match connect_uds_with_retry(path) {
                 Ok(u) => u,
                 Err(err) => {
                     let _ = write_http_error(
@@ -1414,6 +1451,9 @@ mod tests {
             s_wr.write_all(b"HTTP/1.1 200 OK\r\n\r\n{}")
                 .expect("write tunneled resp");
             s_wr.finish().expect("finish");
+            let _ = s_wr.inner_mut().shutdown(Shutdown::Write);
+            let mut drain = [0u8; 16];
+            let _ = s_rd.read(&mut drain);
         });
 
         let mut client = TcpStream::connect(fwd.local_addr()).expect("connect forward");
@@ -1424,7 +1464,64 @@ mod tests {
         client.shutdown(Shutdown::Write).expect("shutdown write");
         let mut resp = String::new();
         client.read_to_string(&mut resp).expect("read resp");
-        assert_eq!(resp, "HTTP/1.1 200 OK\r\n\r\n{}");
         srv.join().expect("join srv");
+        assert_eq!(resp, "HTTP/1.1 200 OK\r\n\r\n{}");
+    }
+
+    #[test]
+    fn test_connect_uds_with_retry_succeeds_after_delayed_bind() {
+        let sock_path = std::env::temp_dir().join(format!(
+            "gshell-guest-retry-ok-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+
+        let bind_path = sock_path.clone();
+        let binder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            let listener = UnixListener::bind(&bind_path).expect("bind delayed uds");
+            let (_conn, _) = listener.accept().expect("accept delayed uds");
+        });
+
+        let stream = connect_uds_with_retry(&sock_path).expect("retry should succeed after bind");
+        drop(stream);
+        binder.join().expect("join binder");
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn test_connect_uds_with_retry_times_out_on_missing_socket() {
+        let sock_path = std::env::temp_dir().join(format!(
+            "gshell-guest-retry-timeout-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+
+        let start = Instant::now();
+        let err = connect_uds_with_retry_for(
+            &sock_path,
+            Duration::from_millis(150),
+            Duration::from_millis(25),
+        )
+        .expect_err("missing socket should time out");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(start.elapsed() >= Duration::from_millis(140));
+    }
+
+    #[test]
+    fn test_connect_uds_with_retry_fails_immediately_on_non_transient_error() {
+        let bad_path = Path::new("/dev/null/gshell-guest-non-transient.sock");
+        let start = Instant::now();
+        let err = connect_uds_with_retry_for(
+            bad_path,
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+        )
+        .expect_err("non-transient error should fail immediately");
+        assert!(!matches!(
+            err.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+        ));
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 }
