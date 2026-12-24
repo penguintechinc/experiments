@@ -1,0 +1,2635 @@
+//! Sandbox orchestration, git worktree mounting, and runtime execution for `gshell run`.
+//!
+//! Handles `gshelld` auto-spawning, standalone in-process proxy mode, git worktree
+//! detection, plan compilation, `--dry-run` output, and guaranteed cleanup.
+
+use crate::cli::{
+    expand_tilde_path, find_companion_binary, find_executable_on_path, parse_agent_dot_spec,
+    resolve_effective_overlays, RunOptions,
+};
+use gshell_core::agent::{AgentKind, GUEST_AGENT_MOUNT_DIR};
+#[cfg(target_os = "macos")]
+use gshell_core::compiler::compile_macos_sentrydarwin;
+#[cfg(target_os = "linux")]
+use gshell_core::compiler::{compile_linux_runsc, LINUX_FILE_MASK_NAME};
+use gshell_core::compiler::{HostBindMount, SandboxCompileInput};
+use gshell_core::crypto::generate_capability_token;
+use gshell_core::flags::FeatureFlags;
+use gshell_core::git_sign::{
+    discover_host_git_sign_config, start_tcp_git_sign_bridge, start_uds_git_sign_bridge,
+    GitSignBridgeConfig, GitSignFormat, GitSignHandle,
+};
+use gshell_core::host_rootfs::{
+    materialize_host_skeleton, plan_host_rootfs, resolve_rootfs_mode, EffectiveRootfsMode,
+    HostRootfsPlan,
+};
+use gshell_core::ipc::{
+    default_control_socket_path, default_runtime_dir, send_daemon_request, DaemonRequest,
+    DaemonResponse, OrcaLabels,
+};
+#[cfg(target_os = "linux")]
+use gshell_core::landlock::{
+    enforce_ruleset_fd_pre_exec, prepare_landlock_for_linux_runsc, PreparedLandlock,
+};
+use gshell_core::layering::LayerKind;
+use gshell_core::mcp_bridge::{
+    find_host_mcp_http_bridge, find_host_safe_fetch_mcp, start_tcp_mcp_bridge,
+    start_tcp_mcp_gateway, start_uds_mcp_bridge, start_uds_mcp_gateway, McpBridgeConfig,
+    McpBridgeHandle, McpGatewayConfig,
+};
+use gshell_core::peer_cred::ensure_user_scoped_dir;
+use gshell_core::policy::{is_normalized_absolute_path, McpServerRule, PolicyManifest};
+use gshell_core::proxy::{start_tcp_proxy, start_uds_proxy, EgressProxyHandle, ProxySessionConfig};
+use gshell_core::telemetry::TelemetryHandle;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Holds the active egress proxy registration for either daemon or standalone mode.
+///
+/// Ensures sandbox deregistration or in-process proxy shutdown runs even on early
+/// exit or dry-run paths.
+struct ActiveSession {
+    sandbox_id: String,
+    egress_uds: Option<PathBuf>,
+    egress_tcp: Option<SocketAddr>,
+    mcp_uds: Option<PathBuf>,
+    mcp_tcp: Option<SocketAddr>,
+    mcp_gateway_uds: Option<PathBuf>,
+    mcp_gateway_tcp: Option<SocketAddr>,
+    git_sign_uds: Option<PathBuf>,
+    git_sign_tcp: Option<SocketAddr>,
+    hmac_secret: String,
+    socket_path: PathBuf,
+    standalone_proxy: Option<EgressProxyHandle>,
+    standalone_mcp_bridge: Option<McpBridgeHandle>,
+    standalone_mcp_gateway: Option<McpBridgeHandle>,
+    standalone_git_sign: Option<GitSignHandle>,
+    standalone_dir: Option<PathBuf>,
+    deregistered: bool,
+}
+
+impl ActiveSession {
+    /// Releases daemon registration or standalone proxy resources once.
+    ///
+    /// Safe to invoke explicitly before exit as well as via `Drop`.
+    fn cleanup(&mut self) {
+        if self.deregistered {
+            return;
+        }
+        self.deregistered = true;
+        if let Some(gs) = self.standalone_git_sign.take() {
+            gs.shutdown();
+        }
+        if let Some(gw) = self.standalone_mcp_gateway.take() {
+            gw.shutdown();
+        }
+        if let Some(mcp) = self.standalone_mcp_bridge.take() {
+            mcp.shutdown();
+        }
+        if let Some(proxy) = self.standalone_proxy.take() {
+            proxy.shutdown();
+        } else {
+            let _ = send_daemon_request(
+                &self.socket_path,
+                &DaemonRequest::DeregisterSandbox {
+                    sandbox_id: self.sandbox_id.clone(),
+                },
+            );
+        }
+        if let Some(dir) = self.standalone_dir.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+impl Drop for ActiveSession {
+    /// Ensures proxy resources are cleaned up if an error path unwinds early.
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+/// Ensures `gshelld` is reachable on `socket_path`, auto-spawning it detached if down.
+///
+/// Launches `gshelld` in a new session via `setsid()` and polls `Ping` for up to 3s.
+pub fn ensure_daemon_running(socket_path: &Path) -> Result<(), String> {
+    if daemon_responds(socket_path) {
+        return Ok(());
+    }
+
+    let default_socket = default_control_socket_path();
+    let env_override = env::var_os("GSHELL_CONTROL_SOCK").is_some_and(|s| !s.is_empty());
+    let inputs = SupervisorInputs {
+        systemctl: Path::new("systemctl"),
+        default_socket: &default_socket,
+        env_override,
+        ready_timeout: SYSTEMD_READY_TIMEOUT,
+    };
+    start_daemon_with(socket_path, &inputs, spawn_gshelld_directly)
+}
+
+/// Unit name of the user-level `gshelld` supervisor on Linux.
+const GSHELLD_UNIT: &str = "penguintech-gshelld.service";
+/// Upper bound for `systemctl --user show` queries.
+const SYSTEMCTL_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound for `systemctl --user start`.
+const SYSTEMCTL_START_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long to poll Ping after a systemd start; the unit's ExecStart runs a keychain helper first.
+const SYSTEMD_READY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How `gshelld` should be started when Ping fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaemonStartPath {
+    /// Start the installed user unit via `systemctl --user start`.
+    SystemdUnit,
+    /// Spawn the `gshelld` binary directly as a detached child.
+    DirectSpawn,
+}
+
+/// Inputs to the start-path decision and the systemd start, kept explicit for tests.
+struct SupervisorInputs<'a> {
+    /// `systemctl` executable to invoke (PATH lookup in production).
+    systemctl: &'a Path,
+    /// The default control socket path for this user.
+    default_socket: &'a Path,
+    /// `true` when `GSHELL_CONTROL_SOCK` is set in the caller's environment.
+    env_override: bool,
+    /// How long to poll Ping after a systemd start.
+    ready_timeout: Duration,
+}
+
+/// Decides how to start `gshelld`. Pure apart from one bounded `systemctl` query.
+///
+/// Systemd is used only on Linux, only for the default control socket, only when
+/// `GSHELL_CONTROL_SOCK` is not set, and only when the unit reports `LoadState=loaded`.
+/// Every other case (unit absent, systemctl missing, no user bus) uses a direct spawn.
+fn choose_daemon_start_path(socket_path: &Path, inputs: &SupervisorInputs<'_>) -> DaemonStartPath {
+    if !cfg!(target_os = "linux") || inputs.env_override || socket_path != inputs.default_socket {
+        return DaemonStartPath::DirectSpawn;
+    }
+    if unit_is_loaded(inputs.systemctl) {
+        DaemonStartPath::SystemdUnit
+    } else {
+        DaemonStartPath::DirectSpawn
+    }
+}
+
+/// Runs the start-path decision, then either the systemd start or the injected direct spawn.
+///
+/// A failed systemd start returns its error and never reaches `direct_spawn`.
+fn start_daemon_with<F>(
+    socket_path: &Path,
+    inputs: &SupervisorInputs<'_>,
+    direct_spawn: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    match choose_daemon_start_path(socket_path, inputs) {
+        DaemonStartPath::SystemdUnit => {
+            start_daemon_via_systemd(inputs.systemctl, socket_path, inputs.ready_timeout)
+        }
+        DaemonStartPath::DirectSpawn => direct_spawn(socket_path),
+    }
+}
+
+/// Returns `true` when `systemctl --user show` reports the `gshelld` unit as `loaded`.
+///
+/// A missing `systemctl`, a missing user bus, a timeout, or a unit that is not
+/// installed all return `false`.
+fn unit_is_loaded(systemctl: &Path) -> bool {
+    match run_systemctl_bounded(
+        systemctl,
+        &["--user", "show", "-p", "LoadState", "--value", GSHELLD_UNIT],
+        SYSTEMCTL_QUERY_TIMEOUT,
+    ) {
+        Ok(out) if out.success => out.stdout.trim() == "loaded",
+        Ok(out) => {
+            tracing::debug!(
+                unit = GSHELLD_UNIT,
+                stderr = %out.stderr.trim(),
+                "systemctl user unit query failed; using direct gshelld spawn"
+            );
+            false
+        }
+        Err(err) => {
+            tracing::debug!(
+                unit = GSHELLD_UNIT,
+                error = %err,
+                "systemctl user unit query unavailable; using direct gshelld spawn"
+            );
+            false
+        }
+    }
+}
+
+/// Starts the user unit and polls Ping until it answers or `ready_timeout` elapses.
+///
+/// Returns an error with systemctl stderr on start failure. Never spawns gshelld itself.
+fn start_daemon_via_systemd(
+    systemctl: &Path,
+    socket_path: &Path,
+    ready_timeout: Duration,
+) -> Result<(), String> {
+    let status_hint = format!("systemctl --user status {GSHELLD_UNIT}");
+    let out = run_systemctl_bounded(
+        systemctl,
+        &["--user", "start", GSHELLD_UNIT],
+        SYSTEMCTL_START_TIMEOUT,
+    )
+    .map_err(|e| {
+        format!("failed to start {GSHELLD_UNIT} via systemctl: {e}; check `{status_hint}`")
+    })?;
+    if !out.success {
+        return Err(format!(
+            "systemctl --user start {GSHELLD_UNIT} failed: {}; check `{status_hint}`",
+            out.stderr.trim()
+        ));
+    }
+
+    let deadline = Instant::now() + ready_timeout;
+    while Instant::now() < deadline {
+        if daemon_responds(socket_path) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err(format!(
+        "{GSHELLD_UNIT} started but gshelld did not respond on {} within {}s; check `{status_hint}`",
+        socket_path.display(),
+        ready_timeout.as_secs()
+    ))
+}
+
+/// Captured result of a bounded `systemctl` invocation.
+struct BoundedOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+/// Runs `systemctl` with arguments, killing it if it exceeds `timeout`.
+///
+/// Returns `Err` when the program cannot be spawned, cannot be waited on, or times out.
+fn run_systemctl_bounded(
+    systemctl: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<BoundedOutput, String> {
+    let mut attempts = 0;
+    let mut child = loop {
+        attempts += 1;
+        let spawned = Command::new(systemctl)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        match spawned {
+            Ok(child) => break child,
+            // A concurrent fork can briefly hold a freshly written executable open.
+            Err(e) if e.raw_os_error() == Some(26) && attempts < 5 => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("failed to run {}: {e}", systemctl.display())),
+        }
+    };
+
+    let out_reader = drain_pipe(child.stdout.take());
+    let err_reader = drain_pipe(child.stderr.take());
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    // The child may already have exited between try_wait and kill.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "{} {} timed out after {}s",
+                        systemctl.display(),
+                        args.join(" "),
+                        timeout.as_secs()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                return Err(format!("failed waiting for {}: {e}", systemctl.display()));
+            }
+        }
+    };
+
+    let stdout = join_drain(out_reader, "stdout")?;
+    let stderr = join_drain(err_reader, "stderr")?;
+    Ok(BoundedOutput {
+        success: status.success(),
+        stdout,
+        stderr,
+    })
+}
+
+/// Reads a child pipe to completion on a helper thread.
+fn drain_pipe<R>(pipe: Option<R>) -> thread::JoinHandle<std::io::Result<String>>
+where
+    R: std::io::Read + Send + 'static,
+{
+    thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut pipe) = pipe {
+            pipe.read_to_string(&mut buf)?;
+        }
+        Ok(buf)
+    })
+}
+
+/// Joins a pipe reader thread, surfacing both read errors and panics.
+fn join_drain(
+    handle: thread::JoinHandle<std::io::Result<String>>,
+    which: &str,
+) -> Result<String, String> {
+    match handle.join() {
+        Ok(Ok(text)) => Ok(text),
+        Ok(Err(e)) => Err(format!("failed reading child {which}: {e}")),
+        Err(_) => Err(format!("child {which} reader thread panicked")),
+    }
+}
+
+/// Returns `true` when gshelld answers Ping on `socket_path`.
+fn daemon_responds(socket_path: &Path) -> bool {
+    matches!(
+        send_daemon_request(socket_path, &DaemonRequest::Ping),
+        Ok(DaemonResponse::Pong { .. })
+    )
+}
+
+/// Spawns `gshelld` as a detached child and waits up to 3s for Ping.
+fn spawn_gshelld_directly(socket_path: &Path) -> Result<(), String> {
+    let gshelld_bin = find_companion_binary("gshelld");
+    let mut cmd = Command::new(&gshelld_bin);
+    cmd.arg("--socket")
+        .arg(socket_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let _child = cmd.spawn().map_err(|e| {
+        format!(
+            "failed to auto-spawn gshelld ({}): {e}",
+            gshelld_bin.display()
+        )
+    })?;
+
+    for _ in 0..30 {
+        if matches!(
+            send_daemon_request(socket_path, &DaemonRequest::Ping),
+            Ok(DaemonResponse::Pong { .. })
+        ) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    Err(format!(
+        "gshelld did not respond on {} within 3s after auto-spawn",
+        socket_path.display()
+    ))
+}
+
+/// Detects git worktree `.git` pointer files and returns extra bind mount and env vars.
+///
+/// When `workdir/.git` is a regular file containing `gitdir: ...`, resolves the
+/// shared git common directory and mounts it at `/workspace/.git-common` (`rw`).
+pub fn detect_git_worktree(
+    workdir: &Path,
+) -> Result<(Option<HostBindMount>, BTreeMap<String, String>), String> {
+    let dot_git = workdir.join(".git");
+    if !dot_git.is_file() {
+        return Ok((None, BTreeMap::new()));
+    }
+    let content = fs::read_to_string(&dot_git)
+        .map_err(|e| format!("failed to read {}: {e}", dot_git.display()))?;
+    let Some(raw_gitdir) = content
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))
+        .map(str::trim)
+    else {
+        return Ok((None, BTreeMap::new()));
+    };
+
+    let gitdir_path = {
+        let p = PathBuf::from(raw_gitdir);
+        let joined = if p.is_absolute() { p } else { workdir.join(p) };
+        fs::canonicalize(&joined).unwrap_or(joined)
+    };
+
+    let commondir_file = gitdir_path.join("commondir");
+    let common_dir = if commondir_file.is_file() {
+        let rel = fs::read_to_string(&commondir_file)
+            .map_err(|e| format!("failed to read {}: {e}", commondir_file.display()))?;
+        let trimmed = rel.trim();
+        let candidate = gitdir_path.join(trimmed);
+        fs::canonicalize(&candidate).unwrap_or(candidate)
+    } else if gitdir_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        == Some("worktrees")
+    {
+        gitdir_path
+            .parent()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| gitdir_path.clone())
+    } else {
+        gitdir_path.clone()
+    };
+
+    let mut env_vars = BTreeMap::new();
+    let guest_git_dir = if let Ok(rel) = gitdir_path.strip_prefix(&common_dir) {
+        if rel.as_os_str().is_empty() {
+            "/workspace/.git-common".to_string()
+        } else {
+            format!("/workspace/.git-common/{}", rel.display())
+        }
+    } else {
+        "/workspace/.git-common".to_string()
+    };
+    env_vars.insert("GIT_DIR".to_string(), guest_git_dir);
+    env_vars.insert("GIT_WORK_TREE".to_string(), "/workspace".to_string());
+
+    let mount = HostBindMount {
+        host_path: common_dir,
+        guest_path: "/workspace/.git-common".to_string(),
+        read_only: false,
+    };
+    Ok((Some(mount), env_vars))
+}
+
+/// Resolved enclosing git repository or worktree root for `/workspace`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedWorkspace {
+    /// Host directory mounted at `/workspace`.
+    pub workspace_host_root: PathBuf,
+    /// Guest initial working directory (`/workspace` or `/workspace/<rel>`).
+    pub workdir_guest: String,
+    /// Additional binds needed for git worktree common directories.
+    pub extra_binds: Vec<HostBindMount>,
+    /// Extra git environment variables (`GIT_DIR`, `GIT_WORK_TREE`).
+    pub extra_env: BTreeMap<String, String>,
+    /// Auto-masked git hooks paths inside the workspace.
+    pub extra_deny_paths: Vec<String>,
+}
+
+/// Protects a git `hooks` directory without blocking existing hooks from running.
+///
+/// Real directories are bind-mounted read-only so hooks can execute while tampering
+/// fails with `EROFS`; missing or symlinked paths fall back to `extra_deny_paths`.
+fn protect_hooks_dir(
+    hooks_dir: &Path,
+    guest_hooks_path: &str,
+    extra_binds: &mut Vec<HostBindMount>,
+    extra_deny_paths: &mut Vec<String>,
+) {
+    match fs::symlink_metadata(hooks_dir) {
+        Ok(meta) if meta.file_type().is_dir() => {
+            let host_path = fs::canonicalize(hooks_dir).unwrap_or_else(|_| hooks_dir.to_path_buf());
+            extra_binds.push(HostBindMount {
+                host_path,
+                guest_path: guest_hooks_path.to_string(),
+                read_only: true,
+            });
+        }
+        _ => {
+            extra_deny_paths.push(guest_hooks_path.to_string());
+        }
+    }
+}
+
+/// Walks upward from `workdir` to locate an enclosing `.git` directory or worktree file.
+///
+/// Stops before `/` and `host_home` so launching from a subdirectory mounts the
+/// enclosing repository without ever exposing the raw host home directory.
+pub(crate) fn resolve_workspace_git(
+    workdir: &Path,
+    host_home: Option<&Path>,
+    protect_git_hooks: bool,
+) -> Result<ResolvedWorkspace, String> {
+    let canon_workdir = fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+    let canon_home = host_home.map(|h| fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
+
+    let mut cur = canon_workdir.clone();
+    loop {
+        if cur.parent().is_none() {
+            break;
+        }
+        if let Some(ref home) = canon_home {
+            if &cur == home {
+                break;
+            }
+        }
+        let dot_git = cur.join(".git");
+        if dot_git.is_dir() {
+            let workdir_guest = match canon_workdir.strip_prefix(&cur) {
+                Ok(rel) if !rel.as_os_str().is_empty() => format!("/workspace/{}", rel.display()),
+                _ => "/workspace".to_string(),
+            };
+            let mut extra_binds = Vec::new();
+            let mut extra_deny_paths = Vec::new();
+            if protect_git_hooks {
+                protect_hooks_dir(
+                    &dot_git.join("hooks"),
+                    "/workspace/.git/hooks",
+                    &mut extra_binds,
+                    &mut extra_deny_paths,
+                );
+            }
+            return Ok(ResolvedWorkspace {
+                workspace_host_root: cur,
+                workdir_guest,
+                extra_binds,
+                extra_env: BTreeMap::new(),
+                extra_deny_paths,
+            });
+        }
+        if dot_git.is_file() {
+            let (wt_mount, wt_env) = detect_git_worktree(&cur)?;
+            if let Some(m) = wt_mount {
+                let workdir_guest = match canon_workdir.strip_prefix(&cur) {
+                    Ok(rel) if !rel.as_os_str().is_empty() => {
+                        format!("/workspace/{}", rel.display())
+                    }
+                    _ => "/workspace".to_string(),
+                };
+                let hooks_host = m.host_path.join("hooks");
+                let mut extra_binds = vec![m];
+                let mut extra_deny_paths = Vec::new();
+                if protect_git_hooks {
+                    protect_hooks_dir(
+                        &hooks_host,
+                        "/workspace/.git-common/hooks",
+                        &mut extra_binds,
+                        &mut extra_deny_paths,
+                    );
+                }
+                return Ok(ResolvedWorkspace {
+                    workspace_host_root: cur,
+                    workdir_guest,
+                    extra_binds,
+                    extra_env: wt_env,
+                    extra_deny_paths,
+                });
+            }
+        }
+        match cur.parent() {
+            Some(parent) if parent != cur => cur = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+
+    Ok(ResolvedWorkspace {
+        workspace_host_root: workdir.to_path_buf(),
+        workdir_guest: "/workspace".to_string(),
+        extra_binds: Vec::new(),
+        extra_env: BTreeMap::new(),
+        extra_deny_paths: Vec::new(),
+    })
+}
+
+/// Resolved multi-mount bind table, environment additions, and auto-deny paths.
+///
+/// Built deterministically by [`resolve_sandbox_mounts`] before plan compilation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedMounts {
+    /// Merged host bind mounts sorted by guest destination path.
+    pub host_binds: Vec<HostBindMount>,
+    /// Extra environment variables (git worktree paths, `GSHELL_SANDBOX_DOT`).
+    pub extra_env: BTreeMap<String, String>,
+    /// Additional masked guest paths (such as `.git/hooks` and `.git-common/hooks`).
+    pub extra_deny_paths: Vec<String>,
+    /// Initial guest working directory (`/workspace` when mounted, else `/sandbox`).
+    pub workdir_guest: String,
+}
+
+/// Pre-seeds an unlocked sandbox-local keyring at `<host_dot>/xdg-data/keyrings/`.
+///
+/// Mirrors OpenShell's headless keyring setup so Secret Service clients persist
+/// OAuth logins without GTK prompt failures or host keyring exposure.
+pub(crate) fn preseed_agent_keyring(host_dot: &Path) -> Result<(), String> {
+    let keyrings_dir = host_dot.join("xdg-data").join("keyrings");
+    fs::create_dir_all(&keyrings_dir).map_err(|e| {
+        format!(
+            "failed to create keyring dir {}: {e}",
+            keyrings_dir.display()
+        )
+    })?;
+    let _ = fs::set_permissions(&keyrings_dir, fs::Permissions::from_mode(0o700));
+    let login_keyring = keyrings_dir.join("login.keyring");
+    if login_keyring.exists() {
+        return Ok(());
+    }
+    let default_file = keyrings_dir.join("default");
+    fs::write(&default_file, b"login").map_err(|e| {
+        format!(
+            "failed to write keyring default {}: {e}",
+            default_file.display()
+        )
+    })?;
+    fs::set_permissions(&default_file, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        format!(
+            "failed to chmod keyring default {}: {e}",
+            default_file.display()
+        )
+    })?;
+    fs::write(
+        &login_keyring,
+        b"[keyring]\ndisplay-name=login\nctime=0\nmtime=0\nlock-on-idle=false\nlock-after=false\n",
+    )
+    .map_err(|e| format!("failed to write {}: {e}", login_keyring.display()))?;
+    fs::set_permissions(&login_keyring, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("failed to chmod {}: {e}", login_keyring.display()))?;
+    Ok(())
+}
+
+/// Returns `true` when an environment variable name looks like a credential or secret.
+fn is_secret_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    [
+        "TOKEN",
+        "SECRET",
+        "API_KEY",
+        "PASSWORD",
+        "CREDENTIAL",
+        "PRIVATE_KEY",
+    ]
+    .iter()
+    .any(|needle| upper.contains(needle))
+}
+
+/// Builds ephemeral `.claude.json` seed bytes, injecting enabled MCP servers when active.
+///
+/// Preserves all existing host login state and MCP servers. If an existing host
+/// file fails JSON parsing, logs a warning and returns the original bytes untouched.
+pub(crate) fn build_claude_seed_json(
+    host_claude_json: Option<&Path>,
+    safe_fetch_cmd: Option<&str>,
+    gateway_cmd: Option<&str>,
+    gateway_servers: &[String],
+) -> Result<Option<Vec<u8>>, String> {
+    let raw_bytes = match host_claude_json {
+        Some(path) if fs::metadata(path).map(|m| m.is_file()).unwrap_or(false) => Some(
+            fs::read(path)
+                .map_err(|e| format!("failed to read host claude seed {}: {e}", path.display()))?,
+        ),
+        _ => None,
+    };
+
+    let inject_gateway = gateway_cmd.is_some() && !gateway_servers.is_empty();
+    if safe_fetch_cmd.is_none() && !inject_gateway {
+        return Ok(raw_bytes);
+    }
+
+    let mut doc: serde_json::Value = match raw_bytes {
+        Some(ref bytes) => match serde_json::from_slice(bytes) {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "host .claude.json is not valid JSON; copying unmodified without MCP seed injection"
+                );
+                return Ok(raw_bytes);
+            }
+        },
+        None => json!({}),
+    };
+
+    if let Some(root_obj) = doc.as_object_mut() {
+        let servers_entry = root_obj
+            .entry("mcpServers".to_string())
+            .or_insert_with(|| json!({}));
+        if !servers_entry.is_object() {
+            tracing::warn!("host .claude.json mcpServers is not a JSON object; leaving unmodified");
+            return Ok(raw_bytes);
+        }
+        if let Some(servers_obj) = servers_entry.as_object_mut() {
+            if let Some(cmd) = safe_fetch_cmd {
+                servers_obj.insert(
+                    "penguintech-safe-fetch".to_string(),
+                    json!({
+                        "type": "stdio",
+                        "command": cmd,
+                        "args": ["--mcp-stdio"]
+                    }),
+                );
+            }
+            if let Some(cmd) = gateway_cmd {
+                for name in gateway_servers {
+                    servers_obj.insert(
+                        name.clone(),
+                        json!({
+                            "type": "stdio",
+                            "command": cmd,
+                            "args": ["--mcp-stdio", "--server", name]
+                        }),
+                    );
+                }
+            }
+        }
+        let encoded = serde_json::to_vec_pretty(&doc)
+            .map_err(|e| format!("failed serializing Claude seed JSON: {e}"))?;
+        Ok(Some(encoded))
+    } else {
+        Ok(raw_bytes)
+    }
+}
+
+/// Redacts secret-looking `KEY=VALUE` entries in compiled OCI JSON for `--dry-run` output.
+pub(crate) fn redact_oci_env_for_dry_run(oci: &mut serde_json::Value) {
+    let Some(env_arr) = oci
+        .get_mut("process")
+        .and_then(|p| p.get_mut("env"))
+        .and_then(|e| e.as_array_mut())
+    else {
+        return;
+    };
+    for entry in env_arr.iter_mut() {
+        let Some(raw) = entry.as_str() else {
+            continue;
+        };
+        let Some((key, _)) = raw.split_once('=') else {
+            continue;
+        };
+        if is_secret_env_key(key) {
+            *entry = serde_json::Value::String(format!("{key}=[REDACTED]"));
+        }
+    }
+}
+
+/// Resolves workdir, policy mounts, agent dot-dir, and CLI `--mount` overrides.
+///
+/// Applies precedence `workdir < policy.filesystem_policy.mounts < --agent-dot < --mount`,
+/// honors `include_workdir` and `optional`, auto-creates missing `--agent-dot` dirs
+/// with `0700` permissions on real runs, and masks git hooks when enabled.
+#[cfg(test)]
+pub fn resolve_sandbox_mounts(
+    policy: &PolicyManifest,
+    opts: &RunOptions,
+    workdir: &Path,
+) -> Result<ResolvedMounts, String> {
+    let host_home = env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    resolve_sandbox_mounts_with_home(
+        policy,
+        opts,
+        workdir,
+        EffectiveRootfsMode::Image,
+        host_home.as_deref(),
+    )
+}
+
+/// Returns `true` when `guest` equals any entry in `denies` or lies beneath it.
+fn path_is_denied(guest: &str, denies: &[String]) -> bool {
+    denies.iter().any(|deny| {
+        guest == deny
+            || (deny == "/" && guest.starts_with('/'))
+            || guest
+                .strip_prefix(deny.as_str())
+                .map(|rest| rest.starts_with('/'))
+                .unwrap_or(false)
+    })
+}
+
+/// Returns `true` when `path` equals `prefix` or lies beneath it on a path boundary.
+fn path_str_same_or_child(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || (prefix == "/" && path.starts_with('/'))
+        || path
+            .strip_prefix(prefix)
+            .map(|rest| rest.starts_with('/'))
+            .unwrap_or(false)
+}
+
+/// Checks whether a canonical workspace root is safe to mirror at its host path.
+fn can_mirror_workspace_root(
+    workspace_root: &Path,
+    host_home: Option<&Path>,
+    policy_denies: &[String],
+    existing_ro_binds: &[HostBindMount],
+) -> bool {
+    let Some(raw) = workspace_root.to_str() else {
+        return false;
+    };
+    if !is_normalized_absolute_path(raw) || raw == "/" {
+        return false;
+    }
+    const RESERVED_PREFIXES: &[&str] = &[
+        "/workspace",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/lib32",
+        "/libx32",
+        "/etc",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/run",
+        "/sandbox",
+        "/root",
+        "/opt",
+    ];
+    if RESERVED_PREFIXES
+        .iter()
+        .any(|p| path_str_same_or_child(raw, p) || path_str_same_or_child(p, raw))
+    {
+        return false;
+    }
+    const TOP_LEVEL_CONTAINER_DIRS: &[&str] = &["/tmp", "/var", "/var/tmp", "/home", "/mnt"];
+    if TOP_LEVEL_CONTAINER_DIRS.contains(&raw) {
+        return false;
+    }
+    if let Some(home) = host_home {
+        let canon_home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+        if workspace_root == home || workspace_root == canon_home {
+            return false;
+        }
+    }
+    if path_is_denied(raw, policy_denies) {
+        return false;
+    }
+    if existing_ro_binds.iter().any(|b| {
+        path_str_same_or_child(raw, &b.guest_path) || path_str_same_or_child(&b.guest_path, raw)
+    }) {
+        return false;
+    }
+    true
+}
+
+/// Resolves mounts with an explicit optional `host_home` (safe for parallel unit tests).
+#[cfg(test)]
+pub(crate) fn resolve_sandbox_mounts_with_home(
+    policy: &PolicyManifest,
+    opts: &RunOptions,
+    workdir: &Path,
+    mode: EffectiveRootfsMode,
+    host_home: Option<&Path>,
+) -> Result<ResolvedMounts, String> {
+    resolve_sandbox_mounts_full(policy, opts, workdir, mode, host_home, &[])
+}
+
+/// Resolves mounts with explicit `host_home` and pre-planned read-only host binds.
+///
+/// Auto-mounts existing `<host_home>/.agents` read-only at `/root/.agents`,
+/// `/sandbox/.agents`, and `<host_home>/.agents` (unless denied or overridden).
+/// When `opts.mirror_workdir` is true and safe, also mirrors `/workspace` at the
+/// workspace root's canonical host path so IDE launchers and agents see identical paths.
+pub(crate) fn resolve_sandbox_mounts_full(
+    policy: &PolicyManifest,
+    opts: &RunOptions,
+    workdir: &Path,
+    mode: EffectiveRootfsMode,
+    host_home: Option<&Path>,
+    host_ro_binds: &[HostBindMount],
+) -> Result<ResolvedMounts, String> {
+    let mut bind_map: BTreeMap<String, HostBindMount> = BTreeMap::new();
+    let mut extra_env: BTreeMap<String, String> = BTreeMap::new();
+    let mut extra_deny_paths: Vec<String> = Vec::new();
+    let mut effective_agent_dot = opts.agent_dot.clone();
+    let mut workdir_guest_override: Option<String> = None;
+
+    if let Some(agent) = opts.agent {
+        extra_deny_paths.extend(agent.other_agents_legacy_deny_paths());
+        if mode == EffectiveRootfsMode::Image {
+            let agent_stage_dir = opts.agents_dir.join(agent.as_str());
+            let bundled_in_rootfs = agent.is_bundled_in(&opts.rootfs);
+            if opts.dry_run {
+                if agent_stage_dir.exists() || !bundled_in_rootfs {
+                    let host_path = if agent_stage_dir.exists() {
+                        fs::canonicalize(&agent_stage_dir).unwrap_or(agent_stage_dir)
+                    } else {
+                        agent_stage_dir
+                    };
+                    bind_map.insert(
+                        GUEST_AGENT_MOUNT_DIR.to_string(),
+                        HostBindMount {
+                            host_path,
+                            guest_path: GUEST_AGENT_MOUNT_DIR.to_string(),
+                            read_only: true,
+                        },
+                    );
+                }
+            } else if agent.is_staged_in(&opts.agents_dir) {
+                let host_path = fs::canonicalize(&agent_stage_dir).unwrap_or(agent_stage_dir);
+                bind_map.insert(
+                    GUEST_AGENT_MOUNT_DIR.to_string(),
+                    HostBindMount {
+                        host_path,
+                        guest_path: GUEST_AGENT_MOUNT_DIR.to_string(),
+                        read_only: true,
+                    },
+                );
+            } else if bundled_in_rootfs {
+                tracing::debug!(
+                    agent = agent.as_str(),
+                    rootfs = %opts.rootfs.display(),
+                    "using bundled agent binary inside singular rootfs"
+                );
+            } else {
+                return Err(format!(
+                    "agent '{}' is not installed in rootfs ({}) or staged at {}; run 'gshell rootfs build' or 'scripts/setup-gshell.sh'",
+                    agent.as_str(),
+                    opts.rootfs
+                        .join("usr/local/bin")
+                        .join(agent.binary_name())
+                        .display(),
+                    agent_stage_dir.display()
+                ));
+            }
+        }
+        if effective_agent_dot.is_none() {
+            effective_agent_dot = Some(parse_agent_dot_spec(agent.default_dot_rel())?);
+        }
+    }
+
+    if policy.filesystem_policy.include_workdir {
+        let ws = resolve_workspace_git(
+            workdir,
+            host_home,
+            policy.filesystem_policy.protect_git_hooks,
+        )?;
+        let ws_host_root = ws.workspace_host_root.clone();
+        bind_map.insert(
+            "/workspace".to_string(),
+            HostBindMount {
+                host_path: ws.workspace_host_root,
+                guest_path: "/workspace".to_string(),
+                read_only: false,
+            },
+        );
+        for m in ws.extra_binds {
+            bind_map.insert(m.guest_path.clone(), m);
+        }
+        let mut ws_extra_env = ws.extra_env;
+        let mut ws_extra_deny = ws.extra_deny_paths;
+        let mut ws_workdir_guest = ws.workdir_guest;
+        if opts.mirror_workdir
+            && can_mirror_workspace_root(
+                &ws_host_root,
+                host_home,
+                &policy.filesystem_policy.deny,
+                host_ro_binds,
+            )
+        {
+            let mirror_root = ws_host_root.to_string_lossy().into_owned();
+            bind_map.insert(
+                mirror_root.clone(),
+                HostBindMount {
+                    host_path: ws_host_root,
+                    guest_path: mirror_root.clone(),
+                    read_only: false,
+                },
+            );
+            ws_workdir_guest = if let Some(rel) = ws_workdir_guest.strip_prefix("/workspace/") {
+                format!("{mirror_root}/{rel}")
+            } else {
+                mirror_root.clone()
+            };
+            if ws_extra_env.get("GIT_WORK_TREE").map(String::as_str) == Some("/workspace") {
+                ws_extra_env.insert("GIT_WORK_TREE".to_string(), mirror_root.clone());
+            }
+            if policy.filesystem_policy.protect_git_hooks {
+                if let Some(hooks_bind) = bind_map.get("/workspace/.git/hooks").cloned() {
+                    let mirror_hooks = format!("{mirror_root}/.git/hooks");
+                    bind_map.insert(
+                        mirror_hooks.clone(),
+                        HostBindMount {
+                            host_path: hooks_bind.host_path,
+                            guest_path: mirror_hooks,
+                            read_only: true,
+                        },
+                    );
+                } else if ws_extra_deny.iter().any(|p| p == "/workspace/.git/hooks") {
+                    ws_extra_deny.push(format!("{mirror_root}/.git/hooks"));
+                }
+            }
+        }
+        extra_env.extend(ws_extra_env);
+        extra_deny_paths.extend(ws_extra_deny);
+        workdir_guest_override = Some(ws_workdir_guest);
+    }
+
+    for pm in &policy.filesystem_policy.mounts {
+        let raw_host = expand_tilde_path(&pm.host)?;
+        if !opts.dry_run && !raw_host.exists() {
+            if pm.optional {
+                tracing::warn!(
+                    host = %raw_host.display(),
+                    guest = %pm.guest,
+                    "skipping missing optional policy mount"
+                );
+                continue;
+            }
+            return Err(format!(
+                "required policy mount host path does not exist: {}",
+                raw_host.display()
+            ));
+        }
+        let host_path = if raw_host.exists() {
+            fs::canonicalize(&raw_host).unwrap_or(raw_host)
+        } else {
+            raw_host
+        };
+        bind_map.insert(
+            pm.guest.clone(),
+            HostBindMount {
+                host_path,
+                guest_path: pm.guest.clone(),
+                read_only: pm.read_only,
+            },
+        );
+    }
+
+    if let Some((host_dot, guest_dot)) = &effective_agent_dot {
+        if !opts.dry_run && !host_dot.exists() {
+            fs::create_dir_all(host_dot).map_err(|e| {
+                format!(
+                    "failed to create --agent-dot directory {}: {e}",
+                    host_dot.display()
+                )
+            })?;
+            let _ = fs::set_permissions(host_dot, fs::Permissions::from_mode(0o700));
+        }
+        let resolved_dot = if host_dot.exists() {
+            fs::canonicalize(host_dot).unwrap_or_else(|_| host_dot.clone())
+        } else {
+            host_dot.clone()
+        };
+        if !opts.dry_run && opts.agent != Some(AgentKind::Opencode) {
+            if let Err(err) = preseed_agent_keyring(host_dot) {
+                tracing::warn!(
+                    dot = %host_dot.display(),
+                    error = %err,
+                    "skipping sandbox keyring pre-seed"
+                );
+            }
+        }
+        bind_map.insert(
+            guest_dot.clone(),
+            HostBindMount {
+                host_path: resolved_dot.clone(),
+                guest_path: guest_dot.clone(),
+                read_only: false,
+            },
+        );
+        if opts.agent == Some(AgentKind::Agy) {
+            let mirror = host_dot.to_string_lossy().into_owned();
+            if is_normalized_absolute_path(&mirror)
+                && mirror != *guest_dot
+                && (mode == EffectiveRootfsMode::Host || !policy.filesystem_policy.read_only_root)
+                && !path_is_denied(&mirror, &policy.filesystem_policy.deny)
+            {
+                bind_map.entry(mirror.clone()).or_insert(HostBindMount {
+                    host_path: resolved_dot,
+                    guest_path: mirror,
+                    read_only: false,
+                });
+            }
+        }
+        extra_env.insert("GSHELL_SANDBOX_DOT".to_string(), guest_dot.clone());
+    }
+
+    if opts.agent == Some(AgentKind::Opencode) {
+        if let Some(home) = env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            let oc_data = home.join(".local/share/opencode");
+            if !opts.dry_run && !oc_data.exists() {
+                if let Err(err) = fs::create_dir_all(&oc_data) {
+                    tracing::warn!(
+                        path = %oc_data.display(),
+                        error = %err,
+                        "failed to create opencode data dir"
+                    );
+                } else {
+                    let _ = fs::set_permissions(&oc_data, fs::Permissions::from_mode(0o700));
+                }
+            }
+            let resolved_oc = if oc_data.exists() {
+                fs::canonicalize(&oc_data).unwrap_or(oc_data)
+            } else {
+                oc_data
+            };
+            bind_map
+                .entry("/root/.local/share/opencode".to_string())
+                .or_insert(HostBindMount {
+                    host_path: resolved_oc,
+                    guest_path: "/root/.local/share/opencode".to_string(),
+                    read_only: false,
+                });
+        }
+    }
+
+    if opts.agent.is_some() {
+        if let Some(home) = host_home {
+            let agents_dir = home.join(".agents");
+            if agents_dir.is_dir() {
+                let resolved_agents =
+                    fs::canonicalize(&agents_dir).unwrap_or_else(|_| agents_dir.clone());
+                let mut targets = vec!["/root/.agents".to_string(), "/sandbox/.agents".to_string()];
+                let mirror = agents_dir.to_string_lossy().into_owned();
+                if is_normalized_absolute_path(&mirror)
+                    && (mode == EffectiveRootfsMode::Host
+                        || !policy.filesystem_policy.read_only_root)
+                    && !targets.contains(&mirror)
+                {
+                    targets.push(mirror);
+                }
+                for dest in targets {
+                    if !path_is_denied(&dest, &policy.filesystem_policy.deny) {
+                        bind_map.entry(dest.clone()).or_insert(HostBindMount {
+                            host_path: resolved_agents.clone(),
+                            guest_path: dest,
+                            read_only: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    for m in &opts.mounts {
+        if !opts.dry_run && !m.host_path.exists() {
+            return Err(format!(
+                "--mount host path does not exist: {}",
+                m.host_path.display()
+            ));
+        }
+        let resolved_host = if m.host_path.exists() {
+            fs::canonicalize(&m.host_path).unwrap_or_else(|_| m.host_path.clone())
+        } else {
+            m.host_path.clone()
+        };
+        bind_map.insert(
+            m.guest_path.clone(),
+            HostBindMount {
+                host_path: resolved_host,
+                guest_path: m.guest_path.clone(),
+                read_only: m.read_only,
+            },
+        );
+    }
+
+    let workdir_guest = if bind_map.contains_key("/workspace") {
+        workdir_guest_override.unwrap_or_else(|| "/workspace".to_string())
+    } else {
+        "/sandbox".to_string()
+    };
+
+    Ok(ResolvedMounts {
+        host_binds: bind_map.into_values().collect(),
+        extra_env,
+        extra_deny_paths,
+        workdir_guest,
+    })
+}
+
+/// Resolves the host runtime binary (`runsc` or `sentrydarwin`) path when installed.
+fn find_runtime_binary(name: &str) -> Option<PathBuf> {
+    let companion = find_companion_binary(name);
+    if companion.is_file() {
+        Some(companion)
+    } else {
+        find_executable_on_path(name)
+    }
+}
+
+/// Collects all unique binary basenames referenced in `policy` allowlists.
+fn collect_policy_binary_names(policy: &PolicyManifest) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for rule in policy.network_policies.values() {
+        for b in &rule.binaries {
+            if let Some(name) = Path::new(&b.path).file_name().and_then(|n| n.to_str()) {
+                if !name.is_empty() {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+    }
+    for rule in policy.credentials.values() {
+        for b in &rule.binaries {
+            if let Some(name) = Path::new(&b.path).file_name().and_then(|n| n.to_str()) {
+                if !name.is_empty() {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Resolves the host `gshell-guest` binary path when present.
+fn find_guest_shim_binary() -> Option<PathBuf> {
+    let companion = find_companion_binary("gshell-guest");
+    let found = if companion.is_file() {
+        Some(companion)
+    } else {
+        find_executable_on_path("gshell-guest")
+    };
+    found.map(|p| fs::canonicalize(&p).unwrap_or(p))
+}
+
+/// Executes `gshell run`, supporting `--standalone`, `--dry-run`, host-proxied
+/// zero-overlay Linux `runsc`, unpacked Linux image mode, and macOS `sentrydarwin`.
+///
+/// Compiles the platform plan, updates `gshelld` PID tracking, records boot
+/// latency telemetry, and always cleans up bundle directories and registrations.
+pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32, String> {
+    let start_instant = Instant::now();
+    let debug_enabled = opts.debug || gshell_core::telemetry::env_debug_enabled();
+    if debug_enabled {
+        telemetry.set_stderr_min_severity(gshell_core::telemetry::SEVERITY_DEBUG);
+    }
+    let workdir = fs::canonicalize(&opts.workdir).unwrap_or_else(|_| opts.workdir.clone());
+    let effective_overlays = resolve_effective_overlays(
+        &opts.policy_path,
+        LayerKind::Policy,
+        &opts.policy_overlays,
+        opts.no_overlays,
+    )?;
+    let policy = PolicyManifest::load_with_overlays(&opts.policy_path, &effective_overlays)
+        .map_err(|e| format!("failed to load policy {}: {e}", opts.policy_path.display()))?;
+    if let Err(errs) = policy.validate() {
+        return Err(format!(
+            "policy validation failed for {}: {}",
+            opts.policy_path.display(),
+            errs.join("; ")
+        ));
+    }
+    let mut effective_policy = match opts.agent {
+        Some(a) => policy.scoped_for_agent(a),
+        None => policy,
+    };
+
+    let flags = FeatureFlags::load();
+    let effective_mode = resolve_rootfs_mode(
+        &effective_policy.gvisor.rootfs_mode,
+        opts.rootfs_mode.as_deref(),
+        opts.rootfs_explicit,
+        &flags,
+        env::consts::OS,
+    )?;
+    let host_home_dir = env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    let host_plan_opt: Option<HostRootfsPlan> = if effective_mode == EffectiveRootfsMode::Host {
+        let policy_bin_names = collect_policy_binary_names(&effective_policy);
+        let host_plan = plan_host_rootfs(
+            env::var_os("PATH").as_deref(),
+            host_home_dir.as_deref(),
+            opts.agent,
+            &policy_bin_names,
+        )?;
+        effective_policy.apply_binary_aliases(&host_plan.binary_aliases, opts.agent);
+        Some(host_plan)
+    } else {
+        None
+    };
+    let extra_binary_aliases = host_plan_opt
+        .as_ref()
+        .map(|p| p.binary_aliases.clone())
+        .unwrap_or_default();
+
+    let socket_path = default_control_socket_path();
+    let host_mcp_bin = find_host_safe_fetch_mcp();
+    let host_mcp_http_bridge = find_host_mcp_http_bridge();
+    let enabled_mcp_servers = effective_policy.enabled_mcp_servers();
+    let gateway_active = flags.mcp_gateway_enabled() && !enabled_mcp_servers.is_empty();
+    let gateway_server_names: Vec<String> = if gateway_active {
+        enabled_mcp_servers.keys().cloned().collect()
+    } else {
+        Vec::new()
+    };
+    let mut session = if opts.dry_run {
+        let dry_bundle_dir = env::temp_dir().join("gshell-bundle-gs-dryrun000000");
+        ActiveSession {
+            sandbox_id: "gs-dryrun000000".to_string(),
+            egress_uds: if cfg!(target_os = "macos") {
+                None
+            } else {
+                Some(dry_bundle_dir.join("egress.sock"))
+            },
+            egress_tcp: if cfg!(target_os = "macos") {
+                Some("127.0.0.1:0".parse().expect("valid loopback addr"))
+            } else {
+                None
+            },
+            mcp_uds: if !cfg!(target_os = "macos") && host_mcp_bin.is_some() {
+                Some(dry_bundle_dir.join("mcp.sock"))
+            } else {
+                None
+            },
+            mcp_tcp: if cfg!(target_os = "macos") && host_mcp_bin.is_some() {
+                Some("127.0.0.1:0".parse().expect("valid loopback addr"))
+            } else {
+                None
+            },
+            mcp_gateway_uds: if !cfg!(target_os = "macos") && gateway_active {
+                Some(dry_bundle_dir.join("mcp-gateway.sock"))
+            } else {
+                None
+            },
+            mcp_gateway_tcp: if cfg!(target_os = "macos") && gateway_active {
+                Some("127.0.0.1:0".parse().expect("valid loopback addr"))
+            } else {
+                None
+            },
+            git_sign_uds: if !cfg!(target_os = "macos") && flags.git_sign_enabled() {
+                Some(dry_bundle_dir.join("git-sign.sock"))
+            } else {
+                None
+            },
+            git_sign_tcp: if cfg!(target_os = "macos") && flags.git_sign_enabled() {
+                Some("127.0.0.1:0".parse().expect("valid loopback addr"))
+            } else {
+                None
+            },
+            hmac_secret: "0".repeat(64),
+            socket_path,
+            standalone_proxy: None,
+            standalone_mcp_bridge: None,
+            standalone_mcp_gateway: None,
+            standalone_git_sign: None,
+            standalone_dir: None,
+            deregistered: true,
+        }
+    } else if opts.standalone {
+        start_standalone_session(
+            &effective_policy,
+            &flags,
+            &socket_path,
+            &enabled_mcp_servers,
+            host_mcp_http_bridge.as_deref(),
+        )?
+    } else {
+        start_daemon_session(
+            &opts,
+            &workdir,
+            &socket_path,
+            &effective_overlays,
+            &extra_binary_aliases,
+        )?
+    };
+
+    let mut resolved = resolve_sandbox_mounts_full(
+        &effective_policy,
+        &opts,
+        &workdir,
+        effective_mode,
+        host_home_dir.as_deref(),
+        host_plan_opt
+            .as_ref()
+            .map(|p| p.binds.as_slice())
+            .unwrap_or(&[]),
+    )?;
+
+    for (k, v) in &opts.extra_env {
+        resolved.extra_env.insert(k.clone(), v.clone());
+    }
+    if debug_enabled && !resolved.extra_env.contains_key("GSHELL_DEBUG") {
+        resolved
+            .extra_env
+            .insert("GSHELL_DEBUG".to_string(), "1".to_string());
+    }
+    if let Some(agent) = opts.agent {
+        let cmd_matches_agent = opts
+            .command
+            .first()
+            .and_then(|c| Path::new(c).file_name())
+            .and_then(|n| n.to_str())
+            == Some(agent.binary_name());
+        if agent != AgentKind::Opencode
+            && cmd_matches_agent
+            && !resolved.extra_env.contains_key("GSHELL_ENABLE_KEYRING")
+            && !effective_policy
+                .env
+                .set
+                .contains_key("GSHELL_ENABLE_KEYRING")
+        {
+            resolved
+                .extra_env
+                .insert("GSHELL_ENABLE_KEYRING".to_string(), "1".to_string());
+        }
+    }
+    if flags.git_sign_enabled() && opts.agent.is_some() {
+        let gs_cfg = discover_host_git_sign_config();
+        if gs_cfg.format == GitSignFormat::Ssh && gs_cfg.signing_key.is_some() {
+            resolved
+                .extra_env
+                .insert("GSHELL_GIT_SIGN_FORMAT".to_string(), "ssh".to_string());
+        }
+    }
+
+    if let Some(ref host_plan) = host_plan_opt {
+        let mut merged_binds: BTreeMap<String, HostBindMount> = BTreeMap::new();
+        for bind in &host_plan.binds {
+            merged_binds.insert(bind.guest_path.clone(), bind.clone());
+        }
+        // Policy, agent-dot, and explicit CLI mounts take precedence on path collision.
+        for bind in resolved.host_binds {
+            merged_binds.insert(bind.guest_path.clone(), bind);
+        }
+        let mut path_dirs = host_plan.guest_path_dirs.clone();
+        if let Some(raw_path) = env::var_os("PATH") {
+            let mut extra_ro_dirs: Vec<String> = Vec::new();
+            for dir in std::env::split_paths(&raw_path) {
+                let dir_str = dir.to_string_lossy().into_owned();
+                if dir.is_absolute()
+                    && !path_dirs.iter().any(|d| d == &dir_str)
+                    && !extra_ro_dirs.iter().any(|d| d == &dir_str)
+                    && merged_binds
+                        .values()
+                        .any(|b| b.read_only && dir.starts_with(Path::new(&b.guest_path)))
+                {
+                    extra_ro_dirs.push(dir_str);
+                }
+            }
+            if !extra_ro_dirs.is_empty() {
+                let insert_at = path_dirs
+                    .iter()
+                    .position(|d| {
+                        matches!(
+                            d.as_str(),
+                            "/usr/local/sbin"
+                                | "/usr/local/bin"
+                                | "/usr/sbin"
+                                | "/usr/bin"
+                                | "/sbin"
+                                | "/bin"
+                        )
+                    })
+                    .unwrap_or(path_dirs.len());
+                path_dirs.splice(insert_at..insert_at, extra_ro_dirs);
+            }
+        }
+        if let Some(ref mcp_bin) = host_mcp_bin {
+            merged_binds
+                .entry("/opt/gshell-bin/gshell-safe-fetch-mcp".to_string())
+                .or_insert(HostBindMount {
+                    host_path: mcp_bin.clone(),
+                    guest_path: "/opt/gshell-bin/gshell-safe-fetch-mcp".to_string(),
+                    read_only: true,
+                });
+        }
+        if let Some(ref gw_bin) = host_mcp_http_bridge {
+            merged_binds
+                .entry("/opt/gshell-bin/gshell-mcp-bridge".to_string())
+                .or_insert(HostBindMount {
+                    host_path: gw_bin.clone(),
+                    guest_path: "/opt/gshell-bin/gshell-mcp-bridge".to_string(),
+                    read_only: true,
+                });
+        }
+        if host_mcp_bin.is_some() || host_mcp_http_bridge.is_some() {
+            if path_dirs.is_empty() {
+                for std_dir in [
+                    "/usr/local/sbin",
+                    "/usr/local/bin",
+                    "/usr/sbin",
+                    "/usr/bin",
+                    "/sbin",
+                    "/bin",
+                ] {
+                    path_dirs.push(std_dir.to_string());
+                }
+            }
+            if !path_dirs.iter().any(|d| d == "/opt/gshell-bin") {
+                path_dirs.push("/opt/gshell-bin".to_string());
+            }
+        }
+        resolved.host_binds = merged_binds.into_values().collect();
+        resolved
+            .extra_deny_paths
+            .extend(host_plan.extra_deny_paths.iter().cloned());
+        resolved.extra_deny_paths.sort();
+        resolved.extra_deny_paths.dedup();
+        if !path_dirs.is_empty() {
+            resolved
+                .extra_env
+                .insert("PATH".to_string(), path_dirs.join(":"));
+        }
+    }
+
+    let bundle_dir = env::temp_dir().join(format!("gshell-bundle-{}", session.sandbox_id));
+    let bundle_dir = if !opts.dry_run {
+        fs::create_dir_all(&bundle_dir)
+            .map_err(|e| format!("failed to create bundle dir {}: {e}", bundle_dir.display()))?;
+        let _ = fs::set_permissions(&bundle_dir, fs::Permissions::from_mode(0o700));
+        fs::canonicalize(&bundle_dir).unwrap_or(bundle_dir)
+    } else {
+        bundle_dir
+    };
+
+    let host_rootfs_mode = effective_mode == EffectiveRootfsMode::Host;
+    if opts.agent == Some(AgentKind::Claude) {
+        let host_claude_json = host_home_dir
+            .as_ref()
+            .map(|h| h.join(".claude.json"))
+            .filter(|p| fs::metadata(p).map(|m| m.is_file()).unwrap_or(false));
+        let guest_shim_cmd: Option<&str> = if host_rootfs_mode {
+            Some("/run/gshell/gshell-guest")
+        } else if opts.rootfs.join("usr/local/bin/gshell-guest").exists() {
+            Some("/usr/local/bin/gshell-guest")
+        } else {
+            None
+        };
+        let safe_fetch_cmd: Option<&str> = if !cfg!(target_os = "macos")
+            && (session.mcp_uds.is_some() || session.mcp_tcp.is_some())
+        {
+            guest_shim_cmd
+        } else {
+            None
+        };
+        let gateway_cmd: Option<&str> = if !cfg!(target_os = "macos")
+            && (session.mcp_gateway_uds.is_some() || session.mcp_gateway_tcp.is_some())
+            && !gateway_server_names.is_empty()
+        {
+            guest_shim_cmd
+        } else {
+            None
+        };
+        if host_claude_json.is_some() || safe_fetch_cmd.is_some() || gateway_cmd.is_some() {
+            let seed_path = bundle_dir.join(".gshell-seed-claude.json");
+            let (guest_path, read_only, mode) = if cfg!(target_os = "macos") {
+                ("/root/.claude.json", false, 0o600)
+            } else {
+                ("/run/gshell/claude.json.seed", true, 0o444)
+            };
+            if !resolved
+                .host_binds
+                .iter()
+                .any(|b| b.guest_path == guest_path)
+            {
+                let mut seed_ok = true;
+                if !opts.dry_run {
+                    match build_claude_seed_json(
+                        host_claude_json.as_deref(),
+                        safe_fetch_cmd,
+                        gateway_cmd,
+                        &gateway_server_names,
+                    ) {
+                        Ok(Some(bytes)) => match fs::write(&seed_path, bytes) {
+                            Ok(()) => {
+                                let _ = fs::set_permissions(
+                                    &seed_path,
+                                    fs::Permissions::from_mode(mode),
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    dest = %seed_path.display(),
+                                    error = %err,
+                                    "failed to write .claude.json seed"
+                                );
+                                seed_ok = false;
+                            }
+                        },
+                        Ok(None) => {
+                            seed_ok = false;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to build .claude.json seed"
+                            );
+                            seed_ok = false;
+                        }
+                    }
+                }
+                if seed_ok {
+                    resolved.host_binds.push(HostBindMount {
+                        host_path: seed_path,
+                        guest_path: guest_path.to_string(),
+                        read_only,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(ref home) = host_home_dir {
+        if opts.agent.is_some() {
+            let host_gitconfig = home.join(".gitconfig");
+            if fs::metadata(&host_gitconfig)
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+            {
+                let seed_path = bundle_dir.join(".gshell-seed-gitconfig");
+                let guest_path = if cfg!(target_os = "macos") {
+                    "/root/.gitconfig"
+                } else {
+                    "/run/gshell/gitconfig.seed"
+                };
+                if !resolved
+                    .host_binds
+                    .iter()
+                    .any(|b| b.guest_path == guest_path)
+                {
+                    let mut seed_ok = true;
+                    if !opts.dry_run {
+                        match fs::copy(&host_gitconfig, &seed_path) {
+                            Ok(_) => {
+                                let _ = fs::set_permissions(
+                                    &seed_path,
+                                    fs::Permissions::from_mode(0o444),
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    src = %host_gitconfig.display(),
+                                    error = %err,
+                                    "failed to copy host .gitconfig seed"
+                                );
+                                seed_ok = false;
+                            }
+                        }
+                    }
+                    if seed_ok {
+                        resolved.host_binds.push(HostBindMount {
+                            host_path: seed_path,
+                            guest_path: guest_path.to_string(),
+                            read_only: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let runtime_bin_name = if cfg!(target_os = "macos") {
+        "sentrydarwin"
+    } else {
+        "runsc"
+    };
+    let runtime_bin_dir = find_runtime_binary(runtime_bin_name).and_then(|p| {
+        fs::canonicalize(&p)
+            .unwrap_or(p)
+            .parent()
+            .map(Path::to_path_buf)
+    });
+    let systemd_bus_path =
+        if cfg!(target_os = "linux") && find_executable_on_path("systemd-run").is_some() {
+            env::var_os("XDG_RUNTIME_DIR")
+                .map(|d| PathBuf::from(d).join("bus"))
+                .filter(|p| p.exists())
+        } else {
+            None
+        };
+
+    let rootfs_dir = if host_rootfs_mode {
+        bundle_dir.join("rootfs")
+    } else if !opts.dry_run && opts.rootfs.exists() {
+        fs::canonicalize(&opts.rootfs).unwrap_or_else(|_| opts.rootfs.clone())
+    } else {
+        opts.rootfs.clone()
+    };
+
+    let guest_shim_host = if host_rootfs_mode {
+        match find_guest_shim_binary() {
+            Some(p) => Some(p),
+            None if opts.dry_run => None,
+            None => {
+                session.cleanup();
+                return Err(
+                    "required companion binary 'gshell-guest' not found beside gshell or on PATH; run scripts/setup-gshell.sh"
+                        .to_string(),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref host_plan) = host_plan_opt {
+        if !opts.dry_run {
+            if let Err(err) =
+                materialize_host_skeleton(&rootfs_dir, host_plan, &resolved.host_binds)
+            {
+                session.cleanup();
+                let _ = fs::remove_dir_all(&bundle_dir);
+                return Err(err);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    let (terminal, console_size) =
+        if !opts.dry_run && flags.pty_enabled() && crate::tty::is_interactive_tty() {
+            (true, crate::tty::query_winsize(libc::STDIN_FILENO))
+        } else {
+            (false, None)
+        };
+    #[cfg(not(target_os = "linux"))]
+    let (terminal, console_size) = (false, None);
+
+    let compile_input = SandboxCompileInput {
+        sandbox_id: session.sandbox_id.clone(),
+        rootfs_dir,
+        bundle_dir: bundle_dir.clone(),
+        workdir_guest: resolved.workdir_guest,
+        command: opts.command.clone(),
+        extra_env: resolved.extra_env,
+        host_binds: resolved.host_binds,
+        egress_uds_host: session.egress_uds.clone(),
+        macos_proxy_addr: session.egress_tcp,
+        mcp_uds_host: session.mcp_uds.clone(),
+        macos_mcp_addr: session.mcp_tcp,
+        mcp_gateway_uds_host: session.mcp_gateway_uds.clone(),
+        macos_mcp_gateway_addr: session.mcp_gateway_tcp,
+        git_sign_uds_host: session.git_sign_uds.clone(),
+        macos_git_sign_addr: session.git_sign_tcp,
+        guest_proxy_port: 3128,
+        hmac_secret: session.hmac_secret.clone(),
+        extra_deny_paths: resolved.extra_deny_paths,
+        runtime_bin_dir,
+        host_home_dir,
+        systemd_bus_path,
+        active_agent: opts.agent,
+        host_rootfs_mode,
+        guest_shim_host,
+        terminal,
+        console_size,
+    };
+
+    let result = run_platform_plan(
+        &effective_policy,
+        &compile_input,
+        &flags,
+        &opts,
+        &mut session,
+        &bundle_dir,
+        start_instant,
+        telemetry,
+    );
+
+    session.cleanup();
+    if !opts.dry_run {
+        let _ = fs::remove_dir_all(&bundle_dir);
+    }
+    result
+}
+
+/// Starts an in-process egress proxy session for `gshell run --standalone`.
+///
+/// Generates a fresh `gs-<12-hex>` sandbox ID and 256-bit HMAC secret locally
+/// without contacting `gshelld`.
+fn start_standalone_session(
+    policy: &PolicyManifest,
+    flags: &FeatureFlags,
+    socket_path: &Path,
+    enabled_mcp_servers: &BTreeMap<String, McpServerRule>,
+    host_mcp_http_bridge: Option<&Path>,
+) -> Result<ActiveSession, String> {
+    let tok =
+        generate_capability_token().map_err(|e| format!("failed to generate sandbox ID: {e}"))?;
+    let sandbox_id = format!("gs-{}", &tok[..12]);
+    let hmac_secret =
+        generate_capability_token().map_err(|e| format!("failed to generate HMAC secret: {e}"))?;
+
+    let proxy_cfg = ProxySessionConfig {
+        sandbox_id: sandbox_id.clone(),
+        policy: Arc::new(policy.clone()),
+        hmac_secret: hmac_secret.clone(),
+        require_hmac: true,
+        flags: flags.clone(),
+        host_gateway_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+    };
+    let gateway_active = flags.mcp_gateway_enabled() && !enabled_mcp_servers.is_empty();
+
+    if cfg!(target_os = "macos") {
+        let addr: SocketAddr = "127.0.0.1:0".parse().expect("valid loopback addr");
+        let handle = start_tcp_proxy(addr, proxy_cfg, None)?;
+        let bound = handle.local_tcp_addr();
+        let (standalone_mcp_bridge, mcp_tcp) = if let Some(mcp_binary) = find_host_safe_fetch_mcp()
+        {
+            let mcp_handle = start_tcp_mcp_bridge(
+                addr,
+                McpBridgeConfig {
+                    sandbox_id: sandbox_id.clone(),
+                    hmac_secret: hmac_secret.clone(),
+                    mcp_binary,
+                    max_concurrent: 8,
+                },
+            )
+            .map_err(|e| {
+                handle.shutdown();
+                e
+            })?;
+            let bound_mcp = mcp_handle.local_tcp_addr();
+            (Some(mcp_handle), bound_mcp)
+        } else {
+            (None, None)
+        };
+        let (standalone_mcp_gateway, mcp_gateway_tcp) = if gateway_active {
+            let gw_handle = start_tcp_mcp_gateway(
+                addr,
+                McpGatewayConfig {
+                    sandbox_id: sandbox_id.clone(),
+                    hmac_secret: hmac_secret.clone(),
+                    servers: enabled_mcp_servers.clone(),
+                    http_bridge_binary: host_mcp_http_bridge.map(Path::to_path_buf),
+                    max_concurrent: 16,
+                },
+            )
+            .map_err(|e| {
+                if let Some(ref mcp) = standalone_mcp_bridge {
+                    mcp.shutdown();
+                }
+                handle.shutdown();
+                e
+            })?;
+            let bound_gw = gw_handle.local_tcp_addr();
+            (Some(gw_handle), bound_gw)
+        } else {
+            (None, None)
+        };
+        let (standalone_git_sign, git_sign_tcp) = if flags.git_sign_enabled() {
+            let gs_handle = start_tcp_git_sign_bridge(
+                addr,
+                GitSignBridgeConfig {
+                    sandbox_id: sandbox_id.clone(),
+                    hmac_secret: hmac_secret.clone(),
+                    max_concurrent: 2,
+                },
+                None,
+            )
+            .map_err(|e| {
+                if let Some(ref gw) = standalone_mcp_gateway {
+                    gw.shutdown();
+                }
+                if let Some(ref mcp) = standalone_mcp_bridge {
+                    mcp.shutdown();
+                }
+                handle.shutdown();
+                e
+            })?;
+            let bound_gs = gs_handle.local_tcp_addr();
+            (Some(gs_handle), bound_gs)
+        } else {
+            (None, None)
+        };
+        Ok(ActiveSession {
+            sandbox_id,
+            egress_uds: None,
+            egress_tcp: bound,
+            mcp_uds: None,
+            mcp_tcp,
+            mcp_gateway_uds: None,
+            mcp_gateway_tcp,
+            git_sign_uds: None,
+            git_sign_tcp,
+            hmac_secret,
+            socket_path: socket_path.to_path_buf(),
+            standalone_proxy: Some(handle),
+            standalone_mcp_bridge,
+            standalone_mcp_gateway,
+            standalone_git_sign,
+            standalone_dir: None,
+            deregistered: false,
+        })
+    } else {
+        let dir = default_runtime_dir().join("standalone").join(&sandbox_id);
+        ensure_user_scoped_dir(&dir)?;
+        let uds_path = dir.join("egress.sock");
+        let handle = start_uds_proxy(&uds_path, proxy_cfg, None)?;
+        let actual_uds = handle.uds_path().map(Path::to_path_buf).or(Some(uds_path));
+        let (standalone_mcp_bridge, mcp_uds) = if let Some(mcp_binary) = find_host_safe_fetch_mcp()
+        {
+            let mcp_sock = dir.join("mcp.sock");
+            let mcp_handle = start_uds_mcp_bridge(
+                &mcp_sock,
+                McpBridgeConfig {
+                    sandbox_id: sandbox_id.clone(),
+                    hmac_secret: hmac_secret.clone(),
+                    mcp_binary,
+                    max_concurrent: 8,
+                },
+            )
+            .map_err(|e| {
+                handle.shutdown();
+                let _ = fs::remove_dir_all(&dir);
+                e
+            })?;
+            let actual_mcp = mcp_handle
+                .uds_path()
+                .map(Path::to_path_buf)
+                .or(Some(mcp_sock));
+            (Some(mcp_handle), actual_mcp)
+        } else {
+            (None, None)
+        };
+        let (standalone_mcp_gateway, mcp_gateway_uds) = if gateway_active {
+            let gw_sock = dir.join("mcp-gateway.sock");
+            let gw_handle = start_uds_mcp_gateway(
+                &gw_sock,
+                McpGatewayConfig {
+                    sandbox_id: sandbox_id.clone(),
+                    hmac_secret: hmac_secret.clone(),
+                    servers: enabled_mcp_servers.clone(),
+                    http_bridge_binary: host_mcp_http_bridge.map(Path::to_path_buf),
+                    max_concurrent: 16,
+                },
+            )
+            .map_err(|e| {
+                if let Some(ref mcp) = standalone_mcp_bridge {
+                    mcp.shutdown();
+                }
+                handle.shutdown();
+                let _ = fs::remove_dir_all(&dir);
+                e
+            })?;
+            let actual_gw = gw_handle
+                .uds_path()
+                .map(Path::to_path_buf)
+                .or(Some(gw_sock));
+            (Some(gw_handle), actual_gw)
+        } else {
+            (None, None)
+        };
+        let (standalone_git_sign, git_sign_uds) = if flags.git_sign_enabled() {
+            let gs_sock = dir.join("git-sign.sock");
+            let gs_handle = start_uds_git_sign_bridge(
+                &gs_sock,
+                GitSignBridgeConfig {
+                    sandbox_id: sandbox_id.clone(),
+                    hmac_secret: hmac_secret.clone(),
+                    max_concurrent: 2,
+                },
+                None,
+            )
+            .map_err(|e| {
+                if let Some(ref gw) = standalone_mcp_gateway {
+                    gw.shutdown();
+                }
+                if let Some(ref mcp) = standalone_mcp_bridge {
+                    mcp.shutdown();
+                }
+                handle.shutdown();
+                let _ = fs::remove_dir_all(&dir);
+                e
+            })?;
+            let actual_gs = gs_handle
+                .uds_path()
+                .map(Path::to_path_buf)
+                .or(Some(gs_sock));
+            (Some(gs_handle), actual_gs)
+        } else {
+            (None, None)
+        };
+        Ok(ActiveSession {
+            sandbox_id,
+            egress_uds: actual_uds,
+            egress_tcp: None,
+            mcp_uds,
+            mcp_tcp: None,
+            mcp_gateway_uds,
+            mcp_gateway_tcp: None,
+            git_sign_uds,
+            git_sign_tcp: None,
+            hmac_secret,
+            socket_path: socket_path.to_path_buf(),
+            standalone_proxy: Some(handle),
+            standalone_mcp_bridge,
+            standalone_mcp_gateway,
+            standalone_git_sign,
+            standalone_dir: Some(dir),
+            deregistered: false,
+        })
+    }
+}
+
+/// Registers a sandbox with `gshelld` (auto-spawning the daemon if needed).
+///
+/// Requests a TCP proxy listener on macOS and a UDS proxy listener on Linux.
+fn start_daemon_session(
+    opts: &RunOptions,
+    workdir: &Path,
+    socket_path: &Path,
+    effective_overlays: &[PathBuf],
+    extra_binary_aliases: &BTreeMap<String, Vec<String>>,
+) -> Result<ActiveSession, String> {
+    ensure_daemon_running(socket_path)?;
+    let listen_tcp = if cfg!(target_os = "macos") {
+        Some("127.0.0.1:0".to_string())
+    } else {
+        None
+    };
+
+    let overlay_strings: Vec<String> = effective_overlays
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let resp = send_daemon_request(
+        socket_path,
+        &DaemonRequest::RegisterSandbox {
+            sandbox_id: None,
+            name: opts.name.clone(),
+            workdir: workdir.to_string_lossy().into_owned(),
+            policy_path: opts.policy_path.to_string_lossy().into_owned(),
+            listen_tcp,
+            require_hmac: true,
+            agent: opts.agent,
+            policy_overlays: overlay_strings,
+            extra_binary_aliases: extra_binary_aliases.clone(),
+            orca: OrcaLabels::from_process_env(),
+        },
+    )?;
+
+    match resp {
+        DaemonResponse::SandboxRegistered {
+            sandbox_id,
+            egress_uds,
+            egress_tcp,
+            hmac_secret,
+            binary_aliases_applied,
+            mcp_uds,
+            mcp_tcp,
+            mcp_gateway_uds,
+            mcp_gateway_tcp,
+            git_sign_uds,
+            git_sign_tcp,
+        } => {
+            tracing::debug!(
+                sandbox_id = %sandbox_id,
+                extra_alias_keys = extra_binary_aliases.len(),
+                binary_aliases_applied = ?binary_aliases_applied,
+                mcp_enabled = mcp_uds.is_some() || mcp_tcp.is_some(),
+                mcp_gateway_enabled = mcp_gateway_uds.is_some() || mcp_gateway_tcp.is_some(),
+                git_sign_enabled = git_sign_uds.is_some() || git_sign_tcp.is_some(),
+                "registered sandbox with gshelld"
+            );
+            if !extra_binary_aliases.is_empty() && binary_aliases_applied.is_none() {
+                let _ = send_daemon_request(
+                    socket_path,
+                    &DaemonRequest::DeregisterSandbox {
+                        sandbox_id: sandbox_id.clone(),
+                    },
+                );
+                return Err(format!(
+                    "running gshelld on {} is stale and ignored host binary aliases; restart it with 'gshell daemon stop' (or re-run scripts/setup-gshell.sh)",
+                    socket_path.display()
+                ));
+            }
+            let parsed_tcp =
+                match egress_tcp {
+                    Some(addr_str) => Some(addr_str.parse::<SocketAddr>().map_err(|e| {
+                        format!("invalid egress_tcp '{addr_str}' from gshelld: {e}")
+                    })?),
+                    None => None,
+                };
+            let parsed_mcp_tcp = match mcp_tcp {
+                Some(addr_str) => Some(
+                    addr_str
+                        .parse::<SocketAddr>()
+                        .map_err(|e| format!("invalid mcp_tcp '{addr_str}' from gshelld: {e}"))?,
+                ),
+                None => None,
+            };
+            let parsed_gw_tcp = match mcp_gateway_tcp {
+                Some(addr_str) => Some(addr_str.parse::<SocketAddr>().map_err(|e| {
+                    format!("invalid mcp_gateway_tcp '{addr_str}' from gshelld: {e}")
+                })?),
+                None => None,
+            };
+            let parsed_gs_tcp =
+                match git_sign_tcp {
+                    Some(addr_str) => Some(addr_str.parse::<SocketAddr>().map_err(|e| {
+                        format!("invalid git_sign_tcp '{addr_str}' from gshelld: {e}")
+                    })?),
+                    None => None,
+                };
+            Ok(ActiveSession {
+                sandbox_id,
+                egress_uds: egress_uds.map(PathBuf::from),
+                egress_tcp: parsed_tcp,
+                mcp_uds: mcp_uds.map(PathBuf::from),
+                mcp_tcp: parsed_mcp_tcp,
+                mcp_gateway_uds: mcp_gateway_uds.map(PathBuf::from),
+                mcp_gateway_tcp: parsed_gw_tcp,
+                git_sign_uds: git_sign_uds.map(PathBuf::from),
+                git_sign_tcp: parsed_gs_tcp,
+                hmac_secret,
+                socket_path: socket_path.to_path_buf(),
+                standalone_proxy: None,
+                standalone_mcp_bridge: None,
+                standalone_mcp_gateway: None,
+                standalone_git_sign: None,
+                standalone_dir: None,
+                deregistered: false,
+            })
+        }
+        DaemonResponse::Error { message } => {
+            Err(format!("gshelld rejected sandbox registration: {message}"))
+        }
+        other => Err(format!("unexpected response from gshelld: {other:?}")),
+    }
+}
+
+/// Compiles and either prints (`--dry-run`) or executes the platform sandbox plan.
+///
+/// Dispatches `compile_linux_runsc` on Linux and `compile_macos_sentrydarwin` on macOS.
+#[allow(clippy::too_many_arguments)]
+fn run_platform_plan(
+    policy: &PolicyManifest,
+    input: &SandboxCompileInput,
+    flags: &FeatureFlags,
+    opts: &RunOptions,
+    session: &mut ActiveSession,
+    bundle_dir: &Path,
+    start_instant: Instant,
+    telemetry: &TelemetryHandle,
+) -> Result<i32, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let plan = compile_linux_runsc(policy, input, flags)?;
+        if opts.dry_run {
+            let mut dry_oci = plan.oci_config_json.clone();
+            redact_oci_env_for_dry_run(&mut dry_oci);
+            let out = json!({
+                "platform": "linux",
+                "rootfs_mode": if input.host_rootfs_mode { "host" } else { "image" },
+                "sandbox_id": session.sandbox_id,
+                "agent": opts.agent.map(|a| a.as_str()),
+                "oci_config_json": dry_oci,
+                "runsc_args": plan.runsc_args,
+                "systemd_user_args": plan.systemd_user_args,
+                "landlock_plan": plan.landlock_plan,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out)
+                    .map_err(|e| format!("failed to serialize dry-run plan: {e}"))?
+            );
+            return Ok(0);
+        }
+
+        if !input.rootfs_dir.is_dir() {
+            if input.host_rootfs_mode {
+                return Err(format!(
+                    "host-rootfs skeleton directory not materialized: {}",
+                    input.rootfs_dir.display()
+                ));
+            }
+            return Err(format!(
+                "guest rootfs directory not found: {} (run `gshell rootfs build` or `scripts/setup-gshell.sh`)",
+                opts.rootfs.display()
+            ));
+        }
+        let runsc_bin = find_runtime_binary("runsc").ok_or_else(|| {
+            "required runtime `runsc` not found on PATH; run scripts/setup-gshell.sh to install gVisor"
+                .to_string()
+        })?;
+
+        let config_path = bundle_dir.join("config.json");
+        let config_json_str = serde_json::to_string_pretty(&plan.oci_config_json)
+            .map_err(|e| format!("failed to serialize OCI config.json: {e}"))?;
+        fs::write(&config_path, config_json_str.as_bytes())
+            .map_err(|e| format!("failed to write {}: {e}", config_path.display()))?;
+
+        let mask_empty_path = bundle_dir.join(LINUX_FILE_MASK_NAME);
+        fs::write(&mask_empty_path, b"")
+            .map_err(|e| format!("failed to write {}: {e}", mask_empty_path.display()))?;
+        fs::set_permissions(&mask_empty_path, fs::Permissions::from_mode(0o444))
+            .map_err(|e| format!("failed to chmod {}: {e}", mask_empty_path.display()))?;
+
+        let runsc_root = bundle_dir.join("runsc-state");
+        fs::create_dir_all(&runsc_root)
+            .map_err(|e| format!("failed to create {}: {e}", runsc_root.display()))?;
+        let _ = fs::set_permissions(&runsc_root, fs::Permissions::from_mode(0o700));
+
+        let bundle_tmp = bundle_dir.join("tmp");
+        fs::create_dir_all(&bundle_tmp)
+            .map_err(|e| format!("failed to create {}: {e}", bundle_tmp.display()))?;
+        let _ = fs::set_permissions(&bundle_tmp, fs::Permissions::from_mode(0o700));
+
+        crate::userns::probe_rootless_userns()?;
+
+        struct TempSockGuard(Option<PathBuf>);
+        impl Drop for TempSockGuard {
+            fn drop(&mut self) {
+                if let Some(ref p) = self.0 {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+        let (console_sock_path, console_listener, _console_sock_guard) = if input.terminal {
+            let in_bundle = bundle_dir.join("console.sock");
+            let (path, external) = if in_bundle.to_string_lossy().len() < 100 {
+                (in_bundle, false)
+            } else {
+                (
+                    env::temp_dir().join(format!("gs-tty-{}.sock", session.sandbox_id)),
+                    true,
+                )
+            };
+            let listener = crate::tty::ConsoleSocketListener::bind(&path)?;
+            let guard = TempSockGuard(if external { Some(path.clone()) } else { None });
+            (Some(path), Some(listener), guard)
+        } else {
+            (None, None, TempSockGuard(None))
+        };
+
+        let mut full_runsc_args = plan.runsc_args.clone();
+        full_runsc_args.push("--root".to_string());
+        full_runsc_args.push(runsc_root.to_string_lossy().into_owned());
+        full_runsc_args.push("run".to_string());
+        full_runsc_args.push("--bundle".to_string());
+        full_runsc_args.push(bundle_dir.to_string_lossy().into_owned());
+        if let Some(ref sock_path) = console_sock_path {
+            full_runsc_args.push("--console-socket".to_string());
+            full_runsc_args.push(sock_path.to_string_lossy().into_owned());
+        }
+        full_runsc_args.push(session.sandbox_id.clone());
+
+        let has_user_bus = env::var_os("XDG_RUNTIME_DIR")
+            .map(|d| PathBuf::from(d).join("bus").exists())
+            .unwrap_or(false);
+        let systemd_run_opt = if !plan.systemd_user_args.is_empty() && has_user_bus {
+            find_executable_on_path("systemd-run")
+        } else {
+            None
+        };
+
+        let prepared_ll = prepare_landlock_for_linux_runsc(&plan.landlock_plan)?;
+        let (mut cmd, prepared_ll_opt) = if let Some(systemd_run) = systemd_run_opt {
+            let current_exe = env::current_exe()
+                .map_err(|e| format!("failed to resolve current gshell executable: {e}"))?;
+            let mut c = Command::new(systemd_run);
+            if !opts.debug && !gshell_core::telemetry::env_debug_enabled() {
+                c.arg("--quiet");
+            }
+            c.args(&plan.systemd_user_args);
+            c.arg("--");
+            c.arg(current_exe);
+            c.arg("__exec-runsc");
+            if matches!(prepared_ll, PreparedLandlock::Ready(_)) {
+                let ll_plan_path = bundle_dir.join("landlock-plan.json");
+                let ll_json = serde_json::to_string(&plan.landlock_plan)
+                    .map_err(|e| format!("failed to serialize landlock plan: {e}"))?;
+                fs::write(&ll_plan_path, ll_json.as_bytes())
+                    .map_err(|e| format!("failed to write {}: {e}", ll_plan_path.display()))?;
+                let _ = fs::set_permissions(&ll_plan_path, fs::Permissions::from_mode(0o600));
+                c.arg("--landlock-plan");
+                c.arg(&ll_plan_path);
+            }
+            drop(prepared_ll);
+            c.arg("--");
+            c.arg(&runsc_bin);
+            c.args(&full_runsc_args);
+            (c, None)
+        } else {
+            let uid = unsafe { libc::geteuid() };
+            let gid = unsafe { libc::getegid() };
+            let ll_fd_opt = match prepared_ll {
+                PreparedLandlock::Ready(ref ruleset) => Some(ruleset.raw_fd()),
+                PreparedLandlock::Disabled | PreparedLandlock::Skipped => None,
+            };
+            let mut c = Command::new(&runsc_bin);
+            c.args(&full_runsc_args);
+            if uid != 0 || ll_fd_opt.is_some() {
+                unsafe {
+                    c.pre_exec(move || {
+                        if uid != 0 {
+                            crate::userns::enter_rootless_userns_pre_exec(uid, gid)?;
+                        }
+                        if let Some(ll_fd) = ll_fd_opt {
+                            enforce_ruleset_fd_pre_exec(ll_fd)?;
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            (c, Some(prepared_ll))
+        };
+        cmd.env("TMPDIR", &bundle_tmp);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn runsc sandbox: {e}"))?;
+        drop(prepared_ll_opt);
+
+        let boot_ms = start_instant.elapsed().as_secs_f64() * 1000.0;
+        telemetry.record_sandbox_start(boot_ms);
+        if !opts.standalone {
+            let _ = send_daemon_request(
+                &session.socket_path,
+                &DaemonRequest::UpdateSandboxPid {
+                    sandbox_id: session.sandbox_id.clone(),
+                    pid: child.id(),
+                },
+            );
+        }
+
+        let status = if let Some(ref listener) = console_listener {
+            crate::tty::run_pty_session(listener, &mut child)?
+        } else {
+            crate::tty::wait_child_forwarding_signals(&mut child)?
+        };
+        Ok(exit_code_from_status(status))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let plan = compile_macos_sentrydarwin(policy, input, flags)?;
+        if opts.dry_run {
+            let out = json!({
+                "platform": "macos",
+                "rootfs_mode": "image",
+                "sandbox_id": session.sandbox_id,
+                "agent": opts.agent.map(|a| a.as_str()),
+                "sentrydarwin_args": plan.sentrydarwin_args,
+                "seatbelt_profile": plan.seatbelt_profile,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out)
+                    .map_err(|e| format!("failed to serialize dry-run plan: {e}"))?
+            );
+            return Ok(0);
+        }
+
+        let sentry_bin = find_runtime_binary("sentrydarwin").ok_or_else(|| {
+            "required runtime `sentrydarwin` not found on PATH; run scripts/setup-gshell.sh to install gVisor macOS runtime"
+                .to_string()
+        })?;
+        let sandbox_exec = find_executable_on_path("sandbox-exec")
+            .ok_or_else(|| "macOS `sandbox-exec` not found on PATH".to_string())?;
+
+        let bundle_tmp = bundle_dir.join("tmp");
+        fs::create_dir_all(&bundle_tmp)
+            .map_err(|e| format!("failed to create {}: {e}", bundle_tmp.display()))?;
+        let _ = fs::set_permissions(&bundle_tmp, fs::Permissions::from_mode(0o700));
+
+        let mut cmd = if !plan.seatbelt_profile.is_empty() {
+            let mut c = Command::new(sandbox_exec);
+            c.arg("-p").arg(&plan.seatbelt_profile).arg(&sentry_bin);
+            c
+        } else {
+            Command::new(&sentry_bin)
+        };
+        cmd.env("TMPDIR", &bundle_tmp);
+        cmd.args(&plan.sentrydarwin_args);
+        cmd.arg("--");
+        cmd.args(&opts.command);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn sentrydarwin sandbox: {e}"))?;
+
+        let boot_ms = start_instant.elapsed().as_secs_f64() * 1000.0;
+        telemetry.record_sandbox_start(boot_ms);
+        if !opts.standalone {
+            let _ = send_daemon_request(
+                &session.socket_path,
+                &DaemonRequest::UpdateSandboxPid {
+                    sandbox_id: session.sandbox_id.clone(),
+                    pid: child.id(),
+                },
+            );
+        }
+
+        let status = child
+            .wait()
+            .map_err(|e| format!("failed waiting for sentrydarwin sandbox: {e}"))?;
+        Ok(exit_code_from_status(status))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (
+            policy,
+            input,
+            flags,
+            opts,
+            session,
+            bundle_dir,
+            start_instant,
+            telemetry,
+        );
+        Err("gshell run is only supported on Linux (runsc) and macOS (sentrydarwin)".to_string())
+    }
+}
+
+/// Translates a child `ExitStatus` into a standard Unix shell exit code.
+///
+/// Maps signal terminations to `128 + signal` when `code()` is `None`.
+fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        code
+    } else if let Some(sig) = status.signal() {
+        128 + sig
+    } else {
+        1
+    }
+}
+
+#[cfg(test)]
+mod daemon_start_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::SystemTime;
+
+    /// Fake `systemctl` script in a private temp directory, removed on drop.
+    struct FakeSystemctl {
+        dir: PathBuf,
+        bin: PathBuf,
+    }
+
+    impl FakeSystemctl {
+        fn new(name: &str, body: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = env::temp_dir().join(format!(
+                "gshell-fake-systemctl-{name}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).expect("mkdir fake systemctl dir");
+            let bin = dir.join("systemctl");
+            fs::write(&bin, format!("#!/bin/sh\n{body}\n")).expect("write fake systemctl");
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod fake");
+            Self { dir, bin }
+        }
+    }
+
+    impl Drop for FakeSystemctl {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const LOADED_SCRIPT: &str = r#"case "$*" in
+  *" show "*) echo loaded; exit 0 ;;
+  *" start "*) exit 0 ;;
+esac
+exit 2"#;
+
+    const NOT_FOUND_SCRIPT: &str = r#"case "$*" in
+  *" show "*) echo not-found; exit 0 ;;
+esac
+exit 1"#;
+
+    const START_FAILS_SCRIPT: &str = r#"case "$*" in
+  *" show "*) echo loaded; exit 0 ;;
+  *" start "*) echo "Job for penguintech-gshelld.service failed: boom" >&2; exit 1 ;;
+esac
+exit 2"#;
+
+    fn unused_socket() -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        env::temp_dir().join(format!(
+            "gshell-no-daemon-{}-{nanos}.sock",
+            std::process::id()
+        ))
+    }
+
+    fn inputs<'a>(systemctl: &'a Path, default_socket: &'a Path) -> SupervisorInputs<'a> {
+        SupervisorInputs {
+            systemctl,
+            default_socket,
+            env_override: false,
+            ready_timeout: Duration::from_millis(300),
+        }
+    }
+
+    #[test]
+    fn decision_uses_systemd_when_unit_loaded() {
+        let fake = FakeSystemctl::new("loaded", LOADED_SCRIPT);
+        let default = PathBuf::from("/run/user/1/gshell/gshelld.sock");
+        let inp = inputs(&fake.bin, &default);
+        assert_eq!(
+            choose_daemon_start_path(&default, &inp),
+            DaemonStartPath::SystemdUnit
+        );
+    }
+
+    #[test]
+    fn decision_spawns_directly_when_unit_not_found() {
+        let fake = FakeSystemctl::new("notfound", NOT_FOUND_SCRIPT);
+        let default = PathBuf::from("/run/user/1/gshell/gshelld.sock");
+        let inp = inputs(&fake.bin, &default);
+        assert_eq!(
+            choose_daemon_start_path(&default, &inp),
+            DaemonStartPath::DirectSpawn
+        );
+    }
+
+    #[test]
+    fn decision_spawns_directly_when_systemctl_missing() {
+        let default = PathBuf::from("/run/user/1/gshell/gshelld.sock");
+        let missing = PathBuf::from("/nonexistent-dir-for-test/systemctl");
+        let inp = inputs(&missing, &default);
+        assert_eq!(
+            choose_daemon_start_path(&default, &inp),
+            DaemonStartPath::DirectSpawn
+        );
+    }
+
+    #[test]
+    fn decision_spawns_directly_for_non_default_socket_or_env_override() {
+        let fake = FakeSystemctl::new("override", LOADED_SCRIPT);
+        let default = PathBuf::from("/run/user/1/gshell/gshelld.sock");
+        let other = PathBuf::from("/tmp/other-gshelld.sock");
+        let inp = inputs(&fake.bin, &default);
+        assert_eq!(
+            choose_daemon_start_path(&other, &inp),
+            DaemonStartPath::DirectSpawn
+        );
+
+        let mut overridden = inputs(&fake.bin, &default);
+        overridden.env_override = true;
+        assert_eq!(
+            choose_daemon_start_path(&default, &overridden),
+            DaemonStartPath::DirectSpawn
+        );
+    }
+
+    #[test]
+    fn start_failure_returns_stderr_and_never_spawns() {
+        let fake = FakeSystemctl::new("startfail", START_FAILS_SCRIPT);
+        let default = unused_socket();
+        let inp = inputs(&fake.bin, &default);
+        let spawns = Cell::new(0_u32);
+        let result = start_daemon_with(&default, &inp, |_| {
+            spawns.set(spawns.get() + 1);
+            Ok(())
+        });
+        let err = result.expect_err("start failure must be an error");
+        assert!(err.contains("boom"), "stderr missing from error: {err}");
+        assert!(
+            err.contains("systemctl --user status penguintech-gshelld.service"),
+            "status hint missing: {err}"
+        );
+        assert_eq!(
+            spawns.get(),
+            0,
+            "direct spawn must not run after unit failure"
+        );
+    }
+
+    #[test]
+    fn unit_that_never_answers_is_an_error_and_never_spawns() {
+        let fake = FakeSystemctl::new("noanswer", LOADED_SCRIPT);
+        let default = unused_socket();
+        let inp = inputs(&fake.bin, &default);
+        let spawns = Cell::new(0_u32);
+        let err = start_daemon_with(&default, &inp, |_| {
+            spawns.set(spawns.get() + 1);
+            Ok(())
+        })
+        .expect_err("no Ping answer must be an error");
+        assert!(err.contains("did not respond"), "unexpected error: {err}");
+        assert_eq!(spawns.get(), 0);
+    }
+
+    #[test]
+    fn absent_unit_falls_back_to_direct_spawn() {
+        let fake = FakeSystemctl::new("absent", NOT_FOUND_SCRIPT);
+        let default = unused_socket();
+        let inp = inputs(&fake.bin, &default);
+        let spawns = Cell::new(0_u32);
+        start_daemon_with(&default, &inp, |_| {
+            spawns.set(spawns.get() + 1);
+            Ok(())
+        })
+        .expect("direct spawn stub succeeds");
+        assert_eq!(spawns.get(), 1);
+    }
+}

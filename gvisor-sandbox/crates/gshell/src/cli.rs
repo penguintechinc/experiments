@@ -1,0 +1,1358 @@
+//! Command-line argument parsing and default path resolution for `gshell`.
+//!
+//! Defines all subcommands (`run`, `ps`, `stop`, `clean`, `logs`, `policy`,
+//! `tools`, `rootfs`, `daemon`, `doctor`, `healthcheck`) and validates flags.
+
+use gshell_core::agent::AgentKind;
+use gshell_core::compiler::HostBindMount;
+use gshell_core::layering::{discover_overlay_files, LayerKind};
+use gshell_core::policy::is_normalized_absolute_path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Top-level `gshell` CLI subcommands.
+///
+/// Each variant carries validated options parsed from `std::env::args`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliCommand {
+    /// Launch an agent command inside an isolated gVisor/Sentry sandbox.
+    Run(RunOptions),
+    /// List registered sandboxes tracked by `gshelld`.
+    Ps {
+        /// Emit machine-readable JSON output.
+        json: bool,
+    },
+    /// Stop a running sandbox by identifier.
+    Stop {
+        /// Target sandbox identifier (`gs-...`).
+        sandbox_id: String,
+    },
+    /// Reap dead or expired sandboxes and stale sockets.
+    Clean {
+        /// Maximum idle age in hours before reaping.
+        max_age_hours: u64,
+        /// Clean all non-running sandboxes regardless of age.
+        all: bool,
+        /// Emit machine-readable JSON output.
+        json: bool,
+    },
+    /// Display egress proxy audit events from `gshelld`.
+    Logs {
+        /// Filter audit events to a single sandbox ID.
+        sandbox: Option<String>,
+        /// Maximum number of recent audit events to return.
+        limit: usize,
+        /// Emit machine-readable JSON output.
+        json: bool,
+    },
+    /// Validate an OpenShell policy manifest.
+    PolicyLint {
+        /// Path to `agent-policy.yaml` (defaults to standard config lookup).
+        policy_path: PathBuf,
+        /// Explicit extra policy overlay YAML files merged in order.
+        policy_overlays: Vec<PathBuf>,
+        /// Disable automatic org/user overlay discovery.
+        no_overlays: bool,
+        /// Emit machine-readable JSON output.
+        json: bool,
+    },
+    /// Inspect, verify, sync, or install tools defined in `tools.yaml`.
+    Tools(ToolsCommand),
+    /// Pull or build the guest root filesystem from `tools.yaml`.
+    Rootfs(RootfsCommand),
+    /// Start, stop, or inspect the `gshelld` background daemon.
+    Daemon(DaemonAction),
+    /// Check host runtime prerequisites and daemon connectivity.
+    Doctor {
+        /// Emit machine-readable JSON output.
+        json: bool,
+    },
+    /// Probe `gshelld` health via control UDS `Ping`.
+    Healthcheck,
+    /// Register a sandbox with `gshelld` and persist its `hmac_secret` to a `0600` file.
+    SandboxRegister {
+        /// Path to `agent-policy.yaml`.
+        policy_path: PathBuf,
+        /// Explicit extra policy overlay YAML files merged in order.
+        policy_overlays: Vec<PathBuf>,
+        /// Disable automatic org/user overlay discovery.
+        no_overlays: bool,
+        /// Host working directory path for the sandbox.
+        workdir: PathBuf,
+        /// Optional friendly sandbox label.
+        name: Option<String>,
+        /// Destination `0600` file receiving the generated per-sandbox HMAC secret.
+        secret_file: PathBuf,
+        /// Optional active coding agent scoping policy rules and credentials.
+        agent: Option<AgentKind>,
+        /// Emit machine-readable JSON output (never prints the raw secret).
+        json: bool,
+    },
+    /// Internal trampoline executed inside `systemd-run --user --scope`.
+    InternalExecRunsc {
+        /// Optional serialized `LandlockPlan` JSON path enforced before `execv`.
+        landlock_plan: Option<PathBuf>,
+        /// Resolved path to the host `runsc` binary.
+        runsc_bin: PathBuf,
+        /// Arguments forwarded verbatim to `runsc`.
+        runsc_args: Vec<String>,
+    },
+}
+
+/// Options for `gshell run`.
+///
+/// Configures policy, active agent, working directory, mounts, rootfs,
+/// standalone mode, and dry-run plan output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOptions {
+    /// Path to `agent-policy.yaml`.
+    pub policy_path: PathBuf,
+    /// Explicit extra policy overlay YAML files merged in order.
+    pub policy_overlays: Vec<PathBuf>,
+    /// Disable automatic org/user policy overlay discovery.
+    pub no_overlays: bool,
+    /// Host workspace directory mounted at `/workspace` (Linux) or chdir (macOS).
+    pub workdir: PathBuf,
+    /// Also bind-mount the workspace root at its canonical host path for IDE parity.
+    pub mirror_workdir: bool,
+    /// Optional active agent selecting staged binaries, dotdir, and scoped policy.
+    pub agent: Option<AgentKind>,
+    /// Root directory containing per-agent staged subdirectories (`<agents_dir>/<agent>`).
+    pub agents_dir: PathBuf,
+    /// Optional `<host>:<guest>` agent dot-directory mount (`GSHELL_SANDBOX_DOT`).
+    pub agent_dot: Option<(PathBuf, String)>,
+    /// Additional `--mount <host:guest[:ro|:rw]>` bind mounts.
+    pub mounts: Vec<HostBindMount>,
+    /// Optional human-friendly sandbox label.
+    pub name: Option<String>,
+    /// Guest root filesystem directory.
+    pub rootfs: PathBuf,
+    /// Whether `--rootfs` was explicitly supplied on the command line.
+    pub rootfs_explicit: bool,
+    /// Optional CLI override for `gvisor.rootfs_mode` (`"auto"`, `"host"`, or `"image"`).
+    pub rootfs_mode: Option<String>,
+    /// Run the egress proxy in-process without connecting to `gshelld`.
+    pub standalone: bool,
+    /// Emit compiled runtime plan JSON and exit without spawning the sandbox.
+    pub dry_run: bool,
+    /// Emit verbose DEBUG/INFO/WARN logs, systemd scope output, and guest bridge diagnostics.
+    pub debug: bool,
+    /// Extra guest environment variables supplied via `--env` or `--env-from`.
+    pub extra_env: BTreeMap<String, String>,
+    /// Guest command and arguments to run inside the sandbox.
+    pub command: Vec<String>,
+}
+
+/// Sub-actions under `gshell tools`.
+///
+/// Supports catalog listing, ELF arch verification, host overlay staging, and
+/// selective or full tool provisioning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolsCommand {
+    /// List packages, pinned binaries, wrappers, and overlays in `tools.yaml`.
+    List {
+        /// Path to `tools.yaml`.
+        manifest: PathBuf,
+        /// Explicit extra tools overlay YAML files merged in order.
+        overlays: Vec<PathBuf>,
+        /// Disable automatic org/user overlay discovery.
+        no_overlays: bool,
+    },
+    /// Verify `tools.yaml` manifest and, when `--rootfs` is set, guest binary ELF archs.
+    Verify {
+        /// Path to `tools.yaml`.
+        manifest: PathBuf,
+        /// Explicit extra tools overlay YAML files merged in order.
+        overlays: Vec<PathBuf>,
+        /// Disable automatic org/user overlay discovery.
+        no_overlays: bool,
+        /// Optional target guest rootfs directory to verify ELF binaries inside.
+        rootfs: Option<PathBuf>,
+        /// Target CPU architecture (`amd64` or `arm64`).
+        arch: String,
+        /// Optional subset of agents to verify inside `agents_dir`.
+        agents: Vec<AgentKind>,
+        /// Per-agent staging root directory.
+        agents_dir: PathBuf,
+    },
+    /// Stage matching host ELF overlays (such as `gshell-guest`) into `rootfs`.
+    Sync {
+        /// Path to `tools.yaml`.
+        manifest: PathBuf,
+        /// Explicit extra tools overlay YAML files merged in order.
+        overlays: Vec<PathBuf>,
+        /// Disable automatic org/user overlay discovery.
+        no_overlays: bool,
+        /// Target guest rootfs directory.
+        rootfs: PathBuf,
+        /// Target CPU architecture (`amd64` or `arm64`).
+        arch: String,
+        /// Optional subset of agents to stage inside `agents_dir`.
+        agents: Vec<AgentKind>,
+        /// Per-agent staging root directory.
+        agents_dir: PathBuf,
+    },
+    /// Provision all tools, one named tool, or one agent into `rootfs`/`agents_dir`.
+    Install {
+        /// Optional single tool name from `tools.yaml`.
+        tool: Option<String>,
+        /// Path to `tools.yaml`.
+        manifest: PathBuf,
+        /// Explicit extra tools overlay YAML files merged in order.
+        overlays: Vec<PathBuf>,
+        /// Disable automatic org/user overlay discovery.
+        no_overlays: bool,
+        /// Target guest rootfs directory.
+        rootfs: PathBuf,
+        /// Target CPU architecture (`amd64` or `arm64`).
+        arch: String,
+        /// Optional subset of agents (when single agent, provisions its staged dir).
+        agents: Vec<AgentKind>,
+        /// Per-agent staging root directory.
+        agents_dir: PathBuf,
+        /// Print rendered provisioning script without executing it.
+        dry_run: bool,
+    },
+}
+
+/// Sub-actions under `gshell rootfs`.
+///
+/// Supports OCI base extraction (`pull`) and end-to-end rootfs assembly (`build`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootfsCommand {
+    /// Pull and extract the digest-pinned OCI base image into `rootfs`.
+    Pull {
+        /// Path to `tools.yaml`.
+        manifest: PathBuf,
+        /// Explicit extra tools overlay YAML files merged in order.
+        overlays: Vec<PathBuf>,
+        /// Disable automatic org/user overlay discovery.
+        no_overlays: bool,
+        /// Destination rootfs directory.
+        rootfs: PathBuf,
+        /// Target CPU architecture (`amd64` or `arm64`).
+        arch: String,
+        /// Print pull target metadata without downloading or extracting.
+        dry_run: bool,
+    },
+    /// Pull the OCI base image, stage overlays, and run tool provisioning.
+    Build {
+        /// Path to `tools.yaml`.
+        manifest: PathBuf,
+        /// Explicit extra tools overlay YAML files merged in order.
+        overlays: Vec<PathBuf>,
+        /// Disable automatic org/user overlay discovery.
+        no_overlays: bool,
+        /// Destination rootfs directory.
+        rootfs: PathBuf,
+        /// Target CPU architecture (`amd64` or `arm64`).
+        arch: String,
+        /// Optional subset of agents to stage under `agents_dir`.
+        agents: Vec<AgentKind>,
+        /// Per-agent staging root directory.
+        agents_dir: PathBuf,
+        /// Print build actions and provisioning script without mutating disk.
+        dry_run: bool,
+    },
+}
+
+/// Sub-actions under `gshell daemon`.
+///
+/// Manages lifecycle operations on the local `gshelld` instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonAction {
+    /// Start `gshelld` detached if it is not already responding.
+    Start,
+    /// Send `DaemonRequest::Shutdown` to `gshelld`.
+    Stop,
+    /// Query `DaemonRequest::Ping` and display daemon status.
+    Status,
+}
+
+/// Resolves the default `agent-policy.yaml` path via env and XDG fallbacks.
+///
+/// Checks `$GSHELL_CONFIG_DIR/agent-policy.yaml`, then
+/// `$XDG_CONFIG_HOME/gshell/agent-policy.yaml`, then `~/.config/gshell/agent-policy.yaml`.
+pub fn default_policy_path() -> PathBuf {
+    if let Some(dir) = env::var_os("GSHELL_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join("agent-policy.yaml");
+    }
+    config_base_dir().join("gshell").join("agent-policy.yaml")
+}
+
+/// Resolves the default `tools.yaml` manifest path.
+///
+/// Checks `$GSHELL_CONFIG_DIR/tools.yaml`, `$XDG_CONFIG_HOME/gshell/tools.yaml`,
+/// `~/.config/gshell/tools.yaml`, and falls back to `./tools.yaml` if present.
+pub fn default_tools_manifest_path() -> PathBuf {
+    if let Some(dir) = env::var_os("GSHELL_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join("tools.yaml");
+    }
+    let xdg = config_base_dir().join("gshell").join("tools.yaml");
+    if xdg.exists() {
+        return xdg;
+    }
+    let local = PathBuf::from("tools.yaml");
+    if local.exists() {
+        return local;
+    }
+    xdg
+}
+
+/// Resolves the default guest rootfs directory.
+///
+/// Checks `$GSHELL_ROOTFS_DIR`, then `$XDG_DATA_HOME/gshell/rootfs`, then
+/// `~/.local/share/gshell/rootfs`.
+pub fn default_rootfs_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("GSHELL_ROOTFS_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let data_base = env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    data_base.join("gshell").join("rootfs")
+}
+
+/// Resolves the default directory holding per-agent staged subdirectories.
+///
+/// Checks `$GSHELL_AGENTS_DIR`, then `$XDG_DATA_HOME/gshell/agents`, then
+/// `~/.local/share/gshell/agents`.
+pub fn default_agents_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("GSHELL_AGENTS_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let data_base = env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    data_base.join("gshell").join("agents")
+}
+
+/// Returns the default OCI blob cache directory under XDG cache.
+///
+/// Used by `gshell rootfs pull` and `gshell rootfs build`.
+pub fn default_oci_cache_dir() -> PathBuf {
+    let cache_base = env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    cache_base.join("gshell").join("oci")
+}
+
+/// Returns the base XDG configuration directory (`$XDG_CONFIG_HOME` or `~/.config`).
+///
+/// Falls back to `/tmp` only when neither `XDG_CONFIG_HOME` nor `HOME` is set.
+fn config_base_dir() -> PathBuf {
+    env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+/// Detects and normalizes the host CPU architecture into `"amd64"` or `"arm64"`.
+///
+/// Maps `std::env::consts::ARCH` (`x86_64` / `aarch64`) to OCI architecture names.
+pub fn default_host_arch() -> String {
+    match env::consts::ARCH {
+        "x86_64" => "amd64".to_string(),
+        "aarch64" => "arm64".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Expands a leading `~` or `~/` path prefix using `$HOME`.
+///
+/// Fails loudly when `$HOME` is unset or empty for tilde-prefixed paths.
+pub fn expand_tilde_path(raw: &str) -> Result<PathBuf, String> {
+    if raw == "~" {
+        let home = env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("HOME must be set to expand path '{raw}'"))?;
+        return Ok(PathBuf::from(home));
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        let home = env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("HOME must be set to expand path '{raw}'"))?;
+        return Ok(PathBuf::from(home).join(rest));
+    }
+    Ok(PathBuf::from(raw))
+}
+
+/// Resolves ordered overlay YAML files from auto-discovery and explicit CLI flags.
+///
+/// Disables auto-discovery when `no_overlays` is true or `GSHELL_NO_OVERLAYS=1`,
+/// while still applying explicit `--overlay` paths (failing loudly if missing) and
+/// deduplicating by canonical path.
+pub fn resolve_effective_overlays(
+    base_path: &Path,
+    kind: LayerKind,
+    cli_overlays: &[PathBuf],
+    no_overlays: bool,
+) -> Result<Vec<PathBuf>, String> {
+    let skip_auto = no_overlays || env::var("GSHELL_NO_OVERLAYS").ok().as_deref() == Some("1");
+    let mut out = if skip_auto {
+        Vec::new()
+    } else {
+        discover_overlay_files(base_path, kind, None)?
+    };
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    if let Ok(canon_base) = fs::canonicalize(base_path) {
+        seen.insert(canon_base);
+    }
+    for p in &out {
+        seen.insert(fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+    }
+    for raw in cli_overlays {
+        let expanded = expand_tilde_path(&raw.to_string_lossy())?;
+        if !expanded.is_file() {
+            return Err(format!(
+                "overlay file does not exist: {}",
+                expanded.display()
+            ));
+        }
+        let key = fs::canonicalize(&expanded).unwrap_or_else(|_| expanded.clone());
+        if seen.insert(key) {
+            out.push(expanded);
+        }
+    }
+    Ok(out)
+}
+
+/// Parses `--mount <host:guest[:ro|:rw]>` into a [`HostBindMount`].
+///
+/// Expands leading `~` on host paths, validates normalized guest destinations
+/// (excluding `/`), and rejects unknown access modes.
+pub fn parse_mount_spec(spec: &str) -> Result<HostBindMount, String> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    let (host, guest, mode) = match parts.as_slice() {
+        [h, g] => (*h, *g, "rw"),
+        [h, g, m] => (*h, *g, *m),
+        _ => {
+            return Err(format!(
+                "invalid --mount '{spec}' (expected <host:guest[:ro|:rw]>)"
+            ))
+        }
+    };
+    if host.trim().is_empty() || guest.trim().is_empty() {
+        return Err(format!("empty host or guest path in --mount '{spec}'"));
+    }
+    if !is_normalized_absolute_path(guest) || guest == "/" {
+        return Err(format!(
+            "invalid guest path '{guest}' in --mount '{spec}' (must be normalized absolute path other than '/')"
+        ));
+    }
+    let read_only = match mode {
+        "ro" => true,
+        "rw" => false,
+        other => {
+            return Err(format!(
+                "invalid mount mode '{other}' in '{spec}' (expected ro or rw)"
+            ))
+        }
+    };
+    let host_path = expand_tilde_path(host)?;
+    Ok(HostBindMount {
+        host_path,
+        guest_path: guest.to_string(),
+        read_only,
+    })
+}
+
+/// Parses `--agent-dot <host:guest>` or a dot-relative shorthand (e.g. `.claude`).
+///
+/// Expands leading `~` on explicit host paths, validates normalized guest paths
+/// (excluding `/`), and resolves shorthand dot paths to `$HOME/<spec>:/root/<spec>`.
+pub fn parse_agent_dot_spec(spec: &str) -> Result<(PathBuf, String), String> {
+    if let Some((host, guest)) = spec.split_once(':') {
+        if host.trim().is_empty() || guest.trim().is_empty() {
+            return Err(format!("empty host or guest path in --agent-dot '{spec}'"));
+        }
+        if !is_normalized_absolute_path(guest) || guest == "/" {
+            return Err(format!(
+                "invalid guest path '{guest}' in --agent-dot '{spec}' (must be normalized absolute path other than '/')"
+            ));
+        }
+        let host_path = expand_tilde_path(host)?;
+        return Ok((host_path, guest.to_string()));
+    }
+    if spec.starts_with('.') {
+        let has_parent = Path::new(spec)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        if spec == "." || spec == ".." || has_parent || spec.contains('\\') {
+            return Err(format!("invalid --agent-dot shorthand '{spec}'"));
+        }
+        let home = env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("HOME must be set to resolve --agent-dot shorthand '{spec}'"))?;
+        return Ok((PathBuf::from(home).join(spec), format!("/root/{spec}")));
+    }
+    Err(format!(
+        "invalid --agent-dot '{spec}' (expected <host:guest> or dot-relative path)"
+    ))
+}
+
+/// Returns `true` when `args` request verbose `--debug` logging for `gshell`.
+///
+/// Matches a leading `--debug` before the subcommand, or `--debug` inside
+/// `gshell run` strictly before `--` and before the positional guest command.
+pub fn args_request_debug(args: &[String]) -> bool {
+    if args.first().map(String::as_str) == Some("--debug") {
+        return true;
+    }
+    if args.first().map(String::as_str) != Some("run") {
+        return false;
+    }
+    let mut idx = 1;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--" => return false,
+            "--debug" => return true,
+            "--policy" | "--overlay" | "--workdir" | "--agent" | "--agents-dir" | "--agent-dot"
+            | "--mount" | "--name" | "--rootfs" | "--rootfs-mode" | "--env" | "--env-from" => {
+                idx += 2;
+            }
+            "--no-overlays" | "--mirror-workdir" | "--standalone" | "--dry-run" | "-h"
+            | "--help" => {
+                idx += 1;
+            }
+            flag if flag.starts_with('-') => {
+                idx += 1;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Parses CLI arguments (excluding argv[0]) into a validated [`CliCommand`].
+///
+/// Fails loudly with contextual usage text on missing arguments or unknown flags.
+pub fn parse_cli<I>(args: I) -> Result<CliCommand, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let raw: Vec<String> = args.into_iter().collect();
+    let mut leading_debug = false;
+    let mut idx = 0;
+    while idx < raw.len() && raw[idx] == "--debug" {
+        leading_debug = true;
+        idx += 1;
+    }
+    if idx >= raw.len() || raw[idx] == "-h" || raw[idx] == "--help" {
+        return Err(usage_text());
+    }
+
+    let sub = raw[idx].as_str();
+    let rest = &raw[idx + 1..];
+    match sub {
+        "run" => {
+            let mut cmd = parse_run(rest)?;
+            if leading_debug {
+                if let CliCommand::Run(ref mut opts) = cmd {
+                    opts.debug = true;
+                }
+            }
+            Ok(cmd)
+        }
+        "ps" => parse_ps(rest),
+        "stop" => parse_stop(rest),
+        "clean" => parse_clean(rest),
+        "logs" => parse_logs(rest),
+        "policy" => parse_policy(rest),
+        "tools" => parse_tools(rest),
+        "rootfs" => parse_rootfs(rest),
+        "daemon" => parse_daemon(rest),
+        "sandbox" => parse_sandbox(rest),
+        "doctor" => parse_doctor(rest),
+        "__exec-runsc" => parse_internal_exec_runsc(rest),
+        "healthcheck" => {
+            if !rest.is_empty() {
+                return Err("gshell healthcheck takes no arguments".to_string());
+            }
+            Ok(CliCommand::Healthcheck)
+        }
+        other => Err(format!("unknown subcommand '{other}'\n\n{}", usage_text())),
+    }
+}
+
+/// Returns `true` when `key` is a valid POSIX environment variable identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+fn is_valid_env_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Returns `true` when `key` is reserved for `gshell` security/proxy plumbing.
+fn is_reserved_env_key(key: &str) -> bool {
+    matches!(
+        key,
+        "GSHELL_HMAC_SECRET"
+            | "GSHELL_SANDBOX_ID"
+            | "GSHELL_UPSTREAM_UDS"
+            | "GSHELL_UPSTREAM_TCP"
+            | "GSHELL_MCP_UPSTREAM_UDS"
+            | "GSHELL_MCP_UPSTREAM_TCP"
+            | "GSHELL_MCP_LOCAL_ADDR"
+            | "GSHELL_MCP_GATEWAY_UPSTREAM_UDS"
+            | "GSHELL_MCP_GATEWAY_UPSTREAM_TCP"
+            | "GSHELL_MCP_GATEWAY_LOCAL_ADDR"
+            | "GSHELL_GIT_SIGN_UPSTREAM_UDS"
+            | "GSHELL_GIT_SIGN_UPSTREAM_TCP"
+            | "GSHELL_GIT_SIGN_LOCAL_ADDR"
+            | "GSHELL_GIT_SIGN_FORMAT"
+            | "GSHELL_SANDBOX"
+            | "GSHELL_PROXY_PORT"
+            | "GSHELL_ALLOW_USERNS"
+            | "GSHELL_AGENT"
+            | "GSHELL_SANDBOX_DOT"
+    ) || matches!(
+        key.to_ascii_uppercase().as_str(),
+        "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"
+    )
+}
+
+/// Parses `gshell run` flags and trailing command arguments.
+///
+/// Supports `--` before the guest command as well as positional command start.
+fn parse_run(args: &[String]) -> Result<CliCommand, String> {
+    let mut policy_path = default_policy_path();
+    let mut policy_overlays: Vec<PathBuf> = Vec::new();
+    let mut no_overlays = false;
+    let mut workdir =
+        env::current_dir().map_err(|e| format!("failed to determine current directory: {e}"))?;
+    let mut mirror_workdir = false;
+    let mut agent: Option<AgentKind> = None;
+    let mut agents_dir = default_agents_dir();
+    let mut agent_dot: Option<(PathBuf, String)> = None;
+    let mut mounts: Vec<HostBindMount> = Vec::new();
+    let mut seen_mount_guests: BTreeSet<String> = BTreeSet::new();
+    let mut name: Option<String> = None;
+    let mut rootfs = default_rootfs_dir();
+    let mut rootfs_explicit = false;
+    let mut rootfs_mode: Option<String> = None;
+    let mut standalone = false;
+    let mut dry_run = false;
+    let mut debug = false;
+    let mut extra_env: BTreeMap<String, String> = BTreeMap::new();
+    let mut command: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    let mut after_sep = false;
+    while i < args.len() {
+        if after_sep {
+            command.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        match args[i].as_str() {
+            "--" => {
+                after_sep = true;
+            }
+            "--policy" => {
+                i += 1;
+                policy_path = PathBuf::from(require_arg(args, i, "--policy")?);
+            }
+            "--overlay" => {
+                i += 1;
+                policy_overlays.push(PathBuf::from(require_arg(args, i, "--overlay")?));
+            }
+            "--no-overlays" => {
+                no_overlays = true;
+            }
+            "--workdir" => {
+                i += 1;
+                workdir = PathBuf::from(require_arg(args, i, "--workdir")?);
+            }
+            "--mirror-workdir" => {
+                mirror_workdir = true;
+            }
+            "--agent" => {
+                i += 1;
+                agent = Some(AgentKind::parse(require_arg(args, i, "--agent")?)?);
+            }
+            "--agents-dir" => {
+                i += 1;
+                agents_dir = PathBuf::from(require_arg(args, i, "--agents-dir")?);
+            }
+            "--agent-dot" => {
+                i += 1;
+                agent_dot = Some(parse_agent_dot_spec(require_arg(args, i, "--agent-dot")?)?);
+            }
+            "--mount" => {
+                i += 1;
+                let m = parse_mount_spec(require_arg(args, i, "--mount")?)?;
+                if !seen_mount_guests.insert(m.guest_path.clone()) {
+                    return Err(format!("duplicate --mount destination '{}'", m.guest_path));
+                }
+                mounts.push(m);
+            }
+            "--name" => {
+                i += 1;
+                name = Some(require_arg(args, i, "--name")?.to_string());
+            }
+            "--rootfs" => {
+                i += 1;
+                rootfs = PathBuf::from(require_arg(args, i, "--rootfs")?);
+                rootfs_explicit = true;
+            }
+            "--rootfs-mode" => {
+                i += 1;
+                let mode = require_arg(args, i, "--rootfs-mode")?;
+                if !matches!(mode, "auto" | "host" | "image") {
+                    return Err(format!(
+                        "invalid --rootfs-mode '{mode}' (expected auto, host, or image)"
+                    ));
+                }
+                rootfs_mode = Some(mode.to_string());
+            }
+            "--env" => {
+                i += 1;
+                let spec = require_arg(args, i, "--env")?;
+                let (key, val) = spec
+                    .split_once('=')
+                    .ok_or_else(|| format!("invalid --env '{spec}' (expected KEY=VALUE)"))?;
+                if !is_valid_env_key(key) {
+                    return Err(format!(
+                        "invalid environment variable name '{key}' in --env"
+                    ));
+                }
+                if is_reserved_env_key(key) {
+                    return Err(format!(
+                        "environment variable '{key}' is reserved by gshell and cannot be overridden via --env"
+                    ));
+                }
+                extra_env.insert(key.to_string(), val.to_string());
+            }
+            "--env-from" => {
+                i += 1;
+                let key = require_arg(args, i, "--env-from")?;
+                if !is_valid_env_key(key) {
+                    return Err(format!(
+                        "invalid environment variable name '{key}' in --env-from"
+                    ));
+                }
+                if is_reserved_env_key(key) {
+                    return Err(format!(
+                        "environment variable '{key}' is reserved by gshell and cannot be overridden via --env-from"
+                    ));
+                }
+                let val = env::var(key)
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| {
+                        format!(
+                            "--env-from variable '{key}' is not set or empty in host environment"
+                        )
+                    })?;
+                extra_env.insert(key.to_string(), val);
+            }
+            "--standalone" => {
+                standalone = true;
+            }
+            "--dry-run" => {
+                dry_run = true;
+            }
+            "--debug" => {
+                debug = true;
+            }
+            "-h" | "--help" => return Err(usage_text()),
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown flag for `gshell run`: {flag}"));
+            }
+            _ => {
+                command.extend(args[i..].iter().cloned());
+                break;
+            }
+        }
+        i += 1;
+    }
+
+    if command.is_empty() {
+        if let Some(a) = agent {
+            command.push(a.binary_name().to_string());
+        } else {
+            return Err(
+                "`gshell run` requires a command to execute inside the sandbox".to_string(),
+            );
+        }
+    }
+
+    Ok(CliCommand::Run(RunOptions {
+        policy_path,
+        policy_overlays,
+        no_overlays,
+        workdir,
+        mirror_workdir,
+        agent,
+        agents_dir,
+        agent_dot,
+        mounts,
+        name,
+        rootfs,
+        rootfs_explicit,
+        rootfs_mode,
+        standalone,
+        dry_run,
+        debug,
+        extra_env,
+        command,
+    }))
+}
+
+/// Parses `gshell ps [--json]`.
+///
+/// Rejects unknown flags with a clear diagnostic error.
+fn parse_ps(args: &[String]) -> Result<CliCommand, String> {
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            other => return Err(format!("unknown argument for `gshell ps`: {other}")),
+        }
+    }
+    Ok(CliCommand::Ps { json })
+}
+
+/// Parses `gshell stop <sandbox_id>`.
+///
+/// Requires exactly one non-empty sandbox identifier.
+fn parse_stop(args: &[String]) -> Result<CliCommand, String> {
+    if args.len() != 1 || args[0].starts_with('-') {
+        return Err("Usage: gshell stop <sandbox_id>".to_string());
+    }
+    Ok(CliCommand::Stop {
+        sandbox_id: args[0].clone(),
+    })
+}
+
+/// Parses `gshell clean [--max-age-hours <n>] [--all] [--json]`.
+///
+/// Defaults `--max-age-hours` to 24 when omitted.
+fn parse_clean(args: &[String]) -> Result<CliCommand, String> {
+    let mut max_age_hours = 24u64;
+    let mut all = false;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--max-age-hours" => {
+                i += 1;
+                let raw = require_arg(args, i, "--max-age-hours")?;
+                max_age_hours = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --max-age-hours value: {raw}"))?;
+            }
+            "--all" => all = true,
+            "--json" => json = true,
+            other => return Err(format!("unknown argument for `gshell clean`: {other}")),
+        }
+        i += 1;
+    }
+    Ok(CliCommand::Clean {
+        max_age_hours,
+        all,
+        json,
+    })
+}
+
+/// Parses `gshell logs [--sandbox <id>] [--limit <n>] [--json]`.
+///
+/// Defaults `--limit` to 100 events when omitted.
+fn parse_logs(args: &[String]) -> Result<CliCommand, String> {
+    let mut sandbox: Option<String> = None;
+    let mut limit = 100usize;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sandbox" => {
+                i += 1;
+                sandbox = Some(require_arg(args, i, "--sandbox")?.to_string());
+            }
+            "--limit" => {
+                i += 1;
+                let raw = require_arg(args, i, "--limit")?;
+                limit = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --limit value: {raw}"))?;
+            }
+            "--json" => json = true,
+            other => return Err(format!("unknown argument for `gshell logs`: {other}")),
+        }
+        i += 1;
+    }
+    Ok(CliCommand::Logs {
+        sandbox,
+        limit,
+        json,
+    })
+}
+
+/// Parses `gshell policy lint [<policy.yaml>] [--json]`.
+///
+/// Uses [`default_policy_path`] when no explicit policy file argument is given.
+fn parse_policy(args: &[String]) -> Result<CliCommand, String> {
+    if args.is_empty() || args[0] != "lint" {
+        return Err(
+            "Usage: gshell policy lint [<policy.yaml>] [--overlay <path>...] [--no-overlays] [--json]"
+                .to_string(),
+        );
+    }
+    let mut policy_path = default_policy_path();
+    let mut policy_overlays: Vec<PathBuf> = Vec::new();
+    let mut no_overlays = false;
+    let mut json = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--overlay" => {
+                i += 1;
+                policy_overlays.push(PathBuf::from(require_arg(args, i, "--overlay")?));
+            }
+            "--no-overlays" => no_overlays = true,
+            "--json" => json = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown argument for `gshell policy lint`: {flag}"));
+            }
+            path => policy_path = PathBuf::from(path),
+        }
+        i += 1;
+    }
+    Ok(CliCommand::PolicyLint {
+        policy_path,
+        policy_overlays,
+        no_overlays,
+        json,
+    })
+}
+
+/// Parses `gshell tools list|verify|sync|install ...`.
+///
+/// Resolves default manifest, rootfs, and architecture when flags are omitted.
+fn parse_tools(args: &[String]) -> Result<CliCommand, String> {
+    if args.is_empty() {
+        return Err("Usage: gshell tools <list|verify|sync|install> [options]".to_string());
+    }
+    let action = args[0].as_str();
+    let mut manifest = default_tools_manifest_path();
+    let mut overlays: Vec<PathBuf> = Vec::new();
+    let mut no_overlays = false;
+    let mut rootfs_opt: Option<PathBuf> = None;
+    let mut arch = default_host_arch();
+    let mut agents: Vec<AgentKind> = Vec::new();
+    let mut agents_dir = default_agents_dir();
+    let mut dry_run = false;
+    let mut positional: Option<String> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--manifest" => {
+                i += 1;
+                manifest = PathBuf::from(require_arg(args, i, "--manifest")?);
+            }
+            "--overlay" => {
+                i += 1;
+                overlays.push(PathBuf::from(require_arg(args, i, "--overlay")?));
+            }
+            "--no-overlays" => no_overlays = true,
+            "--rootfs" => {
+                i += 1;
+                rootfs_opt = Some(PathBuf::from(require_arg(args, i, "--rootfs")?));
+            }
+            "--arch" => {
+                i += 1;
+                arch = require_arg(args, i, "--arch")?.to_string();
+            }
+            "--agents" => {
+                i += 1;
+                for a in AgentKind::parse_csv(require_arg(args, i, "--agents")?)? {
+                    if !agents.contains(&a) {
+                        agents.push(a);
+                    }
+                }
+            }
+            "--agent" => {
+                i += 1;
+                let a = AgentKind::parse(require_arg(args, i, "--agent")?)?;
+                if !agents.contains(&a) {
+                    agents.push(a);
+                }
+            }
+            "--agents-dir" => {
+                i += 1;
+                agents_dir = PathBuf::from(require_arg(args, i, "--agents-dir")?);
+            }
+            "--dry-run" => dry_run = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown flag for `gshell tools`: {flag}"));
+            }
+            val => {
+                if positional.is_some() {
+                    return Err(format!("unexpected positional argument: {val}"));
+                }
+                positional = Some(val.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    match action {
+        "list" => {
+            if positional.is_some() {
+                return Err("`gshell tools list` takes no positional arguments".to_string());
+            }
+            Ok(CliCommand::Tools(ToolsCommand::List {
+                manifest,
+                overlays,
+                no_overlays,
+            }))
+        }
+        "verify" => Ok(CliCommand::Tools(ToolsCommand::Verify {
+            manifest,
+            overlays,
+            no_overlays,
+            rootfs: rootfs_opt,
+            arch,
+            agents,
+            agents_dir,
+        })),
+        "sync" => Ok(CliCommand::Tools(ToolsCommand::Sync {
+            manifest,
+            overlays,
+            no_overlays,
+            rootfs: rootfs_opt.unwrap_or_else(default_rootfs_dir),
+            arch,
+            agents,
+            agents_dir,
+        })),
+        "install" => Ok(CliCommand::Tools(ToolsCommand::Install {
+            tool: positional,
+            manifest,
+            overlays,
+            no_overlays,
+            rootfs: rootfs_opt.unwrap_or_else(default_rootfs_dir),
+            arch,
+            agents,
+            agents_dir,
+            dry_run,
+        })),
+        other => Err(format!("unknown `gshell tools` subcommand: {other}")),
+    }
+}
+
+/// Parses `gshell rootfs pull|build ...`.
+///
+/// Shares `--manifest`, `--rootfs`, `--arch`, and `--dry-run` handling across actions.
+fn parse_rootfs(args: &[String]) -> Result<CliCommand, String> {
+    if args.is_empty() {
+        return Err("Usage: gshell rootfs <pull|build> [options]".to_string());
+    }
+    let action = args[0].as_str();
+    let mut manifest = default_tools_manifest_path();
+    let mut rootfs = default_rootfs_dir();
+    let mut arch = default_host_arch();
+    let mut agents: Vec<AgentKind> = Vec::new();
+    let mut agents_dir = default_agents_dir();
+    let mut dry_run = false;
+
+    let mut overlays: Vec<PathBuf> = Vec::new();
+    let mut no_overlays = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--manifest" => {
+                i += 1;
+                manifest = PathBuf::from(require_arg(args, i, "--manifest")?);
+            }
+            "--overlay" => {
+                i += 1;
+                overlays.push(PathBuf::from(require_arg(args, i, "--overlay")?));
+            }
+            "--no-overlays" => no_overlays = true,
+            "--rootfs" => {
+                i += 1;
+                rootfs = PathBuf::from(require_arg(args, i, "--rootfs")?);
+            }
+            "--arch" => {
+                i += 1;
+                arch = require_arg(args, i, "--arch")?.to_string();
+            }
+            "--agents" => {
+                i += 1;
+                for a in AgentKind::parse_csv(require_arg(args, i, "--agents")?)? {
+                    if !agents.contains(&a) {
+                        agents.push(a);
+                    }
+                }
+            }
+            "--agent" => {
+                i += 1;
+                let a = AgentKind::parse(require_arg(args, i, "--agent")?)?;
+                if !agents.contains(&a) {
+                    agents.push(a);
+                }
+            }
+            "--agents-dir" => {
+                i += 1;
+                agents_dir = PathBuf::from(require_arg(args, i, "--agents-dir")?);
+            }
+            "--dry-run" => dry_run = true,
+            other => return Err(format!("unknown flag for `gshell rootfs`: {other}")),
+        }
+        i += 1;
+    }
+
+    match action {
+        "pull" => Ok(CliCommand::Rootfs(RootfsCommand::Pull {
+            manifest,
+            overlays,
+            no_overlays,
+            rootfs,
+            arch,
+            dry_run,
+        })),
+        "build" => Ok(CliCommand::Rootfs(RootfsCommand::Build {
+            manifest,
+            overlays,
+            no_overlays,
+            rootfs,
+            arch,
+            agents,
+            agents_dir,
+            dry_run,
+        })),
+        other => Err(format!("unknown `gshell rootfs` subcommand: {other}")),
+    }
+}
+
+/// Parses `gshell sandbox register --policy <path> --workdir <dir> [--agent <name>] [--name <name>] --secret-file <path> [--json]`.
+///
+/// Requires `--secret-file` so generated sandbox secrets are written `0600` and
+/// never printed to stdout or stderr.
+fn parse_sandbox(args: &[String]) -> Result<CliCommand, String> {
+    if args.is_empty() || args[0] != "register" {
+        return Err(
+            "Usage: gshell sandbox register --policy <path> --workdir <dir> [--agent <name>] [--name <name>] --secret-file <path> [--json]"
+                .to_string(),
+        );
+    }
+    let mut policy_path: Option<PathBuf> = None;
+    let mut policy_overlays: Vec<PathBuf> = Vec::new();
+    let mut no_overlays = false;
+    let mut workdir: Option<PathBuf> = None;
+    let mut name: Option<String> = None;
+    let mut secret_file: Option<PathBuf> = None;
+    let mut agent: Option<AgentKind> = None;
+    let mut json = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--policy" => {
+                i += 1;
+                policy_path = Some(PathBuf::from(require_arg(args, i, "--policy")?));
+            }
+            "--overlay" => {
+                i += 1;
+                policy_overlays.push(PathBuf::from(require_arg(args, i, "--overlay")?));
+            }
+            "--no-overlays" => no_overlays = true,
+            "--workdir" => {
+                i += 1;
+                workdir = Some(PathBuf::from(require_arg(args, i, "--workdir")?));
+            }
+            "--agent" => {
+                i += 1;
+                agent = Some(AgentKind::parse(require_arg(args, i, "--agent")?)?);
+            }
+            "--name" => {
+                i += 1;
+                name = Some(require_arg(args, i, "--name")?.to_string());
+            }
+            "--secret-file" => {
+                i += 1;
+                secret_file = Some(PathBuf::from(require_arg(args, i, "--secret-file")?));
+            }
+            "--json" => json = true,
+            other => {
+                return Err(format!(
+                    "unknown argument for `gshell sandbox register`: {other}"
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let policy_path = policy_path
+        .ok_or_else(|| "`gshell sandbox register` requires --policy <path>".to_string())?;
+    let workdir =
+        workdir.ok_or_else(|| "`gshell sandbox register` requires --workdir <dir>".to_string())?;
+    let secret_file = secret_file
+        .ok_or_else(|| "`gshell sandbox register` requires --secret-file <path>".to_string())?;
+
+    Ok(CliCommand::SandboxRegister {
+        policy_path,
+        policy_overlays,
+        no_overlays,
+        workdir,
+        name,
+        secret_file,
+        agent,
+        json,
+    })
+}
+
+/// Parses `gshell daemon start|stop|status`.
+///
+/// Rejects missing or extra arguments with usage guidance.
+fn parse_daemon(args: &[String]) -> Result<CliCommand, String> {
+    if args.len() != 1 {
+        return Err("Usage: gshell daemon <start|stop|status>".to_string());
+    }
+    match args[0].as_str() {
+        "start" => Ok(CliCommand::Daemon(DaemonAction::Start)),
+        "stop" => Ok(CliCommand::Daemon(DaemonAction::Stop)),
+        "status" => Ok(CliCommand::Daemon(DaemonAction::Status)),
+        other => Err(format!("unknown `gshell daemon` action: {other}")),
+    }
+}
+
+/// Parses `gshell doctor [--json]`.
+///
+/// Rejects unexpected flags.
+fn parse_doctor(args: &[String]) -> Result<CliCommand, String> {
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            other => return Err(format!("unknown argument for `gshell doctor`: {other}")),
+        }
+    }
+    Ok(CliCommand::Doctor { json })
+}
+
+/// Parses internal `__exec-runsc [--landlock-plan <path>] -- <runsc_bin> [args...]`.
+///
+/// Invoked by `runner.rs` inside `systemd-run --user --scope` so rootless userns
+/// entry and Landlock enforcement happen directly before `execv(runsc)`.
+fn parse_internal_exec_runsc(args: &[String]) -> Result<CliCommand, String> {
+    let mut landlock_plan: Option<PathBuf> = None;
+    let mut tail: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--landlock-plan" => {
+                i += 1;
+                landlock_plan = Some(PathBuf::from(require_arg(args, i, "--landlock-plan")?));
+            }
+            "--" => {
+                tail.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            other => {
+                return Err(format!("unknown flag for `__exec-runsc`: {other}"));
+            }
+        }
+        i += 1;
+    }
+    if tail.is_empty() {
+        return Err("`__exec-runsc` requires `-- <runsc_bin> [args...]`".to_string());
+    }
+    let runsc_bin = PathBuf::from(tail.remove(0));
+    Ok(CliCommand::InternalExecRunsc {
+        landlock_plan,
+        runsc_bin,
+        runsc_args: tail,
+    })
+}
+
+/// Fetches a flag value at `idx`, failing loudly when missing.
+///
+/// Prevents silent defaults when a CLI option is passed without a value.
+fn require_arg<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<&'a str, String> {
+    args.get(idx)
+        .map(String::as_str)
+        .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+/// Returns a concise multi-line help string for `gshell`.
+///
+/// Displayed on `--help` or top-level parsing failures.
+pub fn usage_text() -> String {
+    [
+        "gshell - gVisor / SentryDarwin agent sandbox CLI",
+        "",
+        "Usage:",
+        "  gshell [--debug] run [--policy <path>] [--overlay <path>...] [--no-overlays] [--workdir <dir>] [--agent <claude|codex|agy|opencode>]",
+        "             [--agents-dir <dir>] [--agent-dot <host:guest>]",
+        "             [--mount <host:guest[:ro|:rw]>...] [--env KEY=VALUE] [--env-from KEY] [--name <name>] [--rootfs <dir>]",
+        "             [--rootfs-mode <auto|host|image>] [--mirror-workdir] [--standalone] [--dry-run] [--debug] [--] [<cmd> [args...]]",
+        "  gshell ps [--json]",
+        "  gshell stop <sandbox_id>",
+        "  gshell clean [--max-age-hours <n>] [--all] [--json]",
+        "  gshell logs [--sandbox <id>] [--limit <n>] [--json]",
+        "  gshell policy lint [<policy.yaml>] [--overlay <path>...] [--no-overlays] [--json]",
+        "  gshell tools <list|verify|sync|install> [<tool>] [--manifest <tools.yaml>]",
+        "               [--overlay <path>...] [--no-overlays] [--rootfs <dir>] [--arch <amd64|arm64>]",
+        "               [--agents <csv>] [--agent <name>] [--agents-dir <dir>] [--dry-run]",
+        "  gshell rootfs <pull|build> [--manifest <tools.yaml>] [--overlay <path>...] [--no-overlays]",
+        "                [--rootfs <dir>] [--arch <amd64|arm64>] [--agents <csv>] [--agent <name>]",
+        "                [--agents-dir <dir>] [--dry-run]",
+        "  gshell daemon <start|stop|status>",
+        "  gshell sandbox register --policy <path> [--overlay <path>...] [--no-overlays] --workdir <dir> [--agent <name>] [--name <name>] --secret-file <path> [--json]",
+        "  gshell doctor [--json]",
+        "  gshell healthcheck",
+    ]
+    .join("\n")
+}
+
+/// Resolves the path to a sibling binary (for example `gshelld`) or falls back to `PATH`.
+///
+/// Checks the directory of `std::env::current_exe()` first so workspace/target
+/// builds resolve cleanly without requiring global installation.
+pub fn find_companion_binary(name: &str) -> PathBuf {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(name)
+}
+
+/// Checks whether an executable `binary` exists on `PATH` or as an explicit path.
+///
+/// Returns its resolved `PathBuf` when found and executable.
+pub fn find_executable_on_path(binary: &str) -> Option<PathBuf> {
+    let p = Path::new(binary);
+    if p.components().count() > 1 {
+        return if p.is_file() {
+            Some(p.to_path_buf())
+        } else {
+            None
+        };
+    }
+    let path_env = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_env) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}

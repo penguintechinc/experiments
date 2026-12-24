@@ -1,0 +1,10 @@
+[package]
+name = "gshell-guest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure-std in-sandbox PID-1 init and /proc-attributing local CONNECT proxy bridge for gshell"
+
+[dependencies]
