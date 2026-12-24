@@ -21,6 +21,11 @@ on:
         type: string
         required: false
         default: ''
+      build_macos:
+        description: Build macOS 26+ arm64 packages (manual only)
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -170,8 +175,9 @@ jobs:
 
   build-macos-arm64:
     needs: prepare
+    if: github.event_name == 'workflow_dispatch' && inputs.build_macos == true
     name: build darwin-arm64
-    # Apple Silicon macOS 26+ runner exception: dal2alpha is Linux Kubernetes only.
+    # Apple Silicon macOS 26+ runner exception (manual only): dal2alpha is Linux Kubernetes only.
     runs-on: macos-26
     timeout-minutes: 45
     defaults:
@@ -226,6 +232,11 @@ jobs:
 
   publish:
     needs: [prepare, build-linux, build-macos-arm64]
+    if: >-
+      !failure() && !cancelled() &&
+      needs.prepare.result == 'success' &&
+      needs.build-linux.result == 'success' &&
+      (needs.build-macos-arm64.result == 'success' || needs.build-macos-arm64.result == 'skipped')
     runs-on:
       group: dal2alpha
     timeout-minutes: 15
@@ -238,14 +249,20 @@ jobs:
           merge-multiple: true
 
       - name: Verify package counts and combined SHA256SUMS
+        env:
+          MACOS_RESULT: ${{ needs.build-macos-arm64.result }}
         run: |
           set -euo pipefail
           mkdir -p release-assets
           find artifacts -maxdepth 2 -type f \( -name '*.tar.gz' -o -name '*.deb' -o -name '*.rpm' -o -name '*.pkg' \) -exec cp {} release-assets/ \;
+          expected=6
+          if [ "$MACOS_RESULT" = "success" ]; then
+            expected=8
+          fi
           count="$(find release-assets -maxdepth 1 -type f | wc -l | tr -d ' ')"
-          echo "Collected release packages: ${count} (expected 8)"
-          if [ "$count" -ne 8 ]; then
-            echo "Expected 8 packages (3 linux-amd64 + 3 linux-arm64 + 2 darwin-arm64), found ${count}" >&2
+          echo "Collected release packages: ${count} (expected ${expected})"
+          if [ "$count" -ne "$expected" ]; then
+            echo "Expected ${expected} packages, found ${count}" >&2
             ls -la release-assets >&2
             exit 1
           fi
