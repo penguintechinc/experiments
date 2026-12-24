@@ -1,7 +1,7 @@
 # Build and package the Orca plugin at gvisor-sandbox/integrations/orca-plugin.
 # - Runs on the dal2alpha self-hosted runner group only (no GitHub-hosted fallback).
 # - The plugin is plain TypeScript loaded directly by Orca: there is no compile step.
-#   "Build" means: test via `make test-orca-plugin`, validate orca-plugin.json and its
+#   "Build" means: test with `node --test`, validate orca-plugin.json and its
 #   main entry, package the directory (tests and node_modules excluded) and checksum it.
 # - The Orca CLI is NOT required on the runner; install into Orca is a separate, local step.
 # - Public repo + self-hosted runner: fork PRs are skipped by the job-level guard below so
@@ -14,14 +14,12 @@ on:
   pull_request:
     paths:
       - 'gvisor-sandbox/integrations/orca-plugin/**'
-      - 'gvisor-sandbox/Makefile'
       - '.github/workflows/gvisor-sandbox-orca-plugin.yml'
   push:
     branches:
       - main
     paths:
       - 'gvisor-sandbox/integrations/orca-plugin/**'
-      - 'gvisor-sandbox/Makefile'
       - '.github/workflows/gvisor-sandbox-orca-plugin.yml'
   workflow_dispatch:
 
@@ -49,20 +47,24 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+
       - name: Preflight runner tools
         run: |
           set -euo pipefail
-          command -v make >/dev/null || { echo "make is required on the runner" >&2; exit 1; }
           command -v python3 >/dev/null || { echo "python3 is required on the runner" >&2; exit 1; }
-          command -v node >/dev/null || { echo "node is required on the runner (plugin tests run under node)" >&2; exit 1; }
-          node -e 'const m = Number(process.versions.node.split(".")[0]); if (m < 20) { console.error("node >= 20 required, found " + process.version); process.exit(1); }'
           test -d "$PLUGIN_DIR" || { echo "Plugin directory missing: gvisor-sandbox/$PLUGIN_DIR" >&2; exit 1; }
           echo "node $(node --version), python3 $(python3 --version 2>&1)"
 
-      - name: Test plugin (make test-orca-plugin)
+      # Same command as `make test-orca-plugin`; the dal2alpha runners have no make.
+      - name: Test plugin
         run: |
           set -euo pipefail
-          make test-orca-plugin
+          cd "$PLUGIN_DIR"
+          node --test tests/*.test.mjs
 
       - name: Validate orca-plugin.json and main entry
         run: |
