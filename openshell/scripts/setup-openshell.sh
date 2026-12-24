@@ -233,6 +233,11 @@ setup_vmm_darwin() {
   else
     warn "kern.hv_support != 1 — hardware virtualization may not be available on this host"
   fi
+  if command -v container >/dev/null 2>&1; then
+    ok "Apple Containerization CLI (container) detected — preferred for local image builds, SearXNG, and BuildKit on macOS"
+  else
+    info "Tip: on macOS 26+ Apple Silicon, install Apple's Containerization CLI ('container') to build images and run SearXNG/BuildKit in native microVMs without Docker Desktop"
+  fi
 }
 
 # install_default_config <repo_root> <config_dir> <dest_bin_dir> <force_config> <dry_run>
@@ -244,7 +249,7 @@ install_default_config() {
   local cleanup_src="${repo_root}/scripts/openshell-cleanup.sh"
   local cleanup_dst="${dest}/openshell-cleanup"
 
-  for cfg_name in agent-policy.yaml gateway.toml; do
+  for cfg_name in agent-policy.yaml gateway.toml buildkitd.toml; do
     cfg_src="${repo_root}/config/openshell/${cfg_name}"
     cfg_dst="${config_dir}/${cfg_name}"
     if [ -f "$cfg_src" ]; then
@@ -270,6 +275,18 @@ install_default_config() {
     fi
   fi
 
+  local bk_launcher_src="${repo_root}/scripts/openshell-buildkitd.sh"
+  local bk_launcher_dst="${dest}/openshell-buildkitd"
+  if [ -f "$bk_launcher_src" ]; then
+    if [ "$dry_run" = "1" ]; then
+      info "[dry-run] Would install BuildKit launcher ${bk_launcher_src} -> ${bk_launcher_dst}"
+    else
+      mkdir -p "$dest"
+      install -m 0755 "$bk_launcher_src" "$bk_launcher_dst"
+      ok "Installed BuildKit host launcher: ${bk_launcher_dst}"
+    fi
+  fi
+
   if [ -f "$cleanup_src" ]; then
     if [ "$dry_run" = "1" ]; then
       info "[dry-run] Would install cleanup script ${cleanup_src} -> ${cleanup_dst}"
@@ -288,7 +305,7 @@ install_default_config() {
       agy)      agent_dot=".gemini" ;;
       opencode) agent_dot=".config/opencode" ;;
     esac
-    exec_cmd="eval \"\$(gnome-keyring-daemon --start --components=secrets 2>/dev/null || true)\" && cd /workspace/project && exec ${agent} \"\$@\""
+    exec_cmd="eval \"\$(gnome-keyring-daemon --start --components=secrets 2>/dev/null || true)\" && if [ -f \"/sandbox/${agent_dot}/kube/config\" ]; then mkdir -p /sandbox/.kube && chmod 0700 /sandbox/.kube && ln -sfn \"/sandbox/${agent_dot}/kube/config\" /sandbox/.kube/config; fi && if [ -f \"/sandbox/${agent_dot}/buildkit/ca.pem\" ]; then mkdir -p /sandbox/.buildkit && chmod 0700 /sandbox/.buildkit && ln -sfn \"/sandbox/${agent_dot}/buildkit/ca.pem\" /sandbox/.buildkit/ca.pem && ln -sfn \"/sandbox/${agent_dot}/buildkit/cert.pem\" /sandbox/.buildkit/cert.pem && ln -sfn \"/sandbox/${agent_dot}/buildkit/key.pem\" /sandbox/.buildkit/key.pem; fi && if [ -f \"/sandbox/${agent_dot}/docker/buildx/instances/openshell-remote\" ]; then mkdir -p /sandbox/.docker/buildx/instances && chmod 0700 /sandbox/.docker && ln -sfn \"/sandbox/${agent_dot}/docker/buildx/current\" /sandbox/.docker/buildx/current && ln -sfn \"/sandbox/${agent_dot}/docker/buildx/instances/openshell-remote\" /sandbox/.docker/buildx/instances/openshell-remote; fi && if [ -n \"\${SANDBOX_WORKDIR:-}\" ] && [ \"\$SANDBOX_WORKDIR\" != \"/workspace/project\" ] && { [ ! -d /workspace/project ] || [ -L /workspace/project ]; }; then ln -sfn \"\$SANDBOX_WORKDIR\" /workspace/project 2>/dev/null || true; fi && cd \"\${SANDBOX_WORKDIR:-/workspace/project}\" && exec ${agent} \"\$@\""
     wrap_dst="${dest}/openshell-wrap-${agent}"
     if [ "$dry_run" = "1" ]; then
       info "[dry-run] Would install agent wrapper ${wrap_dst}"
@@ -297,13 +314,18 @@ install_default_config() {
       cat > "$wrap_dst" <<EOF
 #!/usr/bin/env bash
 # Wrapper for IDE / custom-command launchers (e.g. Orca) to run ${agent} inside an OpenShell microVM:
-# - Active project dir (\$PWD) mounted read-write at /workspace/project
+# - Active project dir (\$PWD) mounted read-write at the same path (\$PWD) in the VM (with /workspace/project symlink)
 # - ~/${agent_dot} mounted read-write at /sandbox/${agent_dot} (VM \$HOME=/sandbox)
 # - Bind mount #3: if \$PWD is a git worktree, mounts parent .git dir at /workspace/.git-common
 #   with GIT_DIR/GIT_WORK_TREE (using baked /sandbox/.agents from the VM image); otherwise mounts
 #   host ~/.agents read-only at /sandbox/.agents
+# - Kubeconfig synced from ~/.config/openshell/kubeconfig (fallback ~/.kube/config) to
+#   ~/${agent_dot}/kube/config (0600) and symlinked to /sandbox/.kube/config inside the VM
+# - Remote BuildKit client mTLS certs (client/ only; never CA/server keys) synced to
+#   ~/${agent_dot}/buildkit/ + buildx remote builder config written (opt-out: OPENSHELL_BUILDKIT=none)
+# - DIGITALOCEAN_ACCESS_TOKEN resolved on the host and injected via --env-from (never on argv)
 # - Telemetry/stats disabled via env vars
-# - Private, VM-local dbus-run-session + gnome-keyring backed by ~/${agent_dot}/xdg-data/keyrings
+# - Private, VM-local dbus-run-session + gnome-keyring backed by ~/${agent_dot}/xdg-data/keyrings$(if [ "$agent" = "agy" ]; then printf '\n# - Rewrites host Orca --gemini-dir/--app-data-dir/--log-file/--add-dir paths into VM mounts\n#   and restores missing migrated conversation DBs into ~/.gemini/antigravity-cli'; fi)
 set -euo pipefail
 _img="\${OPENSHELL_SANDBOX_IMAGE:-}"
 if [ -z "\$_img" ] && [ -f "\${XDG_DATA_HOME:-\$HOME/.local/share}/openshell/agent-rootfs.tar.gz" ]; then
@@ -318,8 +340,76 @@ if [ -d "\$HOME/${agent_dot}" ]; then
     chmod 0600 "\$_kdir/default" "\$_kdir/login.keyring"
   fi
 fi
+_kube_synced=0
+_kube_src=""
+case "\${OPENSHELL_KUBECONFIG:-}" in
+  none|/dev/null)
+    _kube_src=""
+    ;;
+  "")
+    if [ -f "\${OPENSHELL_CONFIG_DIR:-${config_dir}}/kubeconfig" ] && [ -r "\${OPENSHELL_CONFIG_DIR:-${config_dir}}/kubeconfig" ]; then
+      _kube_src="\${OPENSHELL_CONFIG_DIR:-${config_dir}}/kubeconfig"
+    elif [ -f "\$HOME/.kube/config" ] && [ -r "\$HOME/.kube/config" ]; then
+      _kube_src="\$HOME/.kube/config"
+    fi
+    ;;
+  *)
+    if [ -f "\${OPENSHELL_KUBECONFIG}" ] && [ -r "\${OPENSHELL_KUBECONFIG}" ]; then
+      _kube_src="\${OPENSHELL_KUBECONFIG}"
+    fi
+    ;;
+esac
+if [ -d "\$HOME/${agent_dot}" ] && [ -n "\$_kube_src" ]; then
+  _kube_dir="\$HOME/${agent_dot}/kube"
+  mkdir -p "\$_kube_dir" && chmod 0700 "\$_kube_dir"
+  (
+    umask 077
+    cp -L "\$_kube_src" "\${_kube_dir}/config.tmp.\$\$" && chmod 0600 "\${_kube_dir}/config.tmp.\$\$" && mv -f "\${_kube_dir}/config.tmp.\$\$" "\${_kube_dir}/config"
+  )
+  _kube_synced=1
+fi
+_bk_synced=0
+_bk_port="\${OPENSHELL_BUILDKIT_PORT:-1234}"
+_bk_tls_dir="\${OPENSHELL_BUILDKIT_TLS_DIR:-\${XDG_STATE_HOME:-\$HOME/.local/state}/openshell/buildkit-tls}"
+case "\${OPENSHELL_BUILDKIT:-}" in
+  none|0|false|off)
+    _bk_synced=0
+    ;;
+  *)
+    if [ -d "\$HOME/${agent_dot}" ] \
+      && [ -r "\${_bk_tls_dir}/client/ca.pem" ] \
+      && [ -r "\${_bk_tls_dir}/client/cert.pem" ] \
+      && [ -r "\${_bk_tls_dir}/client/key.pem" ]; then
+      case "\$_bk_port" in
+        ''|0*|*[!0-9]*)
+          echo "openshell-wrap-${agent}: invalid OPENSHELL_BUILDKIT_PORT '\$_bk_port'" >&2
+          exit 1
+          ;;
+      esac
+      if [ "\$_bk_port" -lt 1 ] || [ "\$_bk_port" -gt 65535 ]; then
+        echo "openshell-wrap-${agent}: invalid OPENSHELL_BUILDKIT_PORT '\$_bk_port'" >&2
+        exit 1
+      fi
+      _bk_dst="\$HOME/${agent_dot}/buildkit"
+      _bx_dst="\$HOME/${agent_dot}/docker/buildx"
+      mkdir -p "\$_bk_dst" "\${_bx_dst}/instances"
+      chmod 0700 "\$_bk_dst" "\$HOME/${agent_dot}/docker" "\$_bx_dst" "\${_bx_dst}/instances"
+      (
+        umask 077
+        cp -L "\${_bk_tls_dir}/client/ca.pem" "\${_bk_dst}/ca.pem.tmp.\$\$" && chmod 0644 "\${_bk_dst}/ca.pem.tmp.\$\$" && mv -f "\${_bk_dst}/ca.pem.tmp.\$\$" "\${_bk_dst}/ca.pem"
+        cp -L "\${_bk_tls_dir}/client/cert.pem" "\${_bk_dst}/cert.pem.tmp.\$\$" && chmod 0644 "\${_bk_dst}/cert.pem.tmp.\$\$" && mv -f "\${_bk_dst}/cert.pem.tmp.\$\$" "\${_bk_dst}/cert.pem"
+        cp -L "\${_bk_tls_dir}/client/key.pem" "\${_bk_dst}/key.pem.tmp.\$\$" && chmod 0600 "\${_bk_dst}/key.pem.tmp.\$\$" && mv -f "\${_bk_dst}/key.pem.tmp.\$\$" "\${_bk_dst}/key.pem"
+        printf '%s\n' '{"Key":"unix:///var/run/docker.sock","Name":"openshell-remote","Global":false}' > "\${_bx_dst}/current.tmp.\$\$"
+        chmod 0600 "\${_bx_dst}/current.tmp.\$\$" && mv -f "\${_bx_dst}/current.tmp.\$\$" "\${_bx_dst}/current"
+        printf '%s\n' "{\"Name\":\"openshell-remote\",\"Driver\":\"remote\",\"Nodes\":[{\"Name\":\"openshell-remote0\",\"Endpoint\":\"tcp://host.openshell.internal:\${_bk_port}\",\"Platforms\":null,\"DriverOpts\":{\"cacert\":\"/sandbox/.buildkit/ca.pem\",\"cert\":\"/sandbox/.buildkit/cert.pem\",\"key\":\"/sandbox/.buildkit/key.pem\"},\"Flags\":null,\"Files\":null}],\"Dynamic\":false}" > "\${_bx_dst}/instances/openshell-remote.tmp.\$\$"
+        chmod 0600 "\${_bx_dst}/instances/openshell-remote.tmp.\$\$" && mv -f "\${_bx_dst}/instances/openshell-remote.tmp.\$\$" "\${_bx_dst}/instances/openshell-remote"
+      )
+      _bk_synced=1
+    fi
+    ;;
+esac
 _pwd="\$(pwd -P)"
-_mounts="{\\"type\\":\\"bind\\",\\"source\\":\\"\${_pwd}\\",\\"target\\":\\"/workspace/project\\",\\"read_only\\":false}"
+_mounts="{\\"type\\":\\"bind\\",\\"source\\":\\"\${_pwd}\\",\\"target\\":\\"\${_pwd}\\",\\"read_only\\":false}"
 if [ -d "\$HOME/${agent_dot}" ]; then
   _mounts="\${_mounts},{\\"type\\":\\"bind\\",\\"source\\":\\"\$HOME/${agent_dot}\\",\\"target\\":\\"/sandbox/${agent_dot}\\",\\"read_only\\":false}"
 fi
@@ -360,6 +450,43 @@ fi
 if [ -z "\$_gh_token" ] && command -v gh >/dev/null 2>&1; then
   _gh_token="\$(gh auth token 2>/dev/null || true)"
 fi
+# Resolve DigitalOcean token on the host (never logged, never passed on argv; injected via --env-from DIGITALOCEAN_ACCESS_TOKEN):
+#   1. Already exported DIGITALOCEAN_ACCESS_TOKEN
+#   2. Host keychain (service=penguintech-openshell, account=DIGITALOCEAN_ACCESS_TOKEN) or 0600 keys.env
+#   3. Safe single-context fallback to host doctl config.yaml (only when context is unset or default)
+_do_token="\${DIGITALOCEAN_ACCESS_TOKEN:-}"
+if [ -z "\$_do_token" ] && command -v secret-tool >/dev/null 2>&1; then
+  _do_token="\$(secret-tool lookup service "\${OPENSHELL_KEYCHAIN_SERVICE:-penguintech-openshell}" account DIGITALOCEAN_ACCESS_TOKEN 2>/dev/null || true)"
+elif [ -z "\$_do_token" ] && command -v security >/dev/null 2>&1; then
+  _do_token="\$(security find-generic-password -s "\${OPENSHELL_KEYCHAIN_SERVICE:-penguintech-openshell}" -a DIGITALOCEAN_ACCESS_TOKEN -w 2>/dev/null || true)"
+fi
+if [ -z "\$_do_token" ] && [ -f "\${OPENSHELL_KEYS_FILE:-\$HOME/.config/openshell/keys.env}" ]; then
+  _do_line="\$(grep -E '^DIGITALOCEAN_ACCESS_TOKEN=' "\${OPENSHELL_KEYS_FILE:-\$HOME/.config/openshell/keys.env}" 2>/dev/null | tail -n 1 || true)"
+  _do_token="\${_do_line#*=}"
+fi
+if [ -z "\$_do_token" ]; then
+  case "\$(uname -s | tr '[:upper:]' '[:lower:]')" in
+    darwin) _doctl_cfg="\$HOME/Library/Application Support/doctl/config.yaml" ;;
+    *)      _doctl_cfg="\${XDG_CONFIG_HOME:-\$HOME/.config}/doctl/config.yaml" ;;
+  esac
+  if [ -f "\$_doctl_cfg" ] && [ -r "\$_doctl_cfg" ]; then
+    _doctl_ctx="\$(sed -n 's/^context:[[:space:]]*//p' "\$_doctl_cfg" 2>/dev/null | head -n 1 || true)"
+    _doctl_ctx="\$(printf '%s' "\$_doctl_ctx" | sed 's/^[[:space:]]*//; s/[[:space:]]*\$//')"
+    case "\$_doctl_ctx" in
+      \"*\") _doctl_ctx="\${_doctl_ctx#\"}"; _doctl_ctx="\${_doctl_ctx%\"}" ;;
+      \'*\') _doctl_ctx="\${_doctl_ctx#\'}"; _doctl_ctx="\${_doctl_ctx%\'}" ;;
+    esac
+    if [ -z "\$_doctl_ctx" ] || [ "\$_doctl_ctx" = "default" ]; then
+      _do_raw="\$(sed -n 's/^access-token:[[:space:]]*//p' "\$_doctl_cfg" 2>/dev/null | head -n 1 || true)"
+      _do_raw="\$(printf '%s' "\$_do_raw" | sed 's/^[[:space:]]*//; s/[[:space:]]*\$//')"
+      case "\$_do_raw" in
+        \"*\") _do_raw="\${_do_raw#\"}"; _do_raw="\${_do_raw%\"}" ;;
+        \'*\') _do_raw="\${_do_raw#\'}"; _do_raw="\${_do_raw%\'}" ;;
+      esac
+      _do_token="\$_do_raw"
+    fi
+  fi
+fi
 cmd=("\${OPENSHELL_BIN:-${dest}/openshell}" sandbox create)
 [ -n "\$_img" ] && cmd+=(--from "\$_img")
 cmd+=(
@@ -369,13 +496,17 @@ cmd+=(
   --env DISABLE_TELEMETRY=1
   --env DISABLE_ERROR_REPORTING=1
   --env CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+  --env SEMGREP_SEND_METRICS=off
+  --env RUSTUP_HOME=/usr/local/rustup
+  --env "HOME=/sandbox"
+  --env "SANDBOX_WORKDIR=\${_pwd}"
   --env "XDG_CONFIG_HOME=/sandbox/${agent_dot}/xdg-config"
   --env "XDG_DATA_HOME=/sandbox/${agent_dot}/xdg-data"
   --env "XDG_CACHE_HOME=/sandbox/${agent_dot}/xdg-cache"
   --env "XDG_STATE_HOME=/sandbox/${agent_dot}/xdg-state"
 )
 if [ -n "\$_git_dir_vm" ]; then
-  cmd+=(--env "GIT_DIR=\${_git_dir_vm}" --env "GIT_WORK_TREE=/workspace/project")
+  cmd+=(--env "GIT_DIR=\${_git_dir_vm}" --env "GIT_WORK_TREE=\${_pwd}")
 fi
 if [ -n "\$_git_name" ]; then
   cmd+=(--env "GIT_AUTHOR_NAME=\${_git_name}" --env "GIT_COMMITTER_NAME=\${_git_name}")
@@ -383,13 +514,285 @@ fi
 if [ -n "\$_git_email" ]; then
   cmd+=(--env "GIT_AUTHOR_EMAIL=\${_git_email}" --env "GIT_COMMITTER_EMAIL=\${_git_email}")
 fi
+if [ "\$_kube_synced" = "1" ]; then
+  cmd+=(--env "KUBECONFIG=/sandbox/.kube/config")
+fi
+if [ "\$_bk_synced" = "1" ]; then
+  cmd+=(
+    --env "BUILDKIT_HOST=tcp://host.openshell.internal:\${_bk_port}"
+    --env "DOCKER_CONFIG=/sandbox/.docker"
+    --env "BUILDX_BUILDER=openshell-remote"
+  )
+fi
 if [ -n "\$_gh_token" ]; then
   export GH_TOKEN="\$_gh_token"
   cmd+=(--env-from GH_TOKEN)
 fi
-cmd+=(-- dbus-run-session -- sh -c '${exec_cmd}' -- "\$@")
+if [ -n "\$_do_token" ]; then
+  export DIGITALOCEAN_ACCESS_TOKEN="\$_do_token"
+  cmd+=(--env-from DIGITALOCEAN_ACCESS_TOKEN)
+fi
+EOF
+      if [ "$agent" = "agy" ]; then
+        cat >> "$wrap_dst" <<'AGY_EOF'
+_agy_is_safe_rel() {
+  local p="$1"
+  [ -n "$p" ] || return 1
+  case "$p" in
+    /*|..|../*|*/..|*/../*) return 1 ;;
+  esac
+  return 0
+}
+_agy_rewrite_gemini_dir() {
+  local raw="$1" rest=""
+  case "$raw" in
+    /sandbox/.gemini)
+      printf '%s' "$raw"
+      return 0
+      ;;
+    /sandbox/.gemini/*)
+      rest="${raw#/sandbox/.gemini/}"
+      if _agy_is_safe_rel "$rest"; then
+        printf '%s' "$raw"
+      else
+        printf '%s' "/sandbox/.gemini"
+      fi
+      return 0
+      ;;
+    "${HOME}/.gemini")
+      printf '%s' "/sandbox/.gemini"
+      return 0
+      ;;
+    "${HOME}/.gemini/"*)
+      rest="${raw#"${HOME}"/.gemini/}"
+      if _agy_is_safe_rel "$rest"; then
+        printf '/sandbox/.gemini/%s' "$rest"
+      else
+        printf '%s' "/sandbox/.gemini"
+      fi
+      return 0
+      ;;
+    *)
+      printf '%s' "/sandbox/.gemini"
+      return 0
+      ;;
+  esac
+}
+_agy_rewrite_app_data_dir() {
+  local raw="$1" stripped="$1"
+  _agy_app_data_out=""
+  _agy_app_data_fallback=0
+  case "$raw" in
+    "${HOME}/.gemini/"*) stripped="${raw#"${HOME}"/.gemini/}" ;;
+    /sandbox/.gemini/*)  stripped="${raw#/sandbox/.gemini/}" ;;
+  esac
+  if _agy_is_safe_rel "$stripped"; then
+    _agy_app_data_out="$stripped"
+  else
+    _agy_app_data_out="antigravity-cli"
+    _agy_app_data_fallback=1
+  fi
+}
+_agy_rewrite_log_file() {
+  local raw="$1" rest=""
+  case "$raw" in
+    "${HOME}/.gemini")
+      printf '%s' "/sandbox/.gemini"
+      return 0
+      ;;
+    "${HOME}/.gemini/"*)
+      rest="${raw#"${HOME}"/.gemini/}"
+      if _agy_is_safe_rel "$rest"; then
+        printf '/sandbox/.gemini/%s' "$rest"
+        return 0
+      fi
+      return 1
+      ;;
+    "${_pwd}")
+      printf '%s' "$_pwd"
+      return 0
+      ;;
+    "${_pwd}/"*)
+      rest="${raw#"${_pwd}"/}"
+      if _agy_is_safe_rel "$rest"; then
+        printf '%s/%s' "$_pwd" "$rest"
+        return 0
+      fi
+      return 1
+      ;;
+    /sandbox|/sandbox/*|/tmp|/tmp/*|/workspace/project|/workspace/project/*)
+      case "$raw" in
+        */..|*/../*) return 1 ;;
+      esac
+      printf '%s' "$raw"
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+_agy_rewrite_add_dir() {
+  local raw="$1" rest=""
+  case "$raw" in
+    "${HOME}/.gemini")
+      printf '%s' "/sandbox/.gemini"
+      return 0
+      ;;
+    "${HOME}/.gemini/"*)
+      rest="${raw#"${HOME}"/.gemini/}"
+      if _agy_is_safe_rel "$rest"; then
+        printf '/sandbox/.gemini/%s' "$rest"
+        return 0
+      fi
+      ;;
+  esac
+  printf '%s' "$raw"
+}
+_agent_args=()
+_agy_host_gemini_dir=""
+_agy_host_app_data_dir=""
+_agy_app_data_rewritten=0
+_agy_app_data_out=""
+_agy_app_data_fallback=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --)
+      _agent_args+=("$@")
+      break
+      ;;
+    --gemini-dir=*|--gemini_dir=*|-gemini-dir=*|-gemini_dir=*)
+      _flag="${1%%=*}"
+      _val="${1#*=}"
+      _agy_host_gemini_dir="$_val"
+      _agent_args+=("${_flag}=$(_agy_rewrite_gemini_dir "$_val")")
+      shift
+      ;;
+    --gemini-dir|--gemini_dir|-gemini-dir|-gemini_dir)
+      if [ "$#" -ge 2 ]; then
+        _flag="$1"
+        _val="$2"
+        _agy_host_gemini_dir="$_val"
+        _agent_args+=("$_flag" "$(_agy_rewrite_gemini_dir "$_val")")
+        shift 2
+      else
+        _agent_args+=("$1")
+        shift
+      fi
+      ;;
+    --app-data-dir=*|--app_data_dir=*|-app-data-dir=*|-app_data_dir=*)
+      _flag="${1%%=*}"
+      _val="${1#*=}"
+      _agy_host_app_data_dir="$_val"
+      _agy_rewrite_app_data_dir "$_val"
+      if [ "$_agy_app_data_fallback" = "1" ]; then
+        _agy_app_data_rewritten=1
+      fi
+      _agent_args+=("${_flag}=${_agy_app_data_out}")
+      shift
+      ;;
+    --app-data-dir|--app_data_dir|-app-data-dir|-app_data_dir)
+      if [ "$#" -ge 2 ]; then
+        _flag="$1"
+        _val="$2"
+        _agy_host_app_data_dir="$_val"
+        _agy_rewrite_app_data_dir "$_val"
+        if [ "$_agy_app_data_fallback" = "1" ]; then
+          _agy_app_data_rewritten=1
+        fi
+        _agent_args+=("$_flag" "$_agy_app_data_out")
+        shift 2
+      else
+        _agent_args+=("$1")
+        shift
+      fi
+      ;;
+    --log-file=*|--log_file=*|--log-dir=*|--log_dir=*|--cli_log_file=*|--cli-log-file=*|-log-file=*|-log_file=*|-log-dir=*|-log_dir=*|-cli_log_file=*|-cli-log-file=*)
+      _flag="${1%%=*}"
+      _val="${1#*=}"
+      if _rewritten="$(_agy_rewrite_log_file "$_val")"; then
+        _agent_args+=("${_flag}=${_rewritten}")
+      fi
+      shift
+      ;;
+    --log-file|--log_file|--log-dir|--log_dir|--cli_log_file|--cli-log-file|-log-file|-log_file|-log-dir|-log_dir|-cli_log_file|-cli-log-file)
+      if [ "$#" -ge 2 ]; then
+        if _rewritten="$(_agy_rewrite_log_file "$2")"; then
+          _agent_args+=("$1" "$_rewritten")
+        fi
+        shift 2
+      else
+        _agent_args+=("$1")
+        shift
+      fi
+      ;;
+    --add-dir=*|-add-dir=*)
+      _flag="${1%%=*}"
+      _val="${1#*=}"
+      _agent_args+=("${_flag}=$(_agy_rewrite_add_dir "$_val")")
+      shift
+      ;;
+    --add-dir|-add-dir)
+      if [ "$#" -ge 2 ]; then
+        _agent_args+=("$1" "$(_agy_rewrite_add_dir "$2")")
+        shift 2
+      else
+        _agent_args+=("$1")
+        shift
+      fi
+      ;;
+    *)
+      _agent_args+=("$1")
+      shift
+      ;;
+  esac
+done
+if [ "$_agy_app_data_rewritten" = "1" ] && [ -n "$_agy_host_app_data_dir" ] && [ -d "$HOME/.gemini/antigravity-cli" ]; then
+  _agy_slot=""
+  case "$_agy_host_app_data_dir" in
+    /*)
+      _agy_slot="$(cd "$_agy_host_app_data_dir" 2>/dev/null && pwd -P || true)"
+      ;;
+    *)
+      _agy_slot="$(cd "${_agy_host_gemini_dir:-$HOME/.gemini}" 2>/dev/null && cd "$_agy_host_app_data_dir" 2>/dev/null && pwd -P || true)"
+      ;;
+  esac
+  _agy_canon="$(cd "$HOME/.gemini/antigravity-cli" 2>/dev/null && pwd -P || true)"
+  if [ -n "$_agy_slot" ] && [ -n "$_agy_canon" ] && [ "$_agy_slot" != "$_agy_canon" ] && [ -d "${_agy_slot}/conversations" ]; then
+    for _db in "${_agy_slot}/conversations"/*.db; do
+      [ -f "$_db" ] || continue
+      _base="$(basename "$_db")"
+      if [ ! -f "${_agy_canon}/conversations/${_base}" ]; then
+        mkdir -p "${_agy_canon}/conversations"
+        cp -p "$_db" "${_agy_canon}/conversations/${_base}" 2>/dev/null || true
+      fi
+      _conv_id="${_base%.db}"
+      if [ -d "${_agy_slot}/brain/${_conv_id}" ] && [ ! -e "${_agy_canon}/brain/${_conv_id}" ]; then
+        mkdir -p "${_agy_canon}/brain"
+        cp -a "${_agy_slot}/brain/${_conv_id}" "${_agy_canon}/brain/${_conv_id}" 2>/dev/null || true
+      fi
+    done
+  fi
+fi
+AGY_EOF
+        cat >> "$wrap_dst" <<EOF
+if [ "\${#_agent_args[@]}" -gt 0 ]; then
+  cmd+=(-- dbus-run-session -- sh -c '${exec_cmd}' -- "\${_agent_args[@]}")
+else
+  cmd+=(-- dbus-run-session -- sh -c '${exec_cmd}' --)
+fi
 exec "\${cmd[@]}"
 EOF
+      else
+        cat >> "$wrap_dst" <<EOF
+if [ "\$#" -gt 0 ]; then
+  cmd+=(-- dbus-run-session -- sh -c '${exec_cmd}' -- "\$@")
+else
+  cmd+=(-- dbus-run-session -- sh -c '${exec_cmd}' --)
+fi
+exec "\${cmd[@]}"
+EOF
+      fi
       chmod 0755 "$wrap_dst"
       ok "Installed IDE agent wrapper: ${wrap_dst}"
     fi
@@ -447,7 +850,7 @@ setup_keys_and_keychain() {
       {
         echo "# PenguinTech OpenShell local API keys backup (chmod 0600 — never commit)"
         echo "# Populated keys are synced to the system keychain (service: penguintech-openshell)."
-        for key in ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GITHUB_TOKEN; do
+        for key in ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GITHUB_TOKEN DIGITALOCEAN_ACCESS_TOKEN; do
           val="${!key:-}"
           if [ -n "$val" ]; then
             printf '%s=%s\n' "$key" "$val"
@@ -476,6 +879,90 @@ setup_keys_and_keychain() {
     "${dest}/openshell-gateway" generate-certs --output-dir "$tls_dir" >/dev/null 2>&1
     ok "Generated sandbox launch signing PKI at ${tls_dir}"
   fi
+}
+
+# setup_buildkit_tls <dry_run> — generate portable ECDSA P-256 mTLS PKI for remote BuildKit.
+# Avoids OpenSSL -addext so it works identically on OpenSSL 1.1/3.x and macOS LibreSSL.
+setup_buildkit_tls() {
+  local dry_run="$1"
+  local bk_tls_dir="${OPENSHELL_BUILDKIT_TLS_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/openshell/buildkit-tls}"
+
+  if [ "$dry_run" = "1" ]; then
+    info "[dry-run] Would ensure BuildKit mTLS PKI in ${bk_tls_dir}"
+    return 0
+  fi
+
+  if [ -f "${bk_tls_dir}/ca.pem" ] \
+    && [ -f "${bk_tls_dir}/ca-key.pem" ] \
+    && [ -f "${bk_tls_dir}/server-cert.pem" ] \
+    && [ -f "${bk_tls_dir}/server-key.pem" ] \
+    && [ -f "${bk_tls_dir}/client/ca.pem" ] \
+    && [ -f "${bk_tls_dir}/client/cert.pem" ] \
+    && [ -f "${bk_tls_dir}/client/key.pem" ]; then
+    ok "BuildKit mTLS PKI already present at ${bk_tls_dir}"
+    return 0
+  fi
+
+  if ! command -v openssl >/dev/null 2>&1; then
+    warn "openssl not found — skipping BuildKit mTLS PKI generation"
+    return 0
+  fi
+
+  (
+    local work
+    work="$(mktemp -d)"
+    trap 'rm -rf "$work"' EXIT
+    umask 077
+    mkdir -p "${work}/client"
+
+    cat > "${work}/ca.cnf" <<'EOF'
+[req]
+distinguished_name = dn
+x509_extensions = v3_ca
+prompt = no
+[dn]
+CN = openshell-buildkit-ca
+[v3_ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+EOF
+    cat > "${work}/server-ext.cnf" <<'EOF'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:host.openshell.internal,DNS:localhost,IP:127.0.0.1,IP:198.18.0.21
+EOF
+    cat > "${work}/client-ext.cnf" <<'EOF'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=clientAuth
+EOF
+
+    if ! openssl ecparam -name prime256v1 -genkey -noout -out "${work}/ca-key.pem" >"${work}/openssl.log" 2>&1 \
+      || ! openssl req -x509 -new -key "${work}/ca-key.pem" -sha256 -days 3650 -config "${work}/ca.cnf" -out "${work}/ca.pem" >>"${work}/openssl.log" 2>&1 \
+      || ! openssl ecparam -name prime256v1 -genkey -noout -out "${work}/server-key.pem" >>"${work}/openssl.log" 2>&1 \
+      || ! openssl req -new -key "${work}/server-key.pem" -subj "/CN=host.openshell.internal" -out "${work}/server.csr" >>"${work}/openssl.log" 2>&1 \
+      || ! openssl x509 -req -in "${work}/server.csr" -CA "${work}/ca.pem" -CAkey "${work}/ca-key.pem" -CAcreateserial -out "${work}/server-cert.pem" -days 825 -sha256 -extfile "${work}/server-ext.cnf" >>"${work}/openssl.log" 2>&1 \
+      || ! openssl ecparam -name prime256v1 -genkey -noout -out "${work}/client/key.pem" >>"${work}/openssl.log" 2>&1 \
+      || ! openssl req -new -key "${work}/client/key.pem" -subj "/CN=openshell-sandbox-client" -out "${work}/client.csr" >>"${work}/openssl.log" 2>&1 \
+      || ! openssl x509 -req -in "${work}/client.csr" -CA "${work}/ca.pem" -CAkey "${work}/ca-key.pem" -CAcreateserial -out "${work}/client/cert.pem" -days 825 -sha256 -extfile "${work}/client-ext.cnf" >>"${work}/openssl.log" 2>&1; then
+      cat "${work}/openssl.log" >&2
+      err "setup-openshell: failed to generate BuildKit mTLS PKI"
+    fi
+    cp "${work}/ca.pem" "${work}/client/ca.pem"
+
+    mkdir -p "$bk_tls_dir" "${bk_tls_dir}/client"
+    chmod 0700 "$bk_tls_dir" "${bk_tls_dir}/client"
+    install -m 0644 "${work}/ca.pem" "${bk_tls_dir}/ca.pem"
+    install -m 0600 "${work}/ca-key.pem" "${bk_tls_dir}/ca-key.pem"
+    install -m 0644 "${work}/server-cert.pem" "${bk_tls_dir}/server-cert.pem"
+    install -m 0600 "${work}/server-key.pem" "${bk_tls_dir}/server-key.pem"
+    install -m 0644 "${work}/client/ca.pem" "${bk_tls_dir}/client/ca.pem"
+    install -m 0644 "${work}/client/cert.pem" "${bk_tls_dir}/client/cert.pem"
+    install -m 0600 "${work}/client/key.pem" "${bk_tls_dir}/client/key.pem"
+  )
+  ok "Generated BuildKit mTLS PKI at ${bk_tls_dir}"
 }
 
 # configure_agy_settings <dry_run> — trust /workspace/project, set solarized-dark, disable nested sandbox in agy.
@@ -532,12 +1019,30 @@ setup_searxng() {
     return 0
   fi
 
-  if command -v nerdctl >/dev/null 2>&1; then
+  local host_os
+  host_os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+  if [ -n "${OPENSHELL_CONTAINER_RUNTIME:-}" ]; then
+    rt="$OPENSHELL_CONTAINER_RUNTIME"
+    case "$rt" in
+      container|nerdctl|docker) ;;
+      *) warn "Unsupported OPENSHELL_CONTAINER_RUNTIME '${rt}' — skipping local SearXNG setup"; return 0 ;;
+    esac
+    if ! command -v "$rt" >/dev/null 2>&1; then
+      warn "Configured OPENSHELL_CONTAINER_RUNTIME '${rt}' not found — skipping local SearXNG setup"
+      return 0
+    fi
+  elif [ "$host_os" = "darwin" ] && command -v container >/dev/null 2>&1; then
+    rt="container"
+  elif command -v nerdctl >/dev/null 2>&1; then
     rt="nerdctl"
   elif command -v docker >/dev/null 2>&1; then
     rt="docker"
   else
-    warn "Neither nerdctl nor docker found — skipping local SearXNG setup"
+    if [ "$host_os" = "darwin" ]; then
+      warn "Neither container, nerdctl, nor docker found — skipping local SearXNG setup"
+    else
+      warn "Neither nerdctl nor docker found — skipping local SearXNG setup"
+    fi
     return 0
   fi
 
@@ -549,7 +1054,20 @@ setup_searxng() {
     ok "Installed SearXNG config (DuckDuckGo + JSON): ${settings_dst}"
   fi
 
-  if "$rt" ps --format '{{.Names}}' 2>/dev/null | grep -qx 'penguintech-searxng' \
+  if [ "$rt" = "container" ]; then
+    if "$rt" ls 2>/dev/null | awk '{print $1}' | grep -qx 'penguintech-searxng' \
+        || curl -sf http://127.0.0.1:18888/ >/dev/null 2>&1; then
+      ok "SearXNG container (penguintech-searxng) already running on 127.0.0.1:18888"
+    else
+      "$rt" delete -f penguintech-searxng >/dev/null 2>&1 || true
+      info "Starting local SearXNG container via Apple container CLI on 127.0.0.1:18888..."
+      "$rt" run -d --name penguintech-searxng \
+        -p 127.0.0.1:18888:8080 \
+        -v "${settings_dst}:/etc/searxng/settings.yml:ro" \
+        "$SEARXNG_IMAGE" >/dev/null
+      ok "Started penguintech-searxng on 127.0.0.1:18888"
+    fi
+  elif "$rt" ps --format '{{.Names}}' 2>/dev/null | grep -qx 'penguintech-searxng' \
       || curl -sf http://127.0.0.1:18888/ >/dev/null 2>&1; then
     ok "SearXNG container (penguintech-searxng) already running on 127.0.0.1:18888"
   else
@@ -560,6 +1078,63 @@ setup_searxng() {
       -v "${settings_dst}:/etc/searxng/settings.yml:ro" \
       "$SEARXNG_IMAGE" >/dev/null
     ok "Started penguintech-searxng on 127.0.0.1:18888"
+  fi
+}
+
+# install_buildkit_service_linux <dest_bin_dir> <dry_run>
+install_buildkit_service_linux() {
+  local dest="$1" dry_run="$2"
+  local unit_dir="${OPENSHELL_SYSTEMD_DIR:-$HOME/.config/systemd/user}"
+  local bk_unit_file="${unit_dir}/openshell-buildkitd.service"
+  local bk_libexec_dir="${OPENSHELL_BUILDKIT_LIBEXEC_DIR:-$HOME/.local/libexec/openshell-buildkit}"
+  local bk_tls_dir="${OPENSHELL_BUILDKIT_TLS_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/openshell/buildkit-tls}"
+  local has_bk=0 has_rk=0 has_net=0 has_tls=0
+
+  if [ "$dry_run" = "1" ]; then
+    info "[dry-run] Would install systemd user unit ${bk_unit_file}"
+    return 0
+  fi
+
+  mkdir -p "$unit_dir"
+  cat > "$bk_unit_file" <<EOF
+[Unit]
+Description=Rootless BuildKit Daemon (PenguinTech OpenShell)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${dest}/openshell-buildkitd
+Restart=on-failure
+RestartSec=3
+Delegate=yes
+
+[Install]
+WantedBy=default.target
+EOF
+  ok "Installed systemd user unit: ${bk_unit_file}"
+
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+    if [ -x "${bk_libexec_dir}/buildkitd" ] || command -v buildkitd >/dev/null 2>&1; then
+      has_bk=1
+    fi
+    if command -v rootlesskit >/dev/null 2>&1 || [ -x "${bk_libexec_dir}/rootlesskit" ]; then
+      has_rk=1
+    fi
+    if command -v slirp4netns >/dev/null 2>&1 || command -v pasta >/dev/null 2>&1; then
+      has_net=1
+    fi
+    if [ -f "${bk_tls_dir}/server-cert.pem" ]; then
+      has_tls=1
+    fi
+    systemctl --user daemon-reload
+    if [ "$has_bk" = "1" ] && [ "$has_rk" = "1" ] && [ "$has_net" = "1" ] && [ "$has_tls" = "1" ]; then
+      systemctl --user enable --now openshell-buildkitd.service
+      ok "Enabled and started openshell-buildkitd.service (systemd --user)"
+    else
+      info "Installed openshell-buildkitd.service (not started yet — run 'make openshell-buildkit' to install BuildKit binaries and prerequisites)"
+    fi
+  else
+    warn "systemd --user session not active; start manually after 'make openshell-buildkit': systemctl --user enable --now openshell-buildkitd.service"
   fi
 }
 
@@ -574,6 +1149,7 @@ setup_service_linux() {
   if [ "$dry_run" = "1" ]; then
     info "[dry-run] Would install systemd user unit ${unit_file} and enable openshell-gateway.service"
     info "[dry-run] Would install systemd user timer ${cleanup_timer} and enable openshell-cleanup.timer"
+    install_buildkit_service_linux "$dest" "$dry_run"
     return 0
   fi
 
@@ -626,6 +1202,8 @@ EOF
   else
     warn "systemd --user session not active; start manually: systemctl --user enable --now openshell-gateway.service openshell-cleanup.timer"
   fi
+
+  install_buildkit_service_linux "$dest" "$dry_run"
 }
 
 # setup_service_darwin <config_dir> <dest_bin_dir> <dry_run>
@@ -824,6 +1402,7 @@ main() {
 
   install_default_config "$repo_root" "$config_dir" "$dest" "$force_cfg" "$dry_run"
   setup_keys_and_keychain "$config_dir" "$dest" "$dry_run"
+  setup_buildkit_tls "$dry_run"
   configure_agy_settings "$dry_run"
 
   if [ "$skip_vmm" = "0" ]; then

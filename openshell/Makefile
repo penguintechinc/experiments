@@ -4,7 +4,7 @@
 .DEFAULT_GOAL := help
 SCRIPTS       := scripts
 
-.PHONY: help openshell openshell-image orca test test-openshell test-orca test-safe-fetch-mcp
+.PHONY: help openshell openshell-buildkit openshell-image orca test test-openshell test-orca test-safe-fetch-mcp
 
 help: ## Show all available make targets
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -12,6 +12,9 @@ help: ## Show all available make targets
 
 openshell: ## Set up NVIDIA OpenShell (CLI, gateway, KVM/VM driver), SearXNG, wrappers, and safe-fetch MCP
 	@$(SCRIPTS)/setup-openshell.sh
+
+openshell-buildkit: ## Install pinned host rootless BuildKit v0.35.2 + mTLS PKI + openshell-buildkitd.service
+	@$(SCRIPTS)/setup-buildkit-host.sh
 
 openshell-image: ## Build custom Ubuntu 24.04 OpenShell agent VM rootfs (claude, codex, agy, dbus/keyring, linters)
 	@$(SCRIPTS)/build-openshell-image.sh
