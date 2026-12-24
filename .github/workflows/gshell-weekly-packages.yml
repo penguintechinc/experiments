@@ -171,8 +171,8 @@ jobs:
   build-macos-arm64:
     needs: prepare
     name: build darwin-arm64
-    # Apple Silicon macOS runner exception: dal2alpha is Linux Kubernetes only.
-    runs-on: macos-15
+    # Apple Silicon macOS 26+ runner exception: dal2alpha is Linux Kubernetes only.
+    runs-on: macos-26
     timeout-minutes: 45
     defaults:
       run:
@@ -187,7 +187,10 @@ jobs:
           set -euo pipefail
           test "$(uname -s)" = "Darwin"
           test "$(uname -m)" = "arm64"
-          echo "Verified macOS Apple Silicon runner"
+          os_ver="$(sw_vers -productVersion)"
+          os_major="${os_ver%%.*}"
+          test "$os_major" -ge 26 || { echo "Expected macOS 26+, got ${os_ver}" >&2; exit 1; }
+          echo "Verified macOS ${os_ver} Apple Silicon runner"
 
       - name: Build and test
         run: |

@@ -131,8 +131,74 @@ jobs:
           path: aiassistant/dist/*
           if-no-files-found: error
 
+  build-macos-arm64:
+    needs: prepare
+    if: github.ref == 'refs/heads/main'
+    name: build darwin-arm64
+    # Apple Silicon macOS 26+ runner exception: dal2alpha is Linux Kubernetes only.
+    runs-on: macos-26
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: aiassistant
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Preflight Apple Silicon runner and tools
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = "Darwin"
+          test "$(uname -m)" = "arm64"
+          os_ver="$(sw_vers -productVersion)"
+          os_major="${os_ver%%.*}"
+          test "$os_major" -ge 26 || { echo "Expected macOS 26+, got ${os_ver}" >&2; exit 1; }
+          if ! command -v protoc >/dev/null 2>&1; then
+            brew install protobuf
+          fi
+          for tool in cargo rustc protoc python3 tar shasum; do
+            command -v "$tool" >/dev/null || { echo "Missing required tool: $tool" >&2; exit 1; }
+          done
+          echo "Verified macOS ${os_ver} Apple Silicon runner, rustc=$(rustc --version)"
+
+      - name: Build and test workspace
+        run: |
+          set -euo pipefail
+          cargo build --release --workspace --locked
+          cargo test --workspace --locked
+
+      - name: Package darwin-arm64 (.tar.gz)
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          target_dir="$(cargo metadata --format-version=1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          bin_dir="${target_dir}/release"
+          stage="dist/aia-${VERSION}-darwin-arm64"
+          rm -rf dist
+          mkdir -p "$stage"
+          for bin in aa agentic-assistant aa-server; do
+            if [ ! -x "${bin_dir}/${bin}" ]; then
+              echo "Missing expected release binary: ${bin_dir}/${bin}" >&2
+              exit 1
+            fi
+            install -m 0755 "${bin_dir}/${bin}" "${stage}/${bin}"
+          done
+          archive="aia-${VERSION}-darwin-arm64.tar.gz"
+          tar -C dist -czf "dist/${archive}" "aia-${VERSION}-darwin-arm64"
+          rm -rf "$stage"
+          (cd dist && shasum -a 256 "$archive" > "${archive}.sha256" && shasum -a 256 -c "${archive}.sha256")
+          ls -la dist
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: aia-darwin-arm64
+          path: aiassistant/dist/*
+          if-no-files-found: error
+
   publish:
-    needs: [prepare, build-linux]
+    needs: [prepare, build-linux, build-macos-arm64]
     if: github.ref == 'refs/heads/main'
     runs-on:
       group: dal2alpha
@@ -151,9 +217,9 @@ jobs:
           mkdir -p release-assets
           find artifacts -maxdepth 2 -type f -name '*.tar.gz' -exec cp {} release-assets/ \;
           count="$(find release-assets -maxdepth 1 -type f | wc -l | tr -d ' ')"
-          echo "Collected release packages: ${count} (expected 2)"
-          if [ "$count" -ne 2 ]; then
-            echo "Expected 2 packages (linux-amd64 + linux-arm64), found ${count}" >&2
+          echo "Collected release packages: ${count} (expected 3)"
+          if [ "$count" -ne 3 ]; then
+            echo "Expected 3 packages (linux-amd64 + linux-arm64 + darwin-arm64), found ${count}" >&2
             ls -la release-assets >&2
             exit 1
           fi
