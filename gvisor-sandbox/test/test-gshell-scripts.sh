@@ -1301,11 +1301,11 @@ svc_case liveunknown "Could not determine how many sandboxes" "" 1
 #     and --help documents the flag. The fake CLI is pinned so nothing real is probed.
 SETUP_PLUG_HOME="$TMP/setup_plugin_home"
 mkdir -p "$SETUP_PLUG_HOME"
-if env -i HOME="$SETUP_PLUG_HOME" PATH="$TOOLS_BIN:/usr/bin:/bin" ORCA_CLI_COMMAND="$FAKE_ORCA_DIR/orca-cli" FAKE_LOG="$TMP/setup_plugin.log" \
+if env -i HOME="$SETUP_PLUG_HOME" PATH="$TOOLS_BIN:/usr/bin:/bin" ORCA_CLI_COMMAND="$FAKE_ORCA_DIR/orca-cli" FAKE_LOG="$TMP/setup_plugin.log" FAKE_STATUS="$FAKE_RUNNING" \
   GSHELL_INSTALL_DIR="$TMP/setup_plugin_bin" GSHELL_CONFIG_DIR="$TMP/setup_plugin_cfg" bash -c "$SHIM_SETUP_DRY" \
   "$SETUP_SCRIPT" >"$TMP/setup_plugin.out" 2>&1 \
-  && grep -qE "plugin not present, skipped|Would run: .*plugin install" "$TMP/setup_plugin.out" \
-  && [ ! -s "$TMP/setup_plugin.log" ] \
+  && grep -q "Would run: .*plugin install" "$TMP/setup_plugin.out" \
+  && ! grep -q "^plugin " "$TMP/setup_plugin.log" \
   && env -i HOME="$SETUP_PLUG_HOME" PATH="$TOOLS_BIN:/usr/bin:/bin" ORCA_CLI_COMMAND="$FAKE_ORCA_DIR/orca-cli" FAKE_LOG="$TMP/setup_plugin2.log" \
   GSHELL_INSTALL_DIR="$TMP/setup_plugin_bin" GSHELL_CONFIG_DIR="$TMP/setup_plugin_cfg" bash -c "${SHIM_SETUP_DRY} --skip-orca-plugin" \
   "$SETUP_SCRIPT" >"$TMP/setup_plugin2.out" 2>&1 \

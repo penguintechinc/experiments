@@ -1,0 +1,333 @@
+// Orca entry point: request handlers, one operation at a time, status bar and events.
+import { homedir } from 'node:os'
+import { basename, isAbsolute, join } from 'node:path'
+import { run as realRun } from './exec.mjs'
+import { createGshell, isNativeChat } from './gshell.mjs'
+import { assertSandboxId } from './ids.mjs'
+import { isWrapperOverride, readOverrides as realReadOverrides } from './overrides.mjs'
+import { createRestarter } from './restart.mjs'
+import { createService } from './service.mjs'
+import { learnLink, resolveSessions } from './sessions.mjs'
+
+const STATUS_BAR_MS = 30_000
+const LINKS = 'links'
+const PENDING = 'pendingResume'
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+export function createController(orca, deps = {}) {
+  const run = deps.run ?? realRun
+  const sleep = deps.sleep ?? wait
+  const readOverrides = deps.readOverrides ?? realReadOverrides
+  const home = deps.home ?? homedir()
+
+  const setting = async (key) => orca.settings.get(key).catch(() => undefined)
+  async function binary() {
+    const path = await setting('gshellPath')
+    if (typeof path === 'string' && isAbsolute(path) && basename(path) === 'gshell') return path
+    return join(home, '.local', 'bin', 'gshell')
+  }
+
+  let links = {}
+  const loaded = orca.storage.get(LINKS).then(
+    (stored) => {
+      if (stored && typeof stored === 'object') links = { ...stored, ...links }
+    },
+    () => orca.log('could not load saved terminal links')
+  )
+
+  const gshell = createGshell({ run, bin: binary })
+  const service = createService({ run, gshell, sleep, platform: deps.platform })
+  const restarter = createRestarter({
+    gshell,
+    host: orca.host,
+    readOverrides,
+    sleep,
+    home,
+    isAlive: deps.isAlive,
+    timing: deps.timing,
+    paneKeyForTerminal: (terminalId) =>
+      Object.keys(links).find((key) => links[key].terminalId === terminalId) ?? null
+  })
+
+  let busy = null
+  let current = Promise.resolve()
+  let lastResult = null
+
+  async function snapshot() {
+    await loaded
+    const records = await gshell.ps()
+    const needsOrca = records.some((r) => r.status === 'running' && r.orca && !isNativeChat(r))
+    let workspaces = []
+    const agentsByWorkspace = new Map()
+    if (needsOrca) {
+      workspaces = (await orca.host.call('workspace.list')).workspaces
+      const labels = new Set(
+        records.flatMap((r) => [r.orca?.workspaceId, r.orca?.worktreeId]).filter(Boolean)
+      )
+      for (const link of Object.values(links)) labels.add(link.workspaceId)
+      for (const w of workspaces.filter((w) => labels.has(w.id))) {
+        const { agents } = await orca.host.call('agents.list', { workspaceId: w.id })
+        agentsByWorkspace.set(w.id, agents)
+      }
+    }
+    const sessions = resolveSessions(records, { links, workspaces, agentsByWorkspace })
+    return { records, workspaces, sessions }
+  }
+
+  async function state() {
+    const serviceState = await service
+      .status()
+      .catch((error) => ({ supported: true, installed: false, active: false, pid: null, version: null, error: error.message }))
+    const base = {
+      service: serviceState,
+      busy,
+      lastResult,
+      pendingResume: (await orca.storage.get(PENDING)) ?? [],
+      pollSeconds: Math.max(2, Number(await setting('pollSeconds')) || 5)
+    }
+    try {
+      const { records, workspaces, sessions } = await snapshot()
+      const overrides = await readOverrides().catch(() => null)
+      const rows = records.filter((r) => !isNativeChat(r)).map((r) => {
+        const link = sessions.get(r.id)
+        const linked = Boolean(link?.linked)
+        return {
+          id: r.id,
+          agent: r.agent,
+          name: workspaces.find((w) => w.id === link?.workspaceId)?.name ?? r.name ?? r.folder,
+          status: r.status,
+          createdAt: r.createdAt,
+          linked,
+          reason: link?.reason ?? null,
+          canRestart: linked && Boolean(link.sessionId) && isWrapperOverride(overrides, link.agent),
+          canStartFresh: linked
+        }
+      })
+      return {
+        ...base,
+        sandboxes: rows,
+        runningIds: records.filter((r) => r.status === 'running').map((r) => r.id),
+        nativeChatRunning: records.filter((r) => isNativeChat(r) && r.status === 'running').length,
+        error: null
+      }
+    } catch (error) {
+      return { ...base, sandboxes: [], runningIds: [], nativeChatRunning: 0, error: error.message }
+    }
+  }
+
+  async function updateStatusBar() {
+    try {
+      const unit = await service.status().catch(() => ({ supported: true, active: false }))
+      const records = await gshell.ps().catch(() => null)
+      const count = records?.filter((r) => r.status === 'running').length
+      const down = unit.supported ? !unit.active : records === null
+      await orca.host.call('statusBar.update', {
+        id: 'gvisor',
+        text: `gVisor: ${count ?? '?'}`,
+        tone: down ? 'warning' : 'neutral',
+        tooltip: down ? 'gshelld service is down' : 'Running gVisor sandboxes'
+      })
+    } catch {
+      orca.log('status bar update failed')
+    }
+  }
+
+  async function notify(title, body) {
+    await orca.host.call('notifications.show', { title, body }).catch(() => orca.log(`${title}: ${body}`))
+  }
+
+  /** Starts `work` in the background; the panel hears `state.changed` when it ends. */
+  function operate(label, work) {
+    if (busy) throw Object.assign(new Error(`Busy: ${busy}`), { code: 'conflict' })
+    busy = label
+    lastResult = null
+    current = (async () => {
+      try {
+        const detail = await work()
+        lastResult = { ok: detail?.ok ?? true, label, message: detail?.message ?? `${label}: done` }
+      } catch (error) {
+        lastResult = { ok: false, unsafe: Boolean(error.unsafe), label, message: error.message }
+        orca.log(`${label}: ${error.message}`)
+        await notify(error.unsafe ? 'UNSANDBOXED AGENT MAY BE RUNNING' : `gVisor: ${label} failed`, error.message)
+      } finally {
+        busy = null
+        orca.panels.post('state.changed', {})
+        await updateStatusBar()
+      }
+    })()
+    orca.panels.post('state.changed', {})
+    return { accepted: true }
+  }
+
+  async function linkFor(id) {
+    return (await snapshot()).sessions.get(id)
+  }
+
+  /** The person confirmed a specific list; refuse if the running set changed since. */
+  async function confirmedSnapshot(expected) {
+    const snap = await snapshot()
+    const running = snap.records.filter((r) => r.status === 'running')
+    const same =
+      Array.isArray(expected) &&
+      expected.length === running.length &&
+      running.every((r) => expected.includes(r.id))
+    if (!same) throw new Error('The running sandboxes changed; review the list and confirm again')
+    return { ...snap, running }
+  }
+
+  async function resumeSaved() {
+    let pending = (await orca.storage.get(PENDING)) ?? []
+    const lines = []
+    let failed = 0
+    for (const item of [...pending]) {
+      try {
+        // An interrupted run may have saved a sandbox it never got to stop.
+        const still = (await gshell.ps()).some((r) => r.id === item.sandboxId && r.status === 'running')
+        if (still) lines.push(`${item.sandboxId}: still running, left as it is`)
+        else lines.push(`${item.sandboxId}: resumed as ${(await restarter.resume(item)).sandboxId}`)
+        pending = pending.filter((p) => p.sandboxId !== item.sandboxId)
+        await orca.storage.set(PENDING, pending)
+      } catch (error) {
+        // An unclosable terminal stops the whole run.
+        if (error.unsafe) throw error
+        failed++
+        lines.push(`${item.sandboxId}: NOT resumed (session ${item.sessionId}): ${error.message}`)
+      }
+    }
+    return { ok: failed === 0, message: lines.join('\n') || 'Nothing to resume' }
+  }
+
+  async function stopRunning(running) {
+    for (const r of running.filter((r) => !isNativeChat(r))) await restarter.stopAndWait(r.id)
+  }
+
+  const actions = {
+    'sandbox.stop': ({ id }) => {
+      assertSandboxId(id)
+      return operate(`Stop ${id}`, async () => {
+        const record = (await gshell.ps()).find((r) => r.id === id)
+        if (record && isNativeChat(record)) throw new Error('Native chat sandboxes are not managed here')
+        await restarter.stopAndWait(id)
+      })
+    },
+    'sandbox.restart': ({ id }) => {
+      assertSandboxId(id)
+      return operate(`Restart ${id}`, async () => {
+        const result = await restarter.restart(id, await linkFor(id))
+        return { message: `${id} resumed as ${result.sandboxId}` }
+      })
+    },
+    'sandbox.fresh': ({ id }) => {
+      assertSandboxId(id)
+      return operate(`Start fresh ${id}`, async () => {
+        const result = await restarter.startFresh(id, await linkFor(id))
+        return { message: `${id} replaced by ${result.sandboxId}` }
+      })
+    },
+    clean: () =>
+      operate('Clean up stopped', async () => {
+        if ((await gshell.ps()).some((r) => r.status === 'running' && r.pid === null)) {
+          throw new Error('A sandbox is still starting; try again shortly')
+        }
+        await gshell.clean()
+      }),
+    'service.start': () => operate('Start service', () => service.start()),
+    'service.stop': ({ expected }) =>
+      operate('Stop service', async () => {
+        const { running } = await confirmedSnapshot(expected)
+        await stopRunning(running)
+        await service.stop()
+      }),
+    'service.restart': ({ expected }) =>
+      operate('Restart service', async () => {
+        const { running, sessions } = await confirmedSnapshot(expected)
+        const overrides = await readOverrides().catch(() => null)
+        const resumable = []
+        const skipped = []
+        for (const r of running.filter((r) => !isNativeChat(r))) {
+          const link = sessions.get(r.id)
+          if (link?.linked && link.sessionId && isWrapperOverride(overrides, link.agent)) {
+            const { agent, workspaceId, sessionId } = link
+            resumable.push({ sandboxId: r.id, agent, workspaceId, sessionId })
+          } else skipped.push(`${r.id}: stopped, not resumable`)
+        }
+        // Keep entries from an interrupted run; saved before anything is stopped.
+        const older = (await orca.storage.get(PENDING)) ?? []
+        const ids = new Set(resumable.map((r) => r.sessionId))
+        await orca.storage.set(PENDING, [...older.filter((o) => !ids.has(o.sessionId)), ...resumable])
+        await stopRunning(running)
+        await service.restart()
+        const result = await resumeSaved()
+        return { ok: result.ok, message: [result.message, ...skipped].join('\n') }
+      }),
+    'resume.remaining': () =>
+      operate('Resume remaining', async () => {
+        await service.healthCheck()
+        return resumeSaved()
+      }),
+    'resume.discard': () => operate('Discard resume list', () => orca.storage.delete(PENDING))
+  }
+
+  return {
+    state,
+    actions,
+    updateStatusBar,
+    async focus({ id }) {
+      assertSandboxId(id)
+      const link = await linkFor(id)
+      if (!link?.linked) throw new Error('No Orca terminal linked')
+      return orca.host.call('terminal.focus', { terminalId: link.terminalId })
+    },
+    async learn(event) {
+      await loaded
+      const next = learnLink(links, event)
+      if (next === links) return
+      const changed = JSON.stringify(next[event.paneKey]) !== JSON.stringify(links[event.paneKey])
+      links = next
+      if (changed) await orca.storage.set(LINKS, links)
+    },
+    /** Palette stop and restart cannot show a list, so they run only when nothing is running. */
+    async serviceCommand(name) {
+      if (name !== 'start') {
+        const running = (await gshell.ps().catch(() => [])).filter((r) => r.status === 'running')
+        if (running.length > 0) {
+          return `${running.length} sandbox(es) are running. Open the gVisor Sandboxes panel to confirm.`
+        }
+      }
+      actions[`service.${name}`]({ expected: [] })
+      await current
+      return lastResult?.message
+    },
+    idle: () => current
+  }
+}
+
+export default function activate(orca) {
+  const controller = createController(orca)
+
+  orca.panels.handle('state', () => controller.state())
+  orca.panels.handle('sandbox.focus', (input) => controller.focus(input ?? {}))
+  for (const [name, action] of Object.entries(controller.actions)) {
+    orca.panels.handle(name, (input) => action(input ?? {}))
+  }
+
+  orca.events.on('agent.status.changed', (event) => controller.learn(event))
+  orca.commands.register('gvisor-sandboxes.refresh', async () => {
+    await controller.updateStatusBar()
+    orca.panels.post('state.changed', {})
+    return 'Refreshed'
+  })
+  for (const name of ['start', 'stop', 'restart']) {
+    orca.commands.register(`gvisor-sandboxes.service-${name}`, () => controller.serviceCommand(name))
+  }
+
+  void controller.updateStatusBar()
+  const timer = setInterval(() => void controller.updateStatusBar(), STATUS_BAR_MS)
+  timer.unref?.()
+  stopTimer = () => clearInterval(timer)
+}
+
+let stopTimer = () => {}
+export function deactivate() {
+  stopTimer()
+}

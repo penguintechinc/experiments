@@ -17,7 +17,7 @@ SERVICE_UNIT   := penguintech-gshelld.service
 
 .PHONY: help build install setup update firecrawl rootfs package orca orca-plugin \
 	service-start service-stop service-restart service-status lint test-no-stubs test-unit \
-	test-scripts test-orca test-safe-fetch-mcp test-mcp-http-bridge test-safe-docker-setup smoke-test live-test \
+	test-scripts test-orca test-orca-plugin test-safe-fetch-mcp test-mcp-http-bridge test-safe-docker-setup smoke-test live-test \
 	live-test-safe-fetch safe-docker safe-docker-off live-test-safe-docker test-security \
 	test pre-commit clean
 
@@ -121,6 +121,9 @@ test-scripts: ## Run offline tests for setup-gshell.sh and keychain helpers
 test-orca: ## Run offline tests for scripts/setup-orca.sh
 	@bash test/test-orca.sh
 
+test-orca-plugin: ## Run offline tests for the Orca plugin (Node 20+, no packages)
+	@cd integrations/orca-plugin && node --test tests/*.test.mjs
+
 test-safe-fetch-mcp: ## Run stdlib unittest suite for Safe Read-Only Web Fetch MCP
 	@python3 -m unittest discover -s mcp/safe-fetch/tests -v
 
@@ -153,14 +156,14 @@ live-test-safe-docker: ## Build, run and attack a test container on the real eng
 test-security: ## Run gitleaks secret scan across repository sources
 	@gitleaks detect --source . --no-git
 
-test: test-unit test-scripts test-orca test-safe-fetch-mcp test-mcp-http-bridge test-safe-docker-setup ## Run all unit and offline script tests
+test: test-unit test-scripts test-orca test-orca-plugin test-safe-fetch-mcp test-mcp-http-bridge test-safe-docker-setup ## Run all unit and offline script tests
 
 pre-commit: ## Run full pre-commit verification gate and record summary log
 	@log_dir="/tmp/pre-commit-gvisor-sandbox-$$$$"; \
 	mkdir -p "$$log_dir"; \
 	log_file="$$log_dir/summary.log"; \
 	: > "$$log_file"; \
-	for step in lint test-no-stubs test-security build smoke-test test-unit test-scripts test-orca test-safe-fetch-mcp test-mcp-http-bridge test-safe-docker-setup; do \
+	for step in lint test-no-stubs test-security build smoke-test test-unit test-scripts test-orca test-orca-plugin test-safe-fetch-mcp test-mcp-http-bridge test-safe-docker-setup; do \
 		printf '[%s] START %s\n' "$$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$step" | tee -a "$$log_file"; \
 		if $(MAKE) --no-print-directory "$$step"; then \
 			printf '[%s] PASS  %s\n' "$$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$step" | tee -a "$$log_file"; \
@@ -171,7 +174,7 @@ pre-commit: ## Run full pre-commit verification gate and record summary log
 			exit "$$rc"; \
 		fi; \
 	done; \
-	printf 'Pre-commit passed all 11 gates; summary log: %s\n' "$$log_file"
+	printf 'Pre-commit passed all 12 gates; summary log: %s\n' "$$log_file"
 
 clean: ## Clean Cargo build artifacts
 	@cargo clean

@@ -2,6 +2,7 @@
 
 ## Unreleased — Orca Plugin Install and Service Targets
 
+- **Orca plugin (`integrations/orca-plugin`)**: a panel, status bar item and commands to watch, stop, restart and start fresh gshell sandboxes, and to control `penguintech-gshelld.service`. A restart or launch that produces no new sandbox closes its terminal. It asks for `terminal:send` and `workspace:write` in addition to the read and launch capabilities. `make test-orca-plugin` runs its tests (Node 20+).
 - **Orca plugin installer (`scripts/setup-orca-plugin.sh`, `make orca-plugin`)**: validates and installs `integrations/orca-plugin` through the Orca CLI. It never passes `--approve`. When Orca requires approval (exit 3), it prints Orca's output and the command to run yourself. `--skip-if-not-running` skips the install when Orca is closed or unreachable. `--dry-run` prints the commands without running them. Bare `orca` on PATH is used only on macOS.
 - **Setup and update**: `make setup` runs the plugin step after the daemon setup (`--skip-orca-plugin` opts out). `make update` runs it with `--skip-if-not-running` and reports any skipped step at the end.
 - **Live sandbox warning**: before the daemon service is restarted on Linux, `setup-gshell.sh` runs `scripts/warn-running-sandboxes.sh`. Running sandboxes lose network access on restart and must be restarted afterwards.
