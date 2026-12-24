@@ -7,7 +7,7 @@ import { ELDER_LOGIN_THEME } from '../themes/elderTheme';
  *
  * Features:
  * - "A Penguin Technologies Inc. Application" attribution
- * - Link to LICENSE.md on GitHub repository
+ * - Link to LICENSE on GitHub repository
  * - Auto-generated copyright year
  */
 export const Footer: React.FC<FooterProps> = ({ githubRepo, colors }) => {
@@ -16,7 +16,7 @@ export const Footer: React.FC<FooterProps> = ({ githubRepo, colors }) => {
 
   // Build LICENSE URL from GitHub repo
   const licenseUrl = githubRepo
-    ? `https://github.com/${githubRepo}/blob/main/LICENSE.md`
+    ? `https://github.com/${githubRepo}/blob/main/LICENSE`
     : null;
 
   return (

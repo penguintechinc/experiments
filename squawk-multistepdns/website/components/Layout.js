@@ -137,8 +137,8 @@ export default function Layout({ children, title = 'Squawk DNS', page = '' }) {
               <div className="col-lg-2 mb-4">
                 <h6>Legal</h6>
                 <ul className="list-unstyled">
-                  <li><a href="https://github.com/penguincloud/squawk/blob/main/LICENSE.md" className="text-muted" target="_blank" rel="noopener noreferrer">License</a></li>
-                  <li><span className="text-muted small">AGPL v3</span></li>
+                  <li><a href="https://github.com/penguintechinc/experiments/blob/main/LICENSE" className="text-muted" target="_blank" rel="noopener noreferrer">License</a></li>
+                  <li><span className="text-muted small">MPL-2.0</span></li>
                 </ul>
               </div>
             </div>

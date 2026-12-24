@@ -1,7 +1,7 @@
 FROM ghcr.io/penguincloud/core AS BUILD
 LABEL company="Penguin Tech Group LLC"
 LABEL org.opencontainers.image.authors="info@penguintech.group"
-LABEL license="GNU AGPL3"
+LABEL license="MPL-2.0"
 
 # GET THE FILES WHERE WE NEED THEM!
 COPY . /opt/manager/

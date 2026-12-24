@@ -57,7 +57,7 @@ nav:
     - Contributing Guide: CONTRIBUTING.md
     - Development Setup: DEVELOPMENT.md
   - Release Notes: RELEASE_NOTES.md
-  - License: LICENSE.md
+  - License: ../../LICENSE
 
 markdown_extensions:
   - admonition
