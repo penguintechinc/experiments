@@ -2,49 +2,49 @@
 # Python 3.13+
 
 # Web Framework (Quart - async Flask)
-Quart==0.20.0
+Quart==0.23.1
 quart-cors==0.8.0
 
 # Flask-Security-Too (authentication)
-Flask-Security-Too==5.7.1
-passlib==1.7.4
+Flask-Security-Too==5.9.4
+passlib==1.9.6
 
 # Database
-pydal==20251207.1
-psycopg2-binary==2.9.10
+pydal==20261107.0
+psycopg2-binary==2.9.13
 
 # Validation
-pydantic==2.10.0
-email-validator==2.2.0
+pydantic==2.14.4
+email-validator==2.4.0
 
 # JWT
-PyJWT==2.15.0
+PyJWT==2.15.1
 
 # Cryptography
-bcrypt==4.2.1
-argon2-cffi==23.1.0
-cryptography==50.0.0
+bcrypt==5.1.0
+argon2-cffi==25.1.0
+cryptography==51.0.1
 
 # Security utilities
 bleach==6.4.0
-redis==5.2.0
+redis==8.2.1
 
 # ASGI Server
-hypercorn==0.17.3
+hypercorn==0.18.0
 
 # Configuration
 python-decouple==3.8
 
 # Monitoring
-prometheus-client==0.21.1
+prometheus-client==0.27.0
 
 # HTTP Client
-httpx==0.28.1
+httpx==0.29.0
 
 # Development
-pytest==9.0.3
-pytest-cov==6.0.0
-pytest-asyncio==0.25.0
-black==26.10.1
-flake8==7.1.1
-mypy==1.14.0
+pytest==9.2.0
+pytest-cov==7.1.0
+pytest-asyncio==1.5.0
+black==26.12.0
+flake8==7.5.0
+mypy==2.5.0
