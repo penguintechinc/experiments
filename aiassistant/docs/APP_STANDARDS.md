@@ -4,8 +4,8 @@ This document supplements [CLAUDE.md](../CLAUDE.md) and `~/.claude/rules/*.md`. 
 
 ## Transport & Endpoint Override
 
-- **gRPC Primary:** `aa-server` exposes Tonic gRPC (`proto/` `agentic_assistant.v1`) on `:50055`, Unix Domain Socket, and `AF_VSOCK`, plus native `grpc.health.v1`.
-- **`client.md` / `backend-rust.md` Override:** `aa-server` serves an embedded HTTP/WebSocket bridge bound strictly to loopback (`127.0.0.1:3847`) for the React WebUI (`webui/dist`), Orca iframe, and Claude/IDE panel mods. No public/cluster external ingress is permitted on port `3847`.
+- **gRPC Primary:** `aia serve` (`server/` daemon module in unified `aia` binary) exposes Tonic gRPC (`proto/` `agentic_assistant.v1`) on `:50055`, Unix Domain Socket, and `AF_VSOCK`, plus native `grpc.health.v1`, alongside the embedded authenticated WSS edge listener (`wss://127.0.0.1:3848/v1/ws`, disable via `--no-edge` / `AA_SERVER_NO_EDGE=1`).
+- **`client.md` / `backend-rust.md` Override:** `aia serve` serves an embedded HTTP/WebSocket bridge bound strictly to loopback (`127.0.0.1:3847`) for the React WebUI (`webui/dist`), Orca iframe, and Claude/IDE panel mods. No public/cluster external ingress is permitted on port `3847`.
 
 ## Rust Stack & Safety Rules
 
@@ -26,10 +26,11 @@ This document supplements [CLAUDE.md](../CLAUDE.md) and `~/.claude/rules/*.md`. 
 
 ## Database, Tenancy & PII Rules
 
-- **No Auto-Migrations:** `aa-server` never applies schema migrations at startup. Migrations run exclusively through `./scripts/migrate.sh` (`make migrate`) connecting as `aa_migrate`.
-- **Least-Privilege Runtime:** `aa-server` and `aa-distiller` connect strictly as `aa_app` (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`) with Postgres RLS enabled on tenant-scoped tables.
+- **Storage Policy (SQLite Default, Postgres/pgvector Frozen):** Embedded SQLite is the default and sole actively developed backend for standalone `aiassistant`. Future support for PostgreSQL + `pgvector` is discontinued as this experiment migrates under **WaddleAI**; existing Postgres/`pgvector` code, migrations, and scripts remain intact (never removed) under our open-source commitment, but new features must not require `pgvector`.
+- **No Auto-Migrations:** `aia serve` / `aia server` never applies schema migrations at startup. Migrations run explicitly via `aia migrate up` (or `./scripts/migrate.sh` / `make migrate` connecting as `aa_migrate` on legacy Postgres).
+- **Least-Privilege Runtime (Legacy Postgres):** `aia server serve` and `aia server distill` connect as `aa_app` (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`) with Postgres RLS enabled on tenant-scoped tables.
 - **Entity Identity:** Internal PKs are database-generated `BIGINT`; cross-boundary APIs, gRPC messages, caches, and logs use `public_id` UUIDs (never numeric PKs or mutable name/slug strings). Status/kind/role fields use integer enum codes.
-- **PII Boundary:** Raw PII resides solely in `users` inside `aa-server` and is never sent to `wrapper/`, OTel spans/logs/metrics, or external caches.
+- **PII Boundary:** Raw PII resides solely in `users` inside the server appliance and is never sent to thin client paths, OTel spans/logs/metrics, or external caches.
 
 ## Containers, Scheduling & Licensing
 

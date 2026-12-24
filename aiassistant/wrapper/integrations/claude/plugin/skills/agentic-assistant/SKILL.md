@@ -1,11 +1,11 @@
 ---
 name: agentic-assistant
-description: Use Agentic Assistant (EA + TPM + DEV) via Code-Mode MCP (`aa_discover` / `aa_exec`), UTCP (`GET /api/v1/utcp`), or `aa` CLI for cross-session memory, worktree-shared Kanban tasks, agent handoffs, architectural guardrails, and top-level codebase/library graph recall. Replaces `agentic-kanban`.
+description: Use Agentic Assistant (EA + TPM + DEV) via Code-Mode MCP (`aa_discover` / `aa_exec`), UTCP (`GET /api/v1/utcp`), or `aia` CLI for cross-session memory, worktree-shared Kanban tasks, agent handoffs, architectural guardrails, and top-level codebase/library graph recall. Replaces `agentic-kanban`.
 ---
 
 # Agentic Assistant
 
-Agentic Assistant runs three independently toggleable modes (`ea`, `tpm`, `dev`) over a shared backend (embedded SQLite locally or PostgreSQL + `pgvector` `halfvec` for teams):
+Agentic Assistant runs three independently toggleable modes (`ea`, `tpm`, `dev`) over a shared backend (embedded SQLite by default locally; legacy PostgreSQL + `pgvector` `halfvec` is frozen/discontinued for future support and retained only for open-source backwards compatibility as Agentic Assistant migrates under WaddleAI):
 
 - **EA (`modes.ea`)**: Personal preferences, facts, notes, and cross-session recall (flat semantic + FTS).
 - **TPM (`modes.tpm`)**: Worktree-shared Kanban boards/tasks (with 5-minute `done` age-off), agent handoffs, architectural rules, doc watches, and team lessons.
@@ -26,4 +26,4 @@ Common actions:
 ## UTCP & CLI Alternatives
 
 - **UTCP 1.0.0 manual**: `GET http://127.0.0.1:3847/api/v1/utcp`
-- **CLI**: `aa status`, `aa recall "<query>"`, `aa note "<text>"`, `aa hooks status`
+- **CLI**: `aia status`, `aia recall "<query>"`, `aia note "<text>"`, `aia hooks status`

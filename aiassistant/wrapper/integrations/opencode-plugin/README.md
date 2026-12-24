@@ -1,8 +1,8 @@
 # Agentic Assistant — OpenCode Plugin (`@opencode-ai/plugin@1.18.25`)
 
-Native OpenCode plugin connecting directly to `$XDG_RUNTIME_DIR/agentic-assistant-edge.sock`
-via HTTP-over-UDS (`node:http` `socketPath`) with zero child-process spawns on the hot path,
-falling back to `aa hook opencode <Event>` only when the edge daemon socket is not running.
+Native OpenCode plugin connecting directly to `wss://127.0.0.1:3848/v1/ws`
+over authenticated TLS WebSocket (`node:tls` + Bearer JWT) with zero child-process spawns on the hot path,
+falling back to `aia hook opencode <Event>` only when the edge daemon transport is unreachable (never bypassing auth failures).
 
 ## Capabilities
 
@@ -24,5 +24,7 @@ ln -sf "$(pwd)/agentic-assistant.ts" "$HOME/.config/opencode/plugins/agentic-ass
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `AA_EDGE_SOCKET` | `$XDG_RUNTIME_DIR/agentic-assistant-edge.sock` | Override `aa edge` UDS path |
+| `AA_EDGE_URL` | `wss://127.0.0.1:3848/v1/ws` | Override `aia edge` TLS WebSocket URL |
+| `AA_EDGE_TLS_CA` | `~/.local/state/agentic-assistant/tls/edge-ca.pem` | Override trusted edge CA PEM path |
+| `AA_EDGE_JWT` | Keyring / encrypted cache | Override Bearer JWT (`aia auth edge-token --raw`) |
 | `AA_DISABLE` | unset | Set to `1` to disable all hooks and `assistant` actions |

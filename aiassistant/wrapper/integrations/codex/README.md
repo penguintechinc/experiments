@@ -3,9 +3,9 @@
 `hooks-template.json` defines the Codex `0.173.0` hook manifest (`{"hooks": {...}}`)
 wiring all seven Agentic Assistant lifecycle hooks (`SessionStart`,
 `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PreCompact`, `PostCompact`,
-and `Stop`) to `aa hook codex <Event>`.
+and `Stop`) to `aia hook codex <Event>`.
 
-If the `aa` binary is not yet installed in `PATH`, each hook command outputs
+If the `aia` binary is not yet installed in `PATH`, each hook command outputs
 `{}` and exits `0` so interactive Codex sessions never crash on startup or tool
 calls.
 
@@ -20,7 +20,7 @@ enabled = true
 trusted_hash = "sha256:<digest>"
 ```
 
-**Do not edit `[hooks.state]` hashes manually.** `aa hooks install` computes the
+**Do not edit `[hooks.state]` hashes manually.** `aia hooks install` computes the
 canonical SHA-256 digest for each installed handler entry (indexed as
 `<hooks_json_path>:<snake_case_event>:<group_index>:<handler_index>`) and writes
 or updates the corresponding `[hooks.state]` trust entries in
@@ -29,8 +29,8 @@ or updates the corresponding `[hooks.state]` trust entries in
 ## Installation
 
 ```bash
-aa hooks install codex
+aia hooks install --harness codex
 ```
 
-Re-run `aa hooks install codex` after upgrading `aa` or modifying
+Re-run `aia hooks install --harness codex` after upgrading `aia` or modifying
 `~/.codex/hooks.json` so Codex's `[hooks.state]` trust digests stay in sync.

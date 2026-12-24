@@ -35,10 +35,14 @@ use aa_protocol::proto::{
 use aa_protocol::validate_api_version;
 use metrics::{counter, histogram};
 use serde_json::json;
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
-use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream, UnixListenerStream};
+#[cfg(unix)]
+use tokio_stream::wrappers::UnixListenerStream;
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{Request, Response, Status};
 use tonic_health::server::health_reporter;
 use tower::ServiceBuilder;
@@ -2232,6 +2236,7 @@ pub fn spawn_grpc_servers(
         handles.push(handle);
     }
 
+    #[cfg(unix)]
     if let Some(sock_path) = unix_socket {
         if let Some(parent) = sock_path.parent()
             && !parent.as_os_str().is_empty()
@@ -2270,6 +2275,17 @@ pub fn spawn_grpc_servers(
                 .map_err(|err| DaemonError::Internal(format!("gRPC UDS server error: {err}")))
         });
         handles.push(handle);
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (auth_layer, svc_impl, shutdown_rx);
+        if unix_socket.is_some() {
+            return Err(DaemonError::InvalidInput(
+                "gRPC Unix domain socket listener is only supported on Unix platforms; configure --grpc-bind TCP instead"
+                    .to_string(),
+            ));
+        }
     }
 
     Ok((actual_addr, handles))

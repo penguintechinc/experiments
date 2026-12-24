@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # End-to-end 13-flow smoke test and OTLP HTTP/protobuf verification suite.
-# Hermetic: creates a temporary workspace, ephemeral ports/UDS, and an
+# Hermetic: creates a temporary workspace, ephemeral ports/WSS, and an
 # isolated Postgres tenant that is always deleted on exit.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -128,22 +128,20 @@ fi
 CARGO_TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 if [ -n "${AA_SMOKE_BIN_DIR:-}" ]; then
   BIN_DIR="${AA_SMOKE_BIN_DIR}"
-elif [ -x "${CARGO_TARGET_DIR}/debug/aa-server" ] && [ -x "${CARGO_TARGET_DIR}/debug/aa" ]; then
-  if [ -x "${CARGO_TARGET_DIR}/release/aa-server" ] && [ -x "${CARGO_TARGET_DIR}/release/aa" ] && [ "${CARGO_TARGET_DIR}/release/aa-server" -nt "${CARGO_TARGET_DIR}/debug/aa-server" ]; then
+elif [ -x "${CARGO_TARGET_DIR}/debug/aia" ]; then
+  if [ -x "${CARGO_TARGET_DIR}/release/aia" ] && [ "${CARGO_TARGET_DIR}/release/aia" -nt "${CARGO_TARGET_DIR}/debug/aia" ]; then
     BIN_DIR="${CARGO_TARGET_DIR}/release"
   else
     BIN_DIR="${CARGO_TARGET_DIR}/debug"
   fi
-elif [ -x "${CARGO_TARGET_DIR}/release/aa-server" ] && [ -x "${CARGO_TARGET_DIR}/release/aa" ]; then
+elif [ -x "${CARGO_TARGET_DIR}/release/aia" ]; then
   BIN_DIR="${CARGO_TARGET_DIR}/release"
 else
-  fail "built binaries aa and aa-server not found under ${CARGO_TARGET_DIR}/{debug,release}"
+  fail "built binary aia not found under ${CARGO_TARGET_DIR}/{debug,release}"
 fi
 
-AA_BIN="${BIN_DIR}/aa"
-AA_SERVER_BIN="${BIN_DIR}/aa-server"
+AA_BIN="${BIN_DIR}/aia"
 [ -x "${AA_BIN}" ] || fail "missing executable ${AA_BIN}"
-[ -x "${AA_SERVER_BIN}" ] || fail "missing executable ${AA_SERVER_BIN}"
 
 WEBUI_DIR="${AA_WEBUI_DIR:-${REPO_ROOT}/server/webui/dist}"
 [ -f "${WEBUI_DIR}/index.html" ] || fail "WebUI bundle missing at ${WEBUI_DIR}/index.html; run 'make webui-build'"
@@ -183,7 +181,7 @@ pub fn radar_target() -> u32 {
 EOF
 
 cat >"${SMOKE_WS}/server/crates/foo.rs" <<'EOF'
-// Intentional rule violation for aa lsp PT-RUST-NO-REST check.
+// Intentional rule violation for aia lsp PT-RUST-NO-REST check.
 use actix_web::App;
 
 pub fn main() {
@@ -205,7 +203,7 @@ import socket
 
 socks = []
 ports = []
-for _ in range(4):
+for _ in range(5):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.bind(("127.0.0.1", 0))
     ports.append(str(s.getsockname()[1]))
@@ -215,7 +213,7 @@ for s in socks:
 print(" ".join(ports))
 PYEOF
 )"
-read -r GRPC_PORT HTTP_PORT METRICS_PORT OTLP_PORT <<EOF
+read -r GRPC_PORT HTTP_PORT METRICS_PORT OTLP_PORT EDGE_PORT <<EOF
 ${PORTS_OUT}
 EOF
 
@@ -549,7 +547,7 @@ PYEOF
 )"
 log "Created ephemeral smoke tenant slug=${SMOKE_TENANT_SLUG} (id=${SMOKE_TENANT_ID})"
 
-# Common environment for isolated aa-server, aa-edge, and aa CLI calls.
+# Common environment for isolated aa-server, aia edge, and aia CLI calls.
 export AA_DB_ENV_FILE="${DB_ENV_FILE}"
 export AA_GRPC_ADDR="127.0.0.1:${GRPC_PORT}"
 export AA_HTTP_ADDR="127.0.0.1:${HTTP_PORT}"
@@ -560,7 +558,13 @@ export AA_METRICS_PORT="${METRICS_PORT}"
 export AA_WEBUI_DIR="${WEBUI_DIR}"
 export AA_AUTH_DEFAULT_TENANT_SLUG="${SMOKE_TENANT_SLUG}"
 export AA_WRAPPER_SERVER_ENDPOINT="http://127.0.0.1:${GRPC_PORT}"
-export AA_EDGE_SOCKET="${SMOKE_DIR}/aa-edge.sock"
+export XDG_STATE_HOME="${SMOKE_DIR}/state"
+export AA_EDGE_ADDR="127.0.0.1:${EDGE_PORT}"
+export AA_EDGE_URL="wss://127.0.0.1:${EDGE_PORT}/v1/ws"
+export AA_EDGE_TLS_CA="${SMOKE_DIR}/state/agentic-assistant/tls/edge-ca.pem"
+export AA_NO_KEYRING="1"
+export AA_EDGE_JWT_NO_KEYRING="1"
+EDGE_JWT=""
 export AA_WRAPPER_UNIX_SOCKET_PATH="${SMOKE_DIR}/aa-server.sock"
 export AA_EDGE_SPOOL_PATH="${SMOKE_DIR}/spool.jsonl"
 export AA_WORKSPACE_ROOT="${SMOKE_WS}"
@@ -571,7 +575,8 @@ export OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:${OTLP_PORT}"
 
 start_aa_server() {
   local log_path="${1}"
-  "${AA_SERVER_BIN}" serve \
+  "${AA_BIN}" server serve \
+    --no-edge \
     --grpc-bind "127.0.0.1:${GRPC_PORT}" \
     --http-bind "127.0.0.1:${HTTP_PORT}" \
     --unix-socket "${SMOKE_DIR}/aa-server.sock" \
@@ -595,40 +600,56 @@ start_aa_server() {
 start_aa_edge() {
   local log_path="${SMOKE_DIR}/aa-edge.log"
   "${AA_BIN}" --workspace-root "${SMOKE_WS}" edge \
-    --socket "${AA_EDGE_SOCKET}" \
+    --bind "127.0.0.1:${EDGE_PORT}" \
     --spool "${AA_EDGE_SPOOL_PATH}" \
     >"${log_path}" 2>&1 &
   EDGE_PID=$!
 
   local ok=0
+  local unauth_code=""
   for _ in $(seq 1 80); do
     if ! kill -0 "${EDGE_PID}" 2>/dev/null; then
-      fail "aa edge exited prematurely; see ${log_path}"
+      fail "aia edge exited prematurely; see ${log_path}"
     fi
-    if curl -sf --unix-socket "${AA_EDGE_SOCKET}" "http://localhost/v1/health" >/dev/null 2>&1; then
-      ok=1
+    if [ -f "${AA_EDGE_TLS_CA}" ]; then
+      unauth_code="$(curl -s -o /dev/null -w '%{http_code}' --cacert "${AA_EDGE_TLS_CA}" "https://127.0.0.1:${EDGE_PORT}/v1/health" 2>/dev/null || true)"
+      if [ "${unauth_code}" = "401" ]; then
+        ok=1
+        break
+      fi
+    fi
+    sleep 0.1
+  done
+  [ "${ok}" -eq 1 ] || fail "aia edge failed HTTPS/401 check on https://127.0.0.1:${EDGE_PORT}/v1/health (status=${unauth_code})"
+
+  EDGE_JWT=""
+  for _ in $(seq 1 20); do
+    EDGE_JWT="$("${AA_BIN}" auth edge-token --raw 2>/dev/null || true)"
+    if [ -n "${EDGE_JWT}" ]; then
       break
     fi
     sleep 0.1
   done
-  [ "${ok}" -eq 1 ] || fail "aa edge failed UDS health check on ${AA_EDGE_SOCKET}"
+  [ -n "${EDGE_JWT}" ] || fail "aia auth edge-token --raw did not yield a session JWT"
+  curl -sf --cacert "${AA_EDGE_TLS_CA}" -H "Authorization: Bearer ${EDGE_JWT}" "https://127.0.0.1:${EDGE_PORT}/v1/health" >/dev/null \
+    || fail "aia edge failed authenticated HTTPS health check on https://127.0.0.1:${EDGE_PORT}/v1/health"
 }
 
 start_aa_server "${SMOKE_DIR}/aa-server.log"
 start_aa_edge
 
-# Wait briefly for aa edge initial L1 snapshot sync from aa-server.
+# Wait briefly for aia edge initial L1 snapshot sync from aa-server.
 edge_synced=0
 for _ in $(seq 1 60); do
-  if curl -sf --unix-socket "${AA_EDGE_SOCKET}" "http://localhost/v1/health" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("server_connected") and d.get("generation",0) >= 1 else 1)'; then
+  if curl -sf --cacert "${AA_EDGE_TLS_CA}" -H "Authorization: Bearer ${EDGE_JWT}" "https://127.0.0.1:${EDGE_PORT}/v1/health" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("server_connected") and d.get("generation",0) >= 1 else 1)'; then
     edge_synced=1
     break
   fi
   sleep 0.1
 done
-[ "${edge_synced}" -eq 1 ] || fail "aa edge failed to sync initial L1 snapshot from aa-server"
+[ "${edge_synced}" -eq 1 ] || fail "aia edge failed to sync initial L1 snapshot from aa-server"
 
-log "Infrastructure ready (grpc=${GRPC_PORT}, http=${HTTP_PORT}, metrics=${METRICS_PORT}, otlp=${OTLP_PORT})"
+log "Infrastructure ready (grpc=${GRPC_PORT}, http=${HTTP_PORT}, edge=${EDGE_PORT}, metrics=${METRICS_PORT}, otlp=${OTLP_PORT})"
 
 # ---------------------------------------------------------------------------
 # Flow 1: Auto-Kanban from Hooks Alone
@@ -775,7 +796,7 @@ t1_ms="$(python3 -c 'import time; print(int(time.monotonic()*1000))')"
 log "Flow 4 PASS ($((t1_ms - t0_ms))ms)"
 
 # ---------------------------------------------------------------------------
-# Flow 5: Antigravity Strict protojson & Notification-Safe aa mcp
+# Flow 5: Antigravity Strict protojson & Notification-Safe aia mcp
 # ---------------------------------------------------------------------------
 t0_ms="$(python3 -c 'import time; print(int(time.monotonic()*1000))')"
 for agy_ev in PreInvocation PreToolUse PostInvocation Stop; do
@@ -828,7 +849,7 @@ res = r2.get("result", {})
 assert not res.get("isError", True), f"search_memories returned error: {r2}"
 content_text = res["content"][0]["text"]
 assert "Flow3RustlsPreference" in content_text, f"search_memories missed Flow3RustlsPreference: {content_text}"
-print("Flow 5 verified: Antigravity strict protojson + notification-safe aa mcp")
+print("Flow 5 verified: Antigravity strict protojson + notification-safe aia mcp")
 PYEOF
 t1_ms="$(python3 -c 'import time; print(int(time.monotonic()*1000))')"
 log "Flow 5 PASS ($((t1_ms - t0_ms))ms)"
@@ -900,7 +921,7 @@ t1_ms="$(python3 -c 'import time; print(int(time.monotonic()*1000))')"
 log "Flow 7 PASS ($((t1_ms - t0_ms))ms)"
 
 # ---------------------------------------------------------------------------
-# Flow 8: LSP Diagnostics & Hover (aa lsp)
+# Flow 8: LSP Diagnostics & Hover (aia lsp)
 # ---------------------------------------------------------------------------
 t0_ms="$(python3 -c 'import time; print(int(time.monotonic()*1000))')"
 python3 - "${AA_BIN}" "${SMOKE_WS}" <<'PYEOF'
@@ -1051,7 +1072,7 @@ grad_pkgs = [
     if "grad" in (p.get("slug", "") + p.get("name", "")).lower()
     or "GradSkillRustlsMarker" in (p.get("summary", "") + p.get("instructions_markdown", ""))
 ]
-assert len(grad_pkgs) >= 1, f"expected GradSkillRustlsMarker candidate_package from aa distill, got {report}"
+assert len(grad_pkgs) >= 1, f"expected GradSkillRustlsMarker candidate_package from aia distill, got {report}"
 pkg = grad_pkgs[0]
 print(f"{pkg['id']} {pkg['slug']}")
 PYEOF
@@ -1074,7 +1095,7 @@ import json, sys
 rec = json.loads(sys.argv[1])
 hk = json.loads(sys.argv[2])
 rec_mems = [m for m in rec.get("memories", []) if "GradSkillRustlsMarker" in (m.get("content", "") + m.get("title", ""))]
-assert not rec_mems, f"retired graduated preferences still returned by aa recall: {rec_mems}"
+assert not rec_mems, f"retired graduated preferences still returned by aia recall: {rec_mems}"
 assert "GradSkillRustlsMarker" not in json.dumps(hk), f"retired graduated preferences still injected into hook prompt: {hk}"
 print("Flow 9 verified: skill graduated to SKILL.md and retired memories excluded from recall")
 PYEOF
@@ -1082,7 +1103,7 @@ t1_ms="$(python3 -c 'import time; print(int(time.monotonic()*1000))')"
 log "Flow 9 PASS ($((t1_ms - t0_ms))ms, slug=${PKG_SLUG})"
 
 # ---------------------------------------------------------------------------
-# Flow 10: Offline aa edge L1 + Spool Replay
+# Flow 10: Offline aia edge L1 + Spool Replay
 # ---------------------------------------------------------------------------
 t0_ms="$(python3 -c 'import time; print(int(time.monotonic()*1000))')"
 stop_pid "${SERVER_PID}" "aa-server-1"
@@ -1095,7 +1116,7 @@ printf '{"session_id":"ses-flow10","cwd":"%s","hook_event_name":"PostToolUse","t
   | AA_SESSION_ID="ses-flow10" ORCA_PANE_KEY="pane-flow10" "${AA_BIN}" --workspace-root "${SMOKE_WS}" hook claude PostToolUse >/dev/null
 
 [ -s "${AA_EDGE_SPOOL_PATH}" ] || fail "expected offline mutation to be spooled at ${AA_EDGE_SPOOL_PATH}"
-edge_offline_health="$(curl -sf --unix-socket "${AA_EDGE_SOCKET}" "http://localhost/v1/health")"
+edge_offline_health="$(curl -sf --cacert "${AA_EDGE_TLS_CA}" -H "Authorization: Bearer ${EDGE_JWT}" "https://127.0.0.1:${EDGE_PORT}/v1/health")"
 python3 - "${offline_pre}" "${edge_offline_health}" <<'PYEOF'
 import json, sys
 
@@ -1109,7 +1130,7 @@ PYEOF
 start_aa_server "${SMOKE_DIR}/aa-server-2.log"
 flushed=0
 for _ in $(seq 1 120); do
-  eh_now="$(curl -sf --unix-socket "${AA_EDGE_SOCKET}" "http://localhost/v1/health")"
+  eh_now="$(curl -sf --cacert "${AA_EDGE_TLS_CA}" -H "Authorization: Bearer ${EDGE_JWT}" "https://127.0.0.1:${EDGE_PORT}/v1/health")"
   if python3 - "${eh_now}" "${AA_EDGE_SPOOL_PATH}" <<'PYEOF'
 import json, os, sys
 
@@ -1124,7 +1145,7 @@ PYEOF
   fi
   sleep 0.25
 done
-[ "${flushed}" -eq 1 ] || fail "aa edge spool did not flush after aa-server restart"
+[ "${flushed}" -eq 1 ] || fail "aia edge spool did not flush after aa-server restart"
 t1_ms="$(python3 -c 'import time; print(int(time.monotonic()*1000))')"
 log "Flow 10 PASS ($((t1_ms - t0_ms))ms)"
 
@@ -1134,7 +1155,7 @@ log "Flow 10 PASS ($((t1_ms - t0_ms))ms)"
 t0_ms="$(python3 -c 'import time; print(int(time.monotonic()*1000))')"
 spa_html="$(curl -sf "http://127.0.0.1:${HTTP_PORT}/")"
 api_health="$(curl -sf "http://127.0.0.1:${HTTP_PORT}/api/v1/health")"
-"${AA_SERVER_BIN}" healthcheck >/dev/null
+"${AA_BIN}" server healthcheck >/dev/null
 "${AA_BIN}" --workspace-root "${SMOKE_WS}" healthcheck >/dev/null
 
 python3 - "${spa_html}" "${api_health}" <<'PYEOF'
@@ -1144,13 +1165,13 @@ html = sys.argv[1]
 health = json.loads(sys.argv[2])
 assert 'id="root"' in html, "WebUI SPA root HTML missing id=\"root\""
 assert health.get("status") == "ok", f"expected /api/v1/health status=ok, got {health}"
-print("Flow 11 verified: WebUI SPA root + /api/v1/health + aa-server & aa healthcheck")
+print("Flow 11 verified: WebUI SPA root + /api/v1/health + aa-server & aia healthcheck")
 PYEOF
 t1_ms="$(python3 -c 'import time; print(int(time.monotonic()*1000))')"
 log "Flow 11 PASS ($((t1_ms - t0_ms))ms)"
 
 # ---------------------------------------------------------------------------
-# Flow 12: Hermetic 5-Harness aa hooks install + Byte-for-Byte --uninstall
+# Flow 12: Hermetic 5-Harness aia hooks install + Byte-for-Byte --uninstall
 # ---------------------------------------------------------------------------
 t0_ms="$(python3 -c 'import time; print(int(time.monotonic()*1000))')"
 mkdir -p \
@@ -1252,17 +1273,17 @@ assert status["orca"]["plugin_installed"] is True, status
 with open(os.path.join(home, ".claude/settings.json"), encoding="utf-8") as fh:
     claude_settings = json.load(fh)
 assert "existing-claude-hook" in json.dumps(claude_settings)
-assert "aa hook claude " in json.dumps(claude_settings)
+assert "aia hook claude " in json.dumps(claude_settings)
 
 with open(os.path.join(home, ".claude.json"), encoding="utf-8") as fh:
     claude_json = json.load(fh)
 assert "coderag" in claude_json["mcpServers"]
-assert claude_json["mcpServers"]["mem0"]["command"] == "aa"
+assert claude_json["mcpServers"]["mem0"]["command"] == "aia"
 
 with open(os.path.join(home, ".codex/config.toml"), "rb") as fh:
     codex_toml = tomllib.load(fh)
 assert "orca-status" in codex_toml["mcp_servers"]
-assert codex_toml["mcp_servers"]["mem0"]["command"] == "aa"
+assert codex_toml["mcp_servers"]["mem0"]["command"] == "aia"
 
 with open(os.path.join(home, ".gemini/config/hooks.json"), encoding="utf-8") as fh:
     gemini_hooks = json.load(fh)
@@ -1272,7 +1293,7 @@ assert "agentic-assistant" in gemini_hooks
 with open(os.path.join(home, ".config/opencode/opencode.jsonc"), encoding="utf-8") as fh:
     oc = json.load(fh)
 assert "coderag" in oc["mcp"]
-assert oc["mcp"]["mem0"]["command"] == ["aa", "mcp"]
+assert oc["mcp"]["mem0"]["command"] == ["aia", "mcp"]
 print("Flow 12 install verified: all 5 harnesses merged cleanly while preserving existing entries")
 PYEOF
 

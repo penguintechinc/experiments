@@ -66,6 +66,7 @@ dependencies = [
 name = "aa-cli"
 version = "0.1.0"
 dependencies = [
+ "aa-daemon",
  "aa-edge",
  "aa-lsp",
  "aa-mcp",
@@ -107,6 +108,7 @@ dependencies = [
  "aa-auth",
  "aa-db",
  "aa-distiller",
+ "aa-edge",
  "aa-guardrails",
  "aa-migration",
  "aa-protocol",
@@ -202,15 +204,23 @@ name = "aa-edge"
 version = "0.1.0"
 dependencies = [
  "aa-protocol",
+ "base64 0.23.1",
+ "chacha20poly1305",
  "dirs",
  "futures-util",
  "globset",
  "hex",
+ "http",
+ "jsonwebtoken",
+ "keyring",
  "metrics",
  "nix 0.31.4",
  "prost",
+ "rcgen",
  "regex",
+ "reqwest",
  "rstest",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -218,11 +228,16 @@ dependencies = [
  "thiserror",
  "time",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
+ "tokio-tungstenite",
  "tonic",
  "tracing",
  "url",
  "uuid",
+ "webpki-roots",
+ "wiremock",
+ "zeroize",
 ]
 
 [[package]]
@@ -299,10 +314,13 @@ dependencies = [
 name = "aa-protocol"
 version = "0.1.0"
 dependencies = [
+ "chacha20poly1305",
  "dirs",
  "hex",
+ "keyring",
  "metrics",
  "metrics-exporter-prometheus",
+ "nix 0.31.4",
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry-otlp",
@@ -328,6 +346,7 @@ dependencies = [
  "tracing-subscriber",
  "webpki-roots",
  "wiremock",
+ "zeroize",
 ]
 
 [[package]]

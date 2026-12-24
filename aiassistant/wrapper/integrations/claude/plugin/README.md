@@ -3,9 +3,9 @@
 Cross-harness Executive Assistant (EA), Technical Program Manager / Kanban (TPM), and hybrid Dev code-graph plugin for Claude Code, Codex, Antigravity, OpenCode, and Orca. Replaces `agentic-kanban`.
 
 ## What It Provides
-- **Code-Mode MCP (`aa mcp`)**: Exposes `aa_discover` and `aa_exec` (~977 bytes) with up to 16 batched actions per call.
+- **Code-Mode MCP (`aia mcp`)**: Exposes `aa_discover` and `aa_exec` (~977 bytes) with up to 16 batched actions per call.
 - **Lifecycle Hooks**: Automatic context recall, Auto-Kanban tracking, cross-pane collision warnings, and incremental DEV code-graph updates.
-- **Shared Storage**: Embedded SQLite locally (`DB_TYPE=sqlite`) or PostgreSQL + `pgvector` `halfvec(768)` for shared teams.
+- **Shared Storage**: Embedded SQLite is the default active local backend (no DB env vars required); PostgreSQL + `pgvector` `halfvec(768)` is legacy/frozen (retained for open-source backwards compatibility as Agentic Assistant migrates under WaddleAI).
 
 ## Setup
-Install the `aa` binary, run `aa hooks install --harness all`, and start `aa-server` + `aa edge`. Licensed under GPL-2.0-only.
+Install the unified `aia` binary, run `aia hooks install --harness all`, and start `aia serve` (which runs server + embedded Edge WSS in one process). Licensed under GPL-2.0-only.

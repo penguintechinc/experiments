@@ -6,21 +6,22 @@
 
 | Plane | Path | Binary | Responsibility |
 |-------|------|--------|----------------|
-| **Client** | `wrapper/` | `aa` | Lightweight Rust CLI + 5-harness hook adapter; **zero DB or LLM deps** |
-| **Server Appliance** | `server/` + `webui/` | `aa-server` | Stateful appliance owning PostgreSQL + `pgvector`, OIDC, LLM providers, distiller, GitHub sync, and React WebUI |
+| **Client** | `wrapper/` | `aia` | Single unified Rust binary: CLI, 5-harness hooks, MCP, LSP, and remote WSS Edge proxy (`aia edge`); no direct DB drivers in wrapper crates |
+| **Server Appliance** | `server/` + `webui/` | `aia` (`aia serve` / `aia server`) | Built into the single `aia` binary: runs Tonic gRPC (`:50055`), HTTP/WebUI (`:3847`), embedded WSS Edge (`:3848` by default, `--no-edge` for headless containers), embedded SQLite default (plus legacy/frozen PostgreSQL + `pgvector`), OIDC, LLM providers, distiller, and GitHub sync |
 
 - Shared wire contracts live in `proto/`; shared domain types live in `crates/`.
-- `wrapper/` (`aa`) communicates with `aa-server` exclusively via Tonic gRPC over UDS, TCP (`127.0.0.1:50055`), or `AF_VSOCK` (`CID:50055`).
+- `wrapper/` (`aia`) communicates with `aia serve` via local WSS Edge (`wss://127.0.0.1:3848/v1/ws`) and Tonic gRPC over UDS, TCP (`127.0.0.1:50055`), or `AF_VSOCK` (`CID:50055`).
 
 ## Explicit `client.md` / `backend-rust.md` Transport Override
 
-- **Override:** While `backend-rust.md` restricts in-cluster Rust services to Tonic gRPC only, `aa-server` runs as a local/VMM appliance and **additionally serves a localhost-only (`127.0.0.1:3847`) HTTP/WebSocket bridge** for the embedded React WebUI, Orca iframe, and IDE/Claude panel mods.
-- **Boundary:** Port `3847` MUST bind to loopback (`127.0.0.1` inside host/container port mapping or private VMM bridge only) and never expose unauthenticated external ingress. All `aa` hook/CLI and programmatic appliance calls remain Tonic gRPC (`:50055` / UDS / `AF_VSOCK`).
+- **Override:** While `backend-rust.md` restricts in-cluster Rust services to Tonic gRPC only, `aia serve` runs as a local/VMM appliance and **additionally serves a localhost-only (`127.0.0.1:3847`) HTTP/WebSocket bridge** for the embedded React WebUI, Orca iframe, and IDE/Claude panel mods.
+- **Boundary:** Port `3847` MUST bind to loopback (`127.0.0.1` inside host/container port mapping or private VMM bridge only) and never expose unauthenticated external ingress. All `aia` hook/CLI and programmatic appliance calls remain Tonic gRPC (`:50055` / UDS / `AF_VSOCK`) or authenticated localhost WSS (`:3848`).
 
 ## Host Runtime & Database Migrations
 
+- **Storage Policy (SQLite Default, Postgres/pgvector Frozen):** Embedded SQLite (`aia migrate up` / `aia serve`, no env vars required) is the default and actively supported backend. Future PostgreSQL + `pgvector` development/support is discontinued as this experiment migrates under **WaddleAI**; existing Postgres/`pgvector` code, migrations, and scripts MUST NOT be removed due to the open-source commitment.
 - **Container Runtime:** Host uses `nerdctl` (`/home/linuxbrew/.linuxbrew/bin/nerdctl`); `docker` is absent on this workstation. All scripts and `Makefile` targets detect `nerdctl` first and fall back to `docker`.
-- **No Auto-Migrations:** `aa-server` **never** runs schema migrations automatically on startup. Run `./scripts/migrate.sh` (or `make migrate`) explicitly as `aa_migrate` before starting `aa-server` (which connects as `aa_app` with `NOBYPASSRLS`).
+- **No Auto-Migrations:** `aia serve` / `aia server` **never** runs schema migrations automatically on startup. Run `aia migrate up` (or `./scripts/migrate.sh` / `make migrate` for legacy Postgres as `aa_migrate`) explicitly before starting the server.
 
 ## Mandatory Implementation Constraints
 
@@ -37,8 +38,8 @@
 
 ```bash
 make setup       # Verify toolchain, cargo-deny, hadolint, and container CLI
-make db-up       # Provision db.env (0600) and start pgvector container
-make migrate     # Apply DB migrations explicitly via aa_migrate
+make db-up       # Provision db.env (0600) and start pgvector container (legacy Postgres/pgvector)
+make migrate     # Apply DB migrations explicitly via aa_migrate (legacy Postgres/pgvector)
 make build       # Build Rust workspace (--locked)
 make test        # Run unit tests + webui tests
 make pre-commit  # Run lint, test-security, build, smoke-test, and test

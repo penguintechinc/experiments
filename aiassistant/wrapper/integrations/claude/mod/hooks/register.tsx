@@ -455,7 +455,7 @@ export const register: Register = on => {
     const state = await refreshSnapshot($)
     if (!state.online) {
       return {
-        text: `Agentic Assistant panel opened (offline at ${state.url}: ${state.error ?? 'start aa-server'}).`,
+        text: `Agentic Assistant panel opened (offline at ${state.url}: ${state.error ?? 'start aia serve'}).`,
       }
     }
     const modeLabel = `EA:${state.ea_enabled ? 'on' : 'off'} TPM:${state.tpm_enabled ? 'on' : 'off'}`
@@ -538,7 +538,7 @@ export const register: Register = on => {
 
         {!state.online && (
           <Text color="red">
-            {`Offline (${sanitize(state.error ?? 'start aa-server on 127.0.0.1:3847', 64)})`}
+            {`Offline (${sanitize(state.error ?? 'start aia serve on 127.0.0.1:3847', 64)})`}
           </Text>
         )}
 

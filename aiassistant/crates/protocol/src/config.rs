@@ -128,6 +128,18 @@ pub struct WrapperConfig {
     pub server_endpoint: String,
     /// Optional Unix domain socket path preferred over TCP when present.
     pub unix_socket_path: Option<PathBuf>,
+    /// Localhost bind address (`IP:PORT`) for the `aia edge` HTTPS WebSocket listener.
+    pub edge_bind_addr: String,
+    /// `wss://` endpoint URL used by hooks, CLI, MCP, and LSP to connect to `aia edge`.
+    pub edge_endpoint: String,
+    /// Optional TLS server leaf certificate PEM path for `aia edge`.
+    pub edge_tls_cert_path: Option<PathBuf>,
+    /// Optional TLS server leaf private key PEM path for `aia edge`.
+    pub edge_tls_key_path: Option<PathBuf>,
+    /// Optional local CA certificate PEM path trusted by `aia edge` clients.
+    pub edge_tls_ca_path: Option<PathBuf>,
+    /// Explicit opt-in required to bind `aia edge` on a non-loopback address (e.g. VMM bridge).
+    pub edge_allow_non_loopback: bool,
     /// Connection establishment timeout in milliseconds.
     pub connect_timeout_ms: u64,
     /// Unary gRPC call timeout in milliseconds.
@@ -147,6 +159,12 @@ impl Default for WrapperConfig {
         Self {
             server_endpoint: "http://127.0.0.1:50055".to_string(),
             unix_socket_path: None,
+            edge_bind_addr: "127.0.0.1:3848".to_string(),
+            edge_endpoint: "wss://127.0.0.1:3848/v1/ws".to_string(),
+            edge_tls_cert_path: None,
+            edge_tls_key_path: None,
+            edge_tls_ca_path: None,
+            edge_allow_non_loopback: false,
             connect_timeout_ms: 2_000,
             request_timeout_ms: 5_000,
             edge_cache_ttl_secs: 30,
@@ -479,15 +497,95 @@ impl AssistantConfig {
     }
 
     /// Loads configuration from `~/.config/agentic-assistant/config.toml`,
-    /// `<workspace>/.agentic-assistant.toml` (when provided), and `AA_*` env vars.
-    pub fn load(workspace_root: Option<&Path>) -> Result<Self, ConfigError> {
+    /// `<workspace>/.agentic-assistant.toml` (or an explicit config `.toml` file),
+    /// and `AA_*` env vars, running full validation.
+    pub fn load(workspace_or_config: Option<&Path>) -> Result<Self, ConfigError> {
+        let cfg = match workspace_or_config {
+            Some(path) if is_explicit_config_file(path) => {
+                Self::load_unvalidated(Some(path), None)?
+            }
+            other => Self::load_unvalidated(None, other)?,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Loads configuration layers (`global`, optional `workspace_root`, optional `--config`
+    /// override, and `AA_*` env vars) without running [`Self::validate`], allowing callers
+    /// to apply CLI flag overrides before validating.
+    pub fn load_unvalidated(
+        config_override: Option<&Path>,
+        workspace_root: Option<&Path>,
+    ) -> Result<Self, ConfigError> {
         let global_path = Self::default_global_path();
-        let workspace_path = workspace_root.map(Self::workspace_path);
         let env_map: BTreeMap<String, String> = std::env::vars()
             .filter(|(k, _)| k.starts_with("AA_"))
             .collect();
 
-        Self::load_from_paths(global_path.as_deref(), workspace_path.as_deref(), &env_map)
+        Self::load_layers_unvalidated(
+            global_path.as_deref(),
+            config_override,
+            workspace_root,
+            &env_map,
+        )
+    }
+
+    fn load_layers_unvalidated(
+        global_path: Option<&Path>,
+        config_override: Option<&Path>,
+        workspace_root: Option<&Path>,
+        env_vars: &BTreeMap<String, String>,
+    ) -> Result<Self, ConfigError> {
+        let mut layers: Vec<(String, String)> = Vec::new();
+        if let Some(path) = global_path
+            && let Some(raw) = read_optional_file(path)?
+        {
+            layers.push((path.display().to_string(), raw));
+        }
+
+        match config_override {
+            Some(cfg_path) => {
+                if !cfg_path.exists() {
+                    return Err(ConfigError::Io {
+                        path: cfg_path.to_path_buf(),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "explicit config path does not exist",
+                        ),
+                    });
+                }
+                if cfg_path.is_dir() {
+                    let ws_file = Self::workspace_path(cfg_path);
+                    if let Some(raw) = read_optional_file(&ws_file)? {
+                        layers.push((ws_file.display().to_string(), raw));
+                    }
+                } else {
+                    if let Some(ws) = workspace_root {
+                        let ws_file = Self::workspace_path(ws);
+                        if ws_file != cfg_path
+                            && let Some(raw) = read_optional_file(&ws_file)?
+                        {
+                            layers.push((ws_file.display().to_string(), raw));
+                        }
+                    }
+                    let raw = fs::read_to_string(cfg_path).map_err(|source| ConfigError::Io {
+                        path: cfg_path.to_path_buf(),
+                        source,
+                    })?;
+                    layers.push((cfg_path.display().to_string(), raw));
+                }
+            }
+            None => {
+                if let Some(ws) = workspace_root {
+                    let ws_file = Self::workspace_path(ws);
+                    if let Some(raw) = read_optional_file(&ws_file)? {
+                        layers.push((ws_file.display().to_string(), raw));
+                    }
+                }
+            }
+        }
+
+        Self::from_layer_sources(&layers, env_vars, false)
     }
 
     /// Loads configuration from explicit file paths and an explicit environment map,
@@ -530,23 +628,30 @@ impl AssistantConfig {
         workspace_origin: &str,
         env_vars: &BTreeMap<String, String>,
     ) -> Result<Self, ConfigError> {
+        let mut layers: Vec<(String, String)> = Vec::new();
+        if let Some(raw) = global_toml {
+            layers.push((global_origin.to_string(), raw.to_string()));
+        }
+        if let Some(raw) = workspace_toml {
+            layers.push((workspace_origin.to_string(), raw.to_string()));
+        }
+        Self::from_layer_sources(&layers, env_vars, true)
+    }
+
+    fn from_layer_sources(
+        layers: &[(String, String)],
+        env_vars: &BTreeMap<String, String>,
+        validate: bool,
+    ) -> Result<Self, ConfigError> {
         let mut merged =
             toml::Value::try_from(Self::default()).map_err(|err| ConfigError::Toml {
                 origin: "defaults".to_string(),
                 message: err.to_string(),
             })?;
 
-        if let Some(raw) = global_toml {
+        for (origin, raw) in layers {
             let parsed: toml::Value = toml::from_str(raw).map_err(|err| ConfigError::Toml {
-                origin: global_origin.to_string(),
-                message: err.to_string(),
-            })?;
-            deep_merge_toml(&mut merged, parsed);
-        }
-
-        if let Some(raw) = workspace_toml {
-            let parsed: toml::Value = toml::from_str(raw).map_err(|err| ConfigError::Toml {
-                origin: workspace_origin.to_string(),
+                origin: origin.clone(),
                 message: err.to_string(),
             })?;
             deep_merge_toml(&mut merged, parsed);
@@ -558,12 +663,20 @@ impl AssistantConfig {
         })?;
 
         config.apply_env_overrides(env_vars)?;
-        config.validate()?;
+        if validate {
+            config.validate()?;
+        }
         Ok(config)
     }
 
     /// Validates cross-field constraints and ranges after all config layers merge.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_with_options(true)
+    }
+
+    /// Validates cross-field constraints and ranges, optionally skipping `wrapper.edge_bind_addr`
+    /// checks when a subcommand does not launch `aia edge` (e.g. `aia serve --no-edge`).
+    pub fn validate_with_options(&self, validate_edge_bind: bool) -> Result<(), ConfigError> {
         if self.server.grpc_bind_addr.trim().is_empty() {
             return Err(ConfigError::Validation(
                 "server.grpc_bind_addr must not be empty".to_string(),
@@ -579,6 +692,27 @@ impl AssistantConfig {
             return Err(ConfigError::Validation(
                 "wrapper requires server_endpoint or unix_socket_path".to_string(),
             ));
+        }
+        if !self.wrapper.edge_endpoint.trim().starts_with("wss://") {
+            return Err(ConfigError::Validation(
+                "wrapper.edge_endpoint must use wss:// (plaintext ws:// or http:// is forbidden)"
+                    .to_string(),
+            ));
+        }
+        if validate_edge_bind {
+            let edge_addr: std::net::SocketAddr =
+                self.wrapper.edge_bind_addr.trim().parse().map_err(|err| {
+                    ConfigError::Validation(format!(
+                        "invalid wrapper.edge_bind_addr {:?}: {err}",
+                        self.wrapper.edge_bind_addr
+                    ))
+                })?;
+            if !edge_addr.ip().is_loopback() && !self.wrapper.edge_allow_non_loopback {
+                return Err(ConfigError::Validation(format!(
+                    "wrapper.edge_bind_addr {:?} must be loopback unless wrapper.edge_allow_non_loopback=true",
+                    self.wrapper.edge_bind_addr
+                )));
+            }
         }
         if self.llm.enabled && self.llm.model.trim().is_empty() {
             return Err(ConfigError::Validation(
@@ -679,6 +813,28 @@ impl AssistantConfig {
             "AA_WRAPPER_UNIX_SOCKET_PATH",
             &mut self.wrapper.unix_socket_path,
         );
+        apply_string(env_vars, "AA_EDGE_ADDR", &mut self.wrapper.edge_bind_addr);
+        apply_string(env_vars, "AA_EDGE_URL", &mut self.wrapper.edge_endpoint);
+        apply_opt_path(
+            env_vars,
+            "AA_EDGE_TLS_CERT",
+            &mut self.wrapper.edge_tls_cert_path,
+        );
+        apply_opt_path(
+            env_vars,
+            "AA_EDGE_TLS_KEY",
+            &mut self.wrapper.edge_tls_key_path,
+        );
+        apply_opt_path(
+            env_vars,
+            "AA_EDGE_TLS_CA",
+            &mut self.wrapper.edge_tls_ca_path,
+        );
+        apply_bool(
+            env_vars,
+            "AA_EDGE_ALLOW_NON_LOOPBACK",
+            &mut self.wrapper.edge_allow_non_loopback,
+        )?;
         apply_u64(
             env_vars,
             "AA_WRAPPER_CONNECT_TIMEOUT_MS",
@@ -844,6 +1000,13 @@ impl AssistantConfig {
 
         Ok(())
     }
+}
+
+fn is_explicit_config_file(path: &Path) -> bool {
+    path.is_file()
+        || path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
 }
 
 fn read_optional_file(path: &Path) -> Result<Option<String>, ConfigError> {
@@ -1171,5 +1334,122 @@ default_team_slug = "platform"
         let err =
             AssistantConfig::from_sources(None, "global", None, "workspace", &env).unwrap_err();
         assert!(matches!(err, ConfigError::InvalidEnv { .. }));
+    }
+
+    #[test]
+    fn edge_wss_defaults_and_security_validation() {
+        let defaults = AssistantConfig::default();
+        assert_eq!(defaults.wrapper.edge_bind_addr, "127.0.0.1:3848");
+        assert_eq!(defaults.wrapper.edge_endpoint, "wss://127.0.0.1:3848/v1/ws");
+        assert!(!defaults.wrapper.edge_allow_non_loopback);
+
+        // Plaintext ws:// must be rejected loudly.
+        let mut env_ws = BTreeMap::new();
+        env_ws.insert(
+            "AA_EDGE_URL".to_string(),
+            "ws://127.0.0.1:3848/v1/ws".to_string(),
+        );
+        let err =
+            AssistantConfig::from_sources(None, "global", None, "workspace", &env_ws).unwrap_err();
+        assert!(matches!(err, ConfigError::Validation(_)));
+
+        // Non-loopback bind must be rejected unless explicitly opted in.
+        let mut env_non_loop = BTreeMap::new();
+        env_non_loop.insert("AA_EDGE_ADDR".to_string(), "0.0.0.0:3848".to_string());
+        let err = AssistantConfig::from_sources(None, "global", None, "workspace", &env_non_loop)
+            .unwrap_err();
+        assert!(matches!(err, ConfigError::Validation(_)));
+
+        // Opting in via AA_EDGE_ALLOW_NON_LOOPBACK=true succeeds and overrides edge paths.
+        env_non_loop.insert("AA_EDGE_ALLOW_NON_LOOPBACK".to_string(), "true".to_string());
+        env_non_loop.insert(
+            "AA_EDGE_URL".to_string(),
+            "wss://host.openshell.internal:3848/v1/ws".to_string(),
+        );
+        env_non_loop.insert(
+            "AA_EDGE_TLS_CA".to_string(),
+            "/etc/agentic-assistant/edge-ca.pem".to_string(),
+        );
+        let cfg = AssistantConfig::from_sources(None, "global", None, "workspace", &env_non_loop)
+            .unwrap();
+        assert_eq!(cfg.wrapper.edge_bind_addr, "0.0.0.0:3848");
+        assert_eq!(
+            cfg.wrapper.edge_endpoint,
+            "wss://host.openshell.internal:3848/v1/ws"
+        );
+        assert_eq!(
+            cfg.wrapper.edge_tls_ca_path.as_deref(),
+            Some(Path::new("/etc/agentic-assistant/edge-ca.pem"))
+        );
+        assert!(cfg.wrapper.edge_allow_non_loopback);
+    }
+
+    #[test]
+    fn explicit_config_file_loads_directly_and_missing_config_fails_loudly() {
+        let temp = TempDir::new().unwrap();
+        let ws_dir = temp.path().join("workspace");
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::write(
+            ws_dir.join(WORKSPACE_CONFIG_FILE),
+            "[modes]\nea = false\ntpm = true\n",
+        )
+        .unwrap();
+
+        let explicit_file = temp.path().join("custom-override.toml");
+        fs::write(
+            &explicit_file,
+            "[modes]\ntpm = false\n[hooks]\nrecall_token_budget = 3200\n",
+        )
+        .unwrap();
+
+        let cfg = AssistantConfig::load_layers_unvalidated(
+            None,
+            Some(&explicit_file),
+            Some(&ws_dir),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert!(!cfg.modes.ea);
+        assert!(!cfg.modes.tpm);
+        assert_eq!(cfg.hooks.recall_token_budget, 3200);
+
+        let via_explicit = AssistantConfig::load_layers_unvalidated(
+            None,
+            Some(&explicit_file),
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        via_explicit.validate().unwrap();
+        assert!(!via_explicit.modes.tpm);
+        assert_eq!(via_explicit.hooks.recall_token_budget, 3200);
+        assert!(is_explicit_config_file(&explicit_file));
+        assert!(!is_explicit_config_file(&ws_dir));
+
+        let missing_file = temp.path().join("missing.toml");
+        assert!(is_explicit_config_file(&missing_file));
+        let err = AssistantConfig::load_layers_unvalidated(
+            None,
+            Some(&missing_file),
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Io { .. }));
+    }
+
+    #[test]
+    fn validate_with_options_defers_edge_bind_check_when_edge_disabled() {
+        let mut env_non_loop = BTreeMap::new();
+        env_non_loop.insert("AA_EDGE_ADDR".to_string(), "0.0.0.0:3848".to_string());
+
+        let mut cfg =
+            AssistantConfig::load_layers_unvalidated(None, None, None, &env_non_loop).unwrap();
+        assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+        cfg.validate_with_options(false).unwrap();
+
+        cfg.wrapper.edge_allow_non_loopback = true;
+        cfg.validate_with_options(true).unwrap();
     }
 }

@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v aa >/dev/null 2>&1 && exec aa hook codex SessionStart || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "command": "command -v aia >/dev/null 2>&1 && exec aia hook codex SessionStart || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
             "timeout": 10,
             "statusMessage": "Agentic Assistant: loading session context"
           }
@@ -18,7 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v aa >/dev/null 2>&1 && exec aa hook codex UserPromptSubmit || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "command": "command -v aia >/dev/null 2>&1 && exec aia hook codex UserPromptSubmit || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
             "timeout": 10,
             "statusMessage": "Agentic Assistant: recalling EA/TPM context"
           }
@@ -31,7 +31,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v aa >/dev/null 2>&1 && exec aa hook codex PreToolUse || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "command": "command -v aia >/dev/null 2>&1 && exec aia hook codex PreToolUse || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
             "timeout": 10,
             "statusMessage": "Agentic Assistant: checking rules and peer panes"
           }
@@ -44,7 +44,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v aa >/dev/null 2>&1 && exec aa hook codex PostToolUse || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "command": "command -v aia >/dev/null 2>&1 && exec aia hook codex PostToolUse || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
             "timeout": 10,
             "statusMessage": "Agentic Assistant: recording tool activity"
           }
@@ -56,7 +56,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v aa >/dev/null 2>&1 && exec aa hook codex PreCompact || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "command": "command -v aia >/dev/null 2>&1 && exec aia hook codex PreCompact || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
             "timeout": 10,
             "statusMessage": "Agentic Assistant: capturing compaction state anchor"
           }
@@ -68,7 +68,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v aa >/dev/null 2>&1 && exec aa hook codex PostCompact || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "command": "command -v aia >/dev/null 2>&1 && exec aia hook codex PostCompact || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
             "timeout": 10,
             "statusMessage": "Agentic Assistant: restoring post-compaction context"
           }
@@ -80,7 +80,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v aa >/dev/null 2>&1 && exec aa hook codex Stop || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "command": "command -v aia >/dev/null 2>&1 && exec aia hook codex Stop || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
             "timeout": 10,
             "statusMessage": "Agentic Assistant: running stop checks"
           }

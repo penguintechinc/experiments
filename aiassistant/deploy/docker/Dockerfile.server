@@ -19,7 +19,7 @@ COPY crates ./crates
 COPY server ./server
 COPY wrapper ./wrapper
 COPY --from=webui-builder /build/webui/dist ./webui/dist
-RUN cargo build --release --locked --bin aa-server
+RUN cargo build --release --locked --bin aia
 
 FROM debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587 AS supercronic-dl
 ARG TARGETARCH
@@ -47,12 +47,14 @@ RUN apt-get update \
  && groupadd --system --gid 10001 app \
  && useradd --system --uid 10001 --gid app --no-create-home --shell /usr/sbin/nologin app \
  && mkdir -p /etc/agentic-assistant /usr/share/agentic-assistant/webui
-COPY --from=builder --chown=app:app /build/target/release/aa-server /usr/local/bin/aa-server
+COPY --from=builder --chown=app:app /build/target/release/aia /usr/local/bin/aia
 COPY --from=supercronic-dl --chown=app:app /usr/local/bin/supercronic /usr/local/bin/supercronic
 COPY --from=webui-builder --chown=app:app /build/webui/dist /usr/share/agentic-assistant/webui
 COPY --chown=app:app deploy/docker/crontab /etc/agentic-assistant/crontab
-ENV AA_WEBUI_DIR=/usr/share/agentic-assistant/webui
+ENV AA_WEBUI_DIR=/usr/share/agentic-assistant/webui \
+    AA_SERVER_NO_EDGE=1
 USER app
 EXPOSE 50055 3847
-HEALTHCHECK --interval=30s --timeout=3s --retries=3 CMD ["/usr/local/bin/aa-server", "healthcheck"]
-ENTRYPOINT ["/usr/local/bin/aa-server"]
+HEALTHCHECK --interval=30s --timeout=3s --retries=3 CMD ["/usr/local/bin/aia", "server", "healthcheck"]
+ENTRYPOINT ["/usr/local/bin/aia"]
+CMD ["server", "serve", "--no-edge"]

@@ -1,12 +1,14 @@
 import { tool, type Plugin, type PluginModule } from "@opencode-ai/plugin"
 import { Buffer } from "node:buffer"
 import { spawn } from "node:child_process"
-import { createHash } from "node:crypto"
-import http from "node:http"
-import { tmpdir } from "node:os"
+import { createHash, randomBytes } from "node:crypto"
+import { existsSync, readFileSync } from "node:fs"
+import { homedir, tmpdir } from "node:os"
 import { isAbsolute, join, resolve } from "node:path"
 import process from "node:process"
 import { clearTimeout, setTimeout } from "node:timers"
+import tls from "node:tls"
+import { URL } from "node:url"
 
 const DEFAULT_TIMEOUT_MS = 1_200
 const ACTION_TIMEOUT_MS = 5_000
@@ -107,21 +109,69 @@ const sessions = new Map<string, SessionState>()
 const loggedErrors = new Set<string>()
 let cliUnavailableUntil = 0
 
+const DEFAULT_EDGE_ENDPOINT = "wss://127.0.0.1:3848/v1/ws"
+const SANDBOX_EDGE_CA_PATH = "/etc/agentic-assistant/edge-ca.pem"
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const MAX_WS_HEADER_BYTES = 64 * 1024
+const TOKEN_REFRESH_LEEWAY_MS = 60_000
+const TOKEN_CMD_TIMEOUT_MS = 1_500
+
+let cachedEdgeToken: string | null = null
+let cachedEdgeExpMs = 0
+let inFlightEdgeToken: Promise<string> | null = null
+let edgeTokenGeneration = 0
+let edgeReqSeq = 0
+
 /**
- * Resolves the Unix Domain Socket path for the local `aa edge` daemon,
- * preferring `AA_EDGE_SOCKET`, then `$XDG_RUNTIME_DIR/agentic-assistant-edge.sock`.
+ * Resolves the `aia` CLI binary name/path, checking `AIA_BIN`, then `AA_BIN`, defaulting to `"aia"`.
  */
-export function resolveEdgeSocketPath(): string {
-  const explicit = process.env.AA_EDGE_SOCKET?.trim()
+function resolveCliBin(): string {
+  return process.env.AIA_BIN?.trim() || process.env.AA_BIN?.trim() || "aia"
+}
+
+/**
+ * Resolves the authenticated `wss://` endpoint URL for `aia edge`, checking
+ * `AA_EDGE_URL` and defaulting to `wss://127.0.0.1:3848/v1/ws`. Rejects non-`wss://`.
+ */
+export function resolveEdgeEndpoint(): string {
+  const raw = process.env.AA_EDGE_URL?.trim() || DEFAULT_EDGE_ENDPOINT
+  let parsed: URL
+  try {
+    parsed = new URL(raw)
+  } catch (err) {
+    throw new EdgeTransportError("INVALID_URL", `Invalid AA_EDGE_URL '${raw}': ${String(err)}`)
+  }
+  if (parsed.protocol !== "wss:") {
+    throw new EdgeTransportError(
+      "INVALID_URL",
+      `aia edge requires wss:// TLS WebSocket URL; got '${parsed.protocol}'`,
+    )
+  }
+  if (!parsed.pathname || parsed.pathname === "/") {
+    parsed.pathname = "/v1/ws"
+  }
+  return parsed.toString()
+}
+
+/**
+ * Resolves the trusted local CA PEM path for `aia edge`, checking `AA_EDGE_TLS_CA`,
+ * `$XDG_STATE_HOME/agentic-assistant/tls/edge-ca.pem`, `~/.local/state/agentic-assistant/tls/edge-ca.pem`,
+ * and `/etc/agentic-assistant/edge-ca.pem`.
+ */
+export function resolveEdgeCaPath(): string {
+  const explicit = process.env.AA_EDGE_TLS_CA?.trim()
   if (explicit) {
     return explicit
   }
-  const runtimeDir = process.env.XDG_RUNTIME_DIR?.trim()
-  if (runtimeDir) {
-    return join(runtimeDir, "agentic-assistant-edge.sock")
+  const stateHome = process.env.XDG_STATE_HOME?.trim() || join(homedir(), ".local", "state")
+  const userCa = join(stateHome, "agentic-assistant", "tls", "edge-ca.pem")
+  if (existsSync(userCa)) {
+    return userCa
   }
-  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user"
-  return join(tmpdir(), `agentic-assistant-${uid}-edge.sock`)
+  if (existsSync(SANDBOX_EDGE_CA_PATH)) {
+    return SANDBOX_EDGE_CA_PATH
+  }
+  return userCa
 }
 
 function getOrCreateSession(sessionID: string): SessionState {
@@ -219,97 +269,587 @@ class EdgeTransportError extends Error {
   }
 }
 
-function isSocketUnavailableError(err: unknown): boolean {
+function isEdgeUnavailableError(err: unknown): boolean {
   if (err instanceof EdgeTransportError) {
     return (
       err.code === "ENOENT" ||
       err.code === "ECONNREFUSED" ||
-      err.code === "ENOTSOCK" ||
       err.code === "ECONNRESET" ||
-      err.code === "EACCES"
+      err.code === "ETIMEDOUT" ||
+      err.code === "EHOSTUNREACH" ||
+      err.code === "ENETUNREACH" ||
+      err.code === "TIMEOUT" ||
+      err.code === "ECONNABORTED" ||
+      err.code === "EPIPE"
     )
   }
   return false
 }
 
-/**
- * Sends a JSON POST request over the `aa edge` Unix Domain Socket with zero
- * child-process spawns on the hot path.
- */
-export async function postEdgeUds<T>(
-  path: string,
-  body: unknown,
-  timeoutMs = DEFAULT_TIMEOUT_MS,
-): Promise<T> {
-  const socketPath = resolveEdgeSocketPath()
-  const payload = Buffer.from(JSON.stringify(body), "utf8")
+function isIpLiteral(host: string): boolean {
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+    return true
+  }
+  return host.includes(":")
+}
 
-  return new Promise<T>((resolvePromise, rejectPromise) => {
+function decodeJwtExpMs(jwt: string): number {
+  const parts = jwt.split(".")
+  const payloadB64Url = parts[1]
+  if (!payloadB64Url) {
+    return 0
+  }
+  try {
+    const padLen = (4 - (payloadB64Url.length % 4)) % 4
+    const b64 = payloadB64Url.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat(padLen)
+    const decoded = Buffer.from(b64, "base64").toString("utf8")
+    const parsed = JSON.parse(decoded) as { exp?: unknown }
+    return typeof parsed.exp === "number" && Number.isFinite(parsed.exp) ? parsed.exp * 1000 : 0
+  } catch {
+    return 0
+  }
+}
+
+async function fetchEdgeTokenViaCli(): Promise<string> {
+  const cliBin = resolveCliBin()
+  return new Promise<string>((resolvePromise, rejectPromise) => {
     let settled = false
     const finish = (fn: () => void) => {
       if (!settled) {
         settled = true
+        clearTimeout(timer)
         fn()
       }
     }
 
-    const req = http.request(
-      {
-        socketPath,
-        path,
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "content-length": String(payload.byteLength),
-          accept: "application/json",
-        },
-      },
-      res => {
-        const chunks: Buffer[] = []
-        res.on("data", (chunk: Buffer) => chunks.push(chunk))
-        res.on("end", () => {
-          const text = Buffer.concat(chunks).toString("utf8")
-          const status = res.statusCode ?? 0
-          if (status < 200 || status >= 300) {
-            finish(() =>
-              rejectPromise(
-                new EdgeTransportError(
-                  `HTTP_${status}`,
-                  `aa edge ${path} failed with HTTP ${status}: ${trimSnippet(text, 160)}`,
-                ),
-              ),
-            )
-            return
-          }
-          try {
-            const parsed = JSON.parse(text || "{}") as T
-            finish(() => resolvePromise(parsed))
-          } catch (err) {
-            finish(() =>
-              rejectPromise(
-                new EdgeTransportError(
-                  "INVALID_JSON",
-                  `Invalid JSON from aa edge ${path}: ${String(err)}`,
-                ),
-              ),
-            )
-          }
-        })
-      },
-    )
-
-    req.setTimeout(timeoutMs, () => {
-      req.destroy(new EdgeTransportError("TIMEOUT", `aa edge ${path} timed out after ${timeoutMs}ms`))
+    const child = spawn(cliBin, ["auth", "edge-token", "--raw"], {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: process.env,
     })
 
-    req.on("error", err => {
+    const stdoutChunks: Buffer[] = []
+    const stderrChunks: Buffer[] = []
+    child.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk))
+    child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk))
+
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL")
+      finish(() =>
+        rejectPromise(new EdgeTransportError("NO_EDGE_TOKEN", "aia auth edge-token timed out")),
+      )
+    }, TOKEN_CMD_TIMEOUT_MS)
+
+    child.on("error", err => {
+      const code = (err as { code?: string }).code ?? "SPAWN_ERROR"
+      finish(() => rejectPromise(new EdgeTransportError(code, err.message)))
+    })
+
+    child.on("close", code => {
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8").trim()
+      const stderr = Buffer.concat(stderrChunks).toString("utf8").trim()
+      if (code === 0 && stdout.length > 0) {
+        finish(() => resolvePromise(stdout))
+        return
+      }
+      finish(() =>
+        rejectPromise(
+          new EdgeTransportError(
+            "NO_EDGE_TOKEN",
+            `aia auth edge-token exited ${String(code)}: ${trimSnippet(stderr || "no active token", 160)}`,
+          ),
+        ),
+      )
+    })
+  })
+}
+
+async function resolveEdgeBearerToken(forceRefresh = false): Promise<{ token: string; fromEnv: boolean }> {
+  const envJwt = process.env.AA_EDGE_JWT?.trim()
+  if (envJwt) {
+    return { token: envJwt, fromEnv: true }
+  }
+
+  if (
+    !forceRefresh &&
+    cachedEdgeToken &&
+    (cachedEdgeExpMs === 0 || Date.now() < cachedEdgeExpMs - TOKEN_REFRESH_LEEWAY_MS)
+  ) {
+    return { token: cachedEdgeToken, fromEnv: false }
+  }
+
+  const pending =
+    forceRefresh || !inFlightEdgeToken
+      ? (() => {
+          const gen = ++edgeTokenGeneration
+          let fetchPromise: Promise<string>
+          fetchPromise = fetchEdgeTokenViaCli()
+            .then(tok => {
+              if (gen === edgeTokenGeneration) {
+                cachedEdgeToken = tok
+                cachedEdgeExpMs = decodeJwtExpMs(tok)
+              }
+              return tok
+            })
+            .finally(() => {
+              if (inFlightEdgeToken === fetchPromise) {
+                inFlightEdgeToken = null
+              }
+            })
+          inFlightEdgeToken = fetchPromise
+          return fetchPromise
+        })()
+      : inFlightEdgeToken
+
+  const token = await pending
+  return { token, fromEnv: false }
+}
+
+function encodeClientWsFrame(opcode: number, payload: Buffer): Buffer {
+  const len = payload.byteLength
+  const mask = randomBytes(4)
+  let headerLen = 2
+  if (len >= 126 && len <= 65535) {
+    headerLen = 4
+  } else if (len > 65535) {
+    headerLen = 10
+  }
+
+  const frame = Buffer.allocUnsafe(headerLen + 4 + len)
+  frame[0] = 0x80 | (opcode & 0x0f)
+  if (len < 126) {
+    frame[1] = 0x80 | len
+  } else if (len <= 65535) {
+    frame[1] = 0x80 | 126
+    frame.writeUInt16BE(len, 2)
+  } else {
+    frame[1] = 0x80 | 127
+    frame.writeUInt32BE(0, 2)
+    frame.writeUInt32BE(len, 6)
+  }
+
+  frame[headerLen] = mask[0] ?? 0
+  frame[headerLen + 1] = mask[1] ?? 0
+  frame[headerLen + 2] = mask[2] ?? 0
+  frame[headerLen + 3] = mask[3] ?? 0
+
+  const payloadOffset = headerLen + 4
+  for (let i = 0; i < len; i += 1) {
+    frame[payloadOffset + i] = (payload[i] ?? 0) ^ (mask[i % 4] ?? 0)
+  }
+  return frame
+}
+
+function findHeaderEnd(buf: Buffer): number {
+  for (let i = 0; i + 3 < buf.length; i += 1) {
+    if (buf[i] === 13 && buf[i + 1] === 10 && buf[i + 2] === 13 && buf[i + 3] === 10) {
+      return i
+    }
+  }
+  return -1
+}
+
+function routePathToWsRoute(routeOrPath: string): string {
+  switch (routeOrPath) {
+    case "/v1/health":
+      return "health"
+    case "/v1/modes":
+      return "modes.get"
+    case "/v1/hook":
+      return "hook"
+    case "/v1/action":
+      return "action"
+    case "/v1/handoffs":
+      return "handoffs"
+    case "/v1/evaluate":
+      return "evaluate"
+    case "/v1/mem0":
+      return "mem0"
+    default:
+      return routeOrPath.startsWith("/v1/") ? routeOrPath.slice(4) : routeOrPath
+  }
+}
+
+async function probeEdgeReachableWithoutAuth(timeoutMs: number): Promise<void> {
+  const endpoint = resolveEdgeEndpoint()
+  const parsed = new URL(endpoint)
+  const rawHost = parsed.hostname
+  const host = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost
+  const port = parsed.port ? Number(parsed.port) : 443
+  const explicitCa = process.env.AA_EDGE_TLS_CA?.trim()
+  const caPath = resolveEdgeCaPath()
+  if (explicitCa && !existsSync(caPath)) {
+    throw new EdgeTransportError("CA_MISSING", `Configured AA_EDGE_TLS_CA does not exist: ${caPath}`)
+  }
+  const ca = existsSync(caPath) ? readFileSync(caPath) : undefined
+  const connectOpts: {
+    host: string
+    port: number
+    ca?: Buffer
+    servername?: string
+    minVersion: string
+    rejectUnauthorized: boolean
+  } = {
+    host,
+    port,
+    minVersion: "TLSv1.2",
+    rejectUnauthorized: true,
+  }
+  if (ca !== undefined) {
+    connectOpts.ca = ca
+  }
+  if (!isIpLiteral(host)) {
+    connectOpts.servername = host
+  }
+
+  return new Promise<void>((_, rejectPromise) => {
+    let settled = false
+    const socket = tls.connect(connectOpts)
+    const finish = (err: Error) => {
+      if (!settled) {
+        settled = true
+        socket.removeAllListeners()
+        socket.destroy()
+        rejectPromise(err)
+      }
+    }
+    socket.setTimeout(Math.min(timeoutMs, 800), () => {
+      finish(new EdgeTransportError("TIMEOUT", `aia edge ${endpoint} probe timed out`))
+    })
+    socket.on("error", err => {
+      const code = (err as { code?: string }).code ?? "TLS_ERROR"
+      finish(new EdgeTransportError(code, err.message))
+    })
+    socket.on("secureConnect", () => {
+      finish(
+        new EdgeTransportError(
+          "HTTP_401",
+          `no active edge JWT found; ${endpoint} requires Bearer JWT authentication`,
+        ),
+      )
+    })
+  })
+}
+
+async function requestEdgeWsOnce<T>(
+  route: string,
+  body: unknown,
+  token: string,
+  timeoutMs: number,
+): Promise<T> {
+  const endpoint = resolveEdgeEndpoint()
+  const parsed = new URL(endpoint)
+  const rawHost = parsed.hostname
+  const host = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost
+  const port = parsed.port ? Number(parsed.port) : 443
+  const path = `${parsed.pathname || "/v1/ws"}${parsed.search || ""}`
+
+  const explicitCa = process.env.AA_EDGE_TLS_CA?.trim()
+  const caPath = resolveEdgeCaPath()
+  if (explicitCa && !existsSync(caPath)) {
+    throw new EdgeTransportError("CA_MISSING", `Configured AA_EDGE_TLS_CA does not exist: ${caPath}`)
+  }
+  const ca = existsSync(caPath) ? readFileSync(caPath) : undefined
+
+  const reqId = `oc-${++edgeReqSeq}-${Date.now()}`
+  const wsKey = randomBytes(16).toString("base64")
+  const expectedAccept = createHash("sha1").update(`${wsKey}${WS_GUID}`).digest("base64")
+  const hostHeader = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`
+
+  const connectOpts: {
+    host: string
+    port: number
+    ca?: Buffer
+    servername?: string
+    minVersion: string
+    rejectUnauthorized: boolean
+  } = {
+    host,
+    port,
+    minVersion: "TLSv1.2",
+    rejectUnauthorized: true,
+  }
+  if (ca !== undefined) {
+    connectOpts.ca = ca
+  }
+  if (!isIpLiteral(host)) {
+    connectOpts.servername = host
+  }
+
+  return new Promise<T>((resolvePromise, rejectPromise) => {
+    let settled = false
+    let upgraded = false
+    let recvBuf = Buffer.alloc(0)
+    const fragmentedChunks: Buffer[] = []
+    const socket = tls.connect(connectOpts)
+
+    const finish = (fn: () => void) => {
+      if (!settled) {
+        settled = true
+        socket.removeAllListeners()
+        socket.destroy()
+        fn()
+      }
+    }
+
+    socket.setTimeout(timeoutMs, () => {
+      finish(() =>
+        rejectPromise(new EdgeTransportError("TIMEOUT", `aia edge ${route} timed out after ${timeoutMs}ms`)),
+      )
+    })
+
+    socket.on("error", err => {
       const code = (err as { code?: string }).code ?? "SOCKET_ERROR"
       finish(() => rejectPromise(new EdgeTransportError(code, err.message)))
     })
 
-    req.write(payload)
-    req.end()
+    socket.on("close", () => {
+      if (!settled) {
+        finish(() =>
+          rejectPromise(new EdgeTransportError("ECONNRESET", `aia edge ${route} closed before response`)),
+        )
+      }
+    })
+
+    socket.on("secureConnect", () => {
+      if (!socket.authorized) {
+        const authErr = socket.authorizationError as (Error & { code?: string }) | undefined
+        const code = authErr?.code ?? "TLS_VERIFY_FAILED"
+        finish(() =>
+          rejectPromise(
+            new EdgeTransportError(
+              code,
+              authErr?.message ?? `TLS certificate verification failed for ${endpoint}`,
+            ),
+          ),
+        )
+        return
+      }
+      const upgradeReq =
+        `GET ${path} HTTP/1.1\r\n` +
+        `Host: ${hostHeader}\r\n` +
+        `Upgrade: websocket\r\n` +
+        `Connection: Upgrade\r\n` +
+        `Sec-WebSocket-Key: ${wsKey}\r\n` +
+        `Sec-WebSocket-Version: 13\r\n` +
+        `Authorization: Bearer ${token}\r\n\r\n`
+      socket.write(upgradeReq)
+    })
+
+    const processFrames = () => {
+      while (!settled) {
+        if (recvBuf.length < 2) {
+          return
+        }
+        const b0 = recvBuf[0] ?? 0
+        const b1 = recvBuf[1] ?? 0
+        const fin = (b0 & 0x80) !== 0
+        const opcode = b0 & 0x0f
+        const masked = (b1 & 0x80) !== 0
+        let payloadLen = b1 & 0x7f
+        let offset = 2
+
+        if (payloadLen === 126) {
+          if (recvBuf.length < offset + 2) return
+          payloadLen = recvBuf.readUInt16BE(offset)
+          offset += 2
+        } else if (payloadLen === 127) {
+          if (recvBuf.length < offset + 8) return
+          const hi =
+            ((recvBuf[offset] ?? 0) << 24) |
+            ((recvBuf[offset + 1] ?? 0) << 16) |
+            ((recvBuf[offset + 2] ?? 0) << 8) |
+            (recvBuf[offset + 3] ?? 0)
+          const lo =
+            (((recvBuf[offset + 4] ?? 0) << 24) >>> 0) +
+            (((recvBuf[offset + 5] ?? 0) << 16) |
+              ((recvBuf[offset + 6] ?? 0) << 8) |
+              (recvBuf[offset + 7] ?? 0))
+          if (hi !== 0 || lo > 16 * 1024 * 1024) {
+            finish(() =>
+              rejectPromise(new EdgeTransportError("FRAME_TOO_LARGE", `aia edge ${route} frame exceeded size limit`)),
+            )
+            return
+          }
+          payloadLen = lo
+          offset += 8
+        }
+
+        let maskKey: Buffer | null = null
+        if (masked) {
+          if (recvBuf.length < offset + 4) return
+          maskKey = recvBuf.subarray(offset, offset + 4)
+          offset += 4
+        }
+
+        if (recvBuf.length < offset + payloadLen) {
+          return
+        }
+
+        const rawPayload = recvBuf.subarray(offset, offset + payloadLen)
+        recvBuf = recvBuf.subarray(offset + payloadLen)
+
+        let payload = rawPayload
+        if (maskKey) {
+          payload = Buffer.allocUnsafe(payloadLen)
+          for (let i = 0; i < payloadLen; i += 1) {
+            payload[i] = (rawPayload[i] ?? 0) ^ (maskKey[i % 4] ?? 0)
+          }
+        }
+
+        if (opcode === 0x9) {
+          socket.write(encodeClientWsFrame(0xA, payload))
+          continue
+        }
+        if (opcode === 0xA) {
+          continue
+        }
+        if (opcode === 0x8) {
+          const closeCode = payload.length >= 2 ? payload.readUInt16BE(0) : 1000
+          const closeReason = payload.length > 2 ? payload.subarray(2).toString("utf8") : ""
+          const errCode = closeCode === 4401 || closeCode === 4403 ? `HTTP_${closeCode === 4401 ? 401 : 403}` : `WS_${closeCode}`
+          finish(() =>
+            rejectPromise(
+              new EdgeTransportError(
+                errCode,
+                `aia edge closed (${closeCode}): ${trimSnippet(closeReason || "closed", 160)}`,
+              ),
+            ),
+          )
+          return
+        }
+
+        if (opcode === 0x1 || opcode === 0x0) {
+          fragmentedChunks.push(payload)
+          if (!fin) {
+            continue
+          }
+          const fullText = Buffer.concat(fragmentedChunks.splice(0)).toString("utf8")
+          let parsedMsg: { id?: string; status?: number; data?: unknown; error?: string }
+          try {
+            parsedMsg = JSON.parse(fullText) as {
+              id?: string
+              status?: number
+              data?: unknown
+              error?: string
+            }
+          } catch (err) {
+            finish(() =>
+              rejectPromise(new EdgeTransportError("INVALID_JSON", `Invalid JSON from aia edge ${route}: ${String(err)}`)),
+            )
+            return
+          }
+          if (parsedMsg.id && parsedMsg.id !== reqId) {
+            continue
+          }
+          const status = parsedMsg.status ?? 0
+          const closeCodeBuf = Buffer.allocUnsafe(2)
+          closeCodeBuf.writeUInt16BE(1000, 0)
+          socket.write(encodeClientWsFrame(0x8, closeCodeBuf))
+          if (status >= 200 && status < 300) {
+            finish(() => resolvePromise((parsedMsg.data ?? {}) as T))
+          } else {
+            const errMsg = parsedMsg.error ?? JSON.stringify(parsedMsg.data ?? {})
+            finish(() =>
+              rejectPromise(
+                new EdgeTransportError(
+                  `HTTP_${status}`,
+                  `aia edge ${route} failed with HTTP ${status}: ${trimSnippet(errMsg, 160)}`,
+                ),
+              ),
+            )
+          }
+          return
+        }
+      }
+    }
+
+    socket.on("data", chunk => {
+      if (settled) return
+      recvBuf = Buffer.concat([recvBuf, chunk])
+      if (!upgraded) {
+        const hdrEnd = findHeaderEnd(recvBuf)
+        if (hdrEnd === -1) {
+          if (recvBuf.length > MAX_WS_HEADER_BYTES) {
+            finish(() =>
+              rejectPromise(new EdgeTransportError("HEADER_TOO_LARGE", "aia edge upgrade header too large")),
+            )
+          }
+          return
+        }
+        const headerText = recvBuf.subarray(0, hdrEnd).toString("utf8")
+        recvBuf = recvBuf.subarray(hdrEnd + 4)
+        const lines = headerText.split("\r\n")
+        const statusLine = lines[0] ?? ""
+        const statusMatch = /^HTTP\/\d+\.\d+\s+(\d{3})/.exec(statusLine)
+        const statusCode = statusMatch?.[1] ? Number(statusMatch[1]) : 0
+        if (statusCode !== 101) {
+          finish(() =>
+            rejectPromise(
+              new EdgeTransportError(
+                `HTTP_${statusCode}`,
+                `aia edge ${route} upgrade failed (${statusCode}): ${trimSnippet(statusLine, 160)}`,
+              ),
+            ),
+          )
+          return
+        }
+        let acceptHeader = ""
+        for (let i = 1; i < lines.length; i += 1) {
+          const line = lines[i] ?? ""
+          const colon = line.indexOf(":")
+          if (colon > 0 && line.slice(0, colon).trim().toLowerCase() === "sec-websocket-accept") {
+            acceptHeader = line.slice(colon + 1).trim()
+          }
+        }
+        if (acceptHeader !== expectedAccept) {
+          finish(() =>
+            rejectPromise(new EdgeTransportError("INVALID_WS_ACCEPT", "aia edge invalid Sec-WebSocket-Accept")),
+          )
+          return
+        }
+        upgraded = true
+        const framePayload = Buffer.from(
+          JSON.stringify({ id: reqId, route, payload: body ?? {} }),
+          "utf8",
+        )
+        socket.write(encodeClientWsFrame(0x1, framePayload))
+      }
+      processFrames()
+    })
   })
+}
+
+/**
+ * Sends a JSON request over `aia edge`'s authenticated `wss://` TLS WebSocket
+ * with zero child-process spawns on the hot path.
+ */
+export async function requestEdgeWs<T>(
+  routeOrPath: string,
+  body: unknown,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<T> {
+  const route = routePathToWsRoute(routeOrPath)
+  let tokenMeta: { token: string; fromEnv: boolean }
+  try {
+    tokenMeta = await resolveEdgeBearerToken(false)
+  } catch (err) {
+    if (err instanceof EdgeTransportError && (err.code === "NO_EDGE_TOKEN" || err.code === "ENOENT")) {
+      await probeEdgeReachableWithoutAuth(timeoutMs)
+    }
+    throw err
+  }
+
+  try {
+    return await requestEdgeWsOnce<T>(route, body, tokenMeta.token, timeoutMs)
+  } catch (err) {
+    if (err instanceof EdgeTransportError && err.code === "HTTP_401" && !tokenMeta.fromEnv) {
+      cachedEdgeToken = null
+      cachedEdgeExpMs = 0
+      const refreshed = await resolveEdgeBearerToken(true)
+      return requestEdgeWsOnce<T>(route, body, refreshed.token, timeoutMs)
+    }
+    throw err
+  }
 }
 
 async function runAaCliFallback<T>(
@@ -318,11 +858,12 @@ async function runAaCliFallback<T>(
   timeoutMs: number,
 ): Promise<T> {
   if (Date.now() < cliUnavailableUntil) {
-    throw new EdgeTransportError("CLI_COOLDOWN", "aa binary unavailable (cooldown active)")
+    throw new EdgeTransportError("CLI_COOLDOWN", "aia binary unavailable (cooldown active)")
   }
 
+  const cliBin = resolveCliBin()
   return new Promise<T>((resolvePromise, rejectPromise) => {
-    const child = spawn("aa", args, {
+    const child = spawn(cliBin, args, {
       stdio: ["pipe", "pipe", "pipe"],
       env: process.env,
     })
@@ -334,7 +875,7 @@ async function runAaCliFallback<T>(
       if (!settled) {
         settled = true
         child.kill("SIGKILL")
-        rejectPromise(new EdgeTransportError("CLI_TIMEOUT", `aa ${args.join(" ")} timed out`))
+        rejectPromise(new EdgeTransportError("CLI_TIMEOUT", `aia ${args.join(" ")} timed out`))
       }
     }, timeoutMs)
 
@@ -365,7 +906,7 @@ async function runAaCliFallback<T>(
         rejectPromise(
           new EdgeTransportError(
             `EXIT_${String(code)}`,
-            `aa ${args.join(" ")} exited ${String(code)}: ${trimSnippet(stderr || stdout, 160)}`,
+            `aia ${args.join(" ")} exited ${String(code)}: ${trimSnippet(stderr || stdout, 160)}`,
           ),
         )
         return
@@ -374,7 +915,7 @@ async function runAaCliFallback<T>(
         resolvePromise(JSON.parse(stdout.trim() || "{}") as T)
       } catch (err) {
         rejectPromise(
-          new EdgeTransportError("CLI_INVALID_JSON", `Invalid JSON from aa CLI: ${String(err)}`),
+          new EdgeTransportError("CLI_INVALID_JSON", `Invalid JSON from aia CLI: ${String(err)}`),
         )
       }
     })
@@ -385,8 +926,8 @@ async function runAaCliFallback<T>(
 }
 
 /**
- * Dispatches an OpenCode lifecycle hook to `$XDG_RUNTIME_DIR/agentic-assistant-edge.sock`
- * over HTTP-over-UDS, falling back to `aa hook opencode <Event>` only if the edge socket is absent.
+ * Dispatches an OpenCode lifecycle hook to `aia edge` over authenticated `wss://`
+ * (`AA_EDGE_URL`), falling back to `aia hook opencode <Event>` only if the edge transport is unreachable.
  */
 export async function dispatchHook(
   event: string,
@@ -401,13 +942,13 @@ export async function dispatchHook(
     ...payload,
   }
   try {
-    return await postEdgeUds<HookResponse>("/v1/hook", envelope, timeoutMs)
-  } catch (udsErr) {
-    if (!isSocketUnavailableError(udsErr)) {
+    return await requestEdgeWs<HookResponse>("hook", envelope, timeoutMs)
+  } catch (wsErr) {
+    if (!isEdgeUnavailableError(wsErr)) {
       return {
         allow: true,
         degraded: true,
-        error: udsErr instanceof Error ? udsErr.message : String(udsErr),
+        error: wsErr instanceof Error ? wsErr.message : String(wsErr),
       }
     }
     try {
@@ -416,7 +957,7 @@ export async function dispatchHook(
       return {
         allow: true,
         degraded: true,
-        error: `edge UDS (${udsErr instanceof Error ? udsErr.message : String(udsErr)}); fallback (${cliErr instanceof Error ? cliErr.message : String(cliErr)})`,
+        error: `edge WSS (${wsErr instanceof Error ? wsErr.message : String(wsErr)}); fallback (${cliErr instanceof Error ? cliErr.message : String(cliErr)})`,
       }
     }
   }
@@ -898,15 +1439,15 @@ export const server: Plugin = async ({ client, directory, worktree }) => {
 
           let result: UniversalActionResponse
           try {
-            result = await postEdgeUds<UniversalActionResponse>(
-              "/v1/action",
+            result = await requestEdgeWs<UniversalActionResponse>(
+              "action",
               actionPayload,
               ACTION_TIMEOUT_MS,
             )
-          } catch (udsErr) {
-            if (!isSocketUnavailableError(udsErr)) {
+          } catch (wsErr) {
+            if (!isEdgeUnavailableError(wsErr)) {
               throw new Error(
-                `Agentic Assistant action failed: ${udsErr instanceof Error ? udsErr.message : String(udsErr)}`,
+                `Agentic Assistant action failed: ${wsErr instanceof Error ? wsErr.message : String(wsErr)}`,
               )
             }
             try {
@@ -917,7 +1458,7 @@ export const server: Plugin = async ({ client, directory, worktree }) => {
               )
             } catch (cliErr) {
               throw new Error(
-                `Agentic Assistant unavailable over UDS (${resolveEdgeSocketPath()}) and CLI fallback: ${cliErr instanceof Error ? cliErr.message : String(cliErr)}`,
+                `Agentic Assistant unavailable over WSS (${resolveEdgeEndpoint()}) and CLI fallback: ${cliErr instanceof Error ? cliErr.message : String(cliErr)}`,
               )
             }
           }

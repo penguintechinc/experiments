@@ -41,6 +41,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set (run ./scripts/setup-db.sh)}
       AA_GRPC_ADDR: 0.0.0.0:50055
       AA_HTTP_ADDR: 0.0.0.0:3847
+      AA_SERVER_NO_EDGE: "1"
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
       OTEL_EXPORTER_OTLP_PROTOCOL: ${OTEL_EXPORTER_OTLP_PROTOCOL:-grpc}
       OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-aa-server}
@@ -49,7 +50,7 @@ services:
       - "127.0.0.1:50055:50055"
       - "127.0.0.1:3847:3847"
     healthcheck:
-      test: ["CMD", "/usr/local/bin/aa-server", "healthcheck"]
+      test: ["CMD", "/usr/local/bin/aia", "server", "healthcheck"]
       interval: 15s
       timeout: 3s
       retries: 5
