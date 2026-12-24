@@ -3,7 +3,7 @@ FROM ubuntu:24.04
 
 LABEL company="Penguin Tech Group LLC"
 LABEL org.opencontainers.image.authors="info@penguintech.group"
-LABEL license="GNU AGPL3"
+LABEL license="MPL-2.0"
 LABEL description="Squawk DNS Client - DNS-over-HTTPS Forwarder"
 
 # Set environment variables

@@ -308,7 +308,7 @@ export default function Download() {
                   <h6>License</h6>
                   <p className="small text-muted">
                     Squawk DNS is released under the 
-                    <a href="https://github.com/penguincloud/squawk/blob/main/LICENSE.md" target="_blank" rel="noopener noreferrer"> AGPL v3 License</a>.
+                    <a href="https://github.com/penguintechinc/experiments/blob/main/LICENSE" target="_blank" rel="noopener noreferrer"> MPL-2.0 License</a>.
                   </p>
                 </div>
               </div>

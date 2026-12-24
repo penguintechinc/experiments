@@ -13,8 +13,9 @@ Single source of truth lives in `penguintechinc/experiments/openshell/` and is c
 |---|---|---|
 | Gateway | `openshell-gateway` (`systemd --user`, `127.0.0.1:17670`) | Local OpenShell v0.1.12 control plane + policy/proxy host |
 | VM Driver | `openshell-driver-vm` (libkrun / KVM) | Runs ephemeral (`--no-keep`) microVMs per agent invocation |
-| Custom Rootfs | `~/.local/share/openshell/agent-rootfs.tar.gz` | Digest-pinned Ubuntu 24.04 (`claude`, `codex`, host-staged `agy`, `gh`, `git`, `node`, `npm`, `python3 >= 3.12`, `uv`, `ruff`, `shellcheck`, `dbus`, `gnome-keyring`) |
-| Agent Wrappers | `~/.local/bin/openshell-wrap-{claude,codex,agy}` | Bind mounts, git worktree detection, scoped VM keyring bootstrap, `--env-from GH_TOKEN`, telemetry-off env |
+| Custom Rootfs | `~/.local/share/openshell/agent-rootfs.tar.gz` | Digest-pinned Ubuntu 24.04 (`sandbox` UID/GID `1000:1000`; `claude`, `codex`, optional host-staged `agy`/`opencode`/`aia`/`penguin`/`openshell-safe-fetch-mcp` + `/etc/agentic-assistant/edge-ca.pem`, `gh`, `git`, `make`, `node`, `npm`, `rustup` (`1.29.4`) + Rust `1.100.1` (`rustc`, `cargo`, `rustfmt`, `clippy`), `python3 >= 3.12`, `python3-yaml`, `uv`, `ruff`, `bandit`, `mypy`, `pip-audit`, `semgrep`, `yamllint`, `checkov`, `shellcheck`, `hadolint`, `trivy <=v0.69.3`, `gitleaks`, `trufflehog`, `osv-scanner`, `zizmor`, `kube-score`, `kubesec`, `cargo-deny`, `cargo-audit`, `kubectl v1.35.12`, `helm v4.3.3`, `doctl v2.20.0`, `buildctl v0.35.2`, `docker-buildx v0.39.1`, build-only `docker` shim, `dbus`, `gnome-keyring`) |
+| Remote BuildKit | `openshell-buildkitd.service` (`systemd --user`, `127.0.0.1:1234` mTLS) | Host rootless BuildKit `v0.35.2` (`insecure-entitlements = []`, `[worker.containerd] enabled = false`, `slirp4netns`/`pasta` `--disable-host-loopback`); PKI in `~/.local/state/openshell/buildkit-tls` |
+| Agent Wrappers | `~/.local/bin/openshell-wrap-{claude,codex,agy,opencode}` | Bind mounts, git worktree detection, scoped VM keyring bootstrap, kubeconfig sync (`/sandbox/.kube/config` symlink), BuildKit client-cert sync (`/sandbox/.buildkit` + `/sandbox/.docker/buildx/`), `--env-from GH_TOKEN` / `DIGITALOCEAN_ACCESS_TOKEN`, telemetry-off env |
 | Host Keychain Helper | `~/.local/bin/openshell-keychain-env` | Injects host keychain (`service=penguintech-openshell`) / `0600 keys.env` into gateway process |
 | Safe Web Fetch MCP | `~/.local/bin/openshell-safe-fetch-mcp` + `penguintech-searxng` (`127.0.0.1:18888`) | Two-tier web policy: allowlisted hosts direct R/W; all other web traffic read-only through SSRF, DNSBL (Spamhaus/SURBL), Cloudflare Malware (`1.1.1.2` DoH), URLhaus, and prompt-injection filters |
 | Orca IDE Wiring | `scripts/setup-orca.sh` (`make orca`) | Updates Orca `settings.agentCmdOverrides` in SQLite when Orca is closed |
@@ -28,15 +29,15 @@ Single source of truth lives in `penguintechinc/experiments/openshell/` and is c
 ### 2. Hard 3-Bind-Mount Limit in `openshell-driver-vm`
 - `openshell-driver-vm` rejects >3 bind mounts (`vm sandboxes support at most 3 bind mounts`). This limit is hardcoded, not configurable in `gateway.toml`.
 - Current 3-slot allocation in `openshell-wrap-*`:
-  1. `$PWD` → `/workspace/project` (R/W)
-  2. `~/<agent_dotdir>` (`.claude`, `.codex`, `.gemini`) → `/sandbox/<agent_dotdir>` (R/W)
-  3. **If `$PWD/.git` is a worktree file** (`gitdir: .../worktrees/...`): `<parent>/.git` → `/workspace/.git-common` (R/W) + `--env GIT_DIR=/workspace/.git-common/<rel>` + `--env GIT_WORK_TREE=/workspace/project`. **Otherwise**: `~/.agents` → `/sandbox/.agents` (R/O).
+  1. `$PWD` → `$PWD` (R/W, with a `/workspace/project` compatibility symlink and `--env SANDBOX_WORKDIR=$PWD`)
+  2. `~/<agent_dotdir>` (`.claude`, `.codex`, `.gemini`) → `/sandbox/<agent_dotdir>` (R/W, with explicit `--env HOME=/sandbox`)
+  3. **If `$PWD/.git` is a worktree file** (`gitdir: .../worktrees/...`): `<parent>/.git` → `/workspace/.git-common` (R/W) + `--env GIT_DIR=/workspace/.git-common/<rel>` + `--env GIT_WORK_TREE=$PWD`. **Otherwise**: `~/.agents` → `/sandbox/.agents` (R/O).
 - **Never bake `~/.agents` into the container image** — keep the image generic and publishable. Plugin skills already live inside `~/<agent_dotdir>`.
 
 ### 3. Git Worktrees (e.g. Orca Workspaces)
 - Orca places worktrees under `~/orca/workspaces/...` while the parent `.git` lives in another tree (e.g. `~/code/<repo>/.git`). Mounting `repo_root` alone still leaves `.git` broken (`stat /workspace/project/.git/HEAD: not a directory`).
 - Required pieces for worktrees to work inside the VM:
-  - Wrapper detects `gitdir: .../worktrees/...` in `$PWD/.git`, mounts `<parent>/.git` at `/workspace/.git-common`, and exports `GIT_DIR`, `GIT_WORK_TREE`, `GIT_AUTHOR_{NAME,EMAIL}`, `GIT_COMMITTER_{NAME,EMAIL}`.
+  - Wrapper detects `gitdir: .../worktrees/...` in `$PWD/.git`, mounts `<parent>/.git` at `/workspace/.git-common`, and exports `GIT_DIR`, `GIT_WORK_TREE`, `SANDBOX_WORKDIR`, `GIT_AUTHOR_{NAME,EMAIL}`, `GIT_COMMITTER_{NAME,EMAIL}`.
   - `agent-policy.yaml` includes `/workspace/.git-common` under `filesystem_policy.read_write`.
   - `Dockerfile` sets `git config --system safe.directory '*'` and `git config --system credential.helper '!gh auth git-credential'`.
 
@@ -60,7 +61,7 @@ Single source of truth lives in `penguintechinc/experiments/openshell/` and is c
 - `agy` (and `claude`/`codex` if using Secret Service) stores OAuth tokens in Secret Service (`gnome-keyring`), not plaintext files.
 - Never mount the host keyring into the VM. Instead, each wrapper:
   1. Pre-seeds an unlocked `0600` `login.keyring` + `default` inside `~/<agent_dotdir>/xdg-data/keyrings/` (prevents headless `gcr-prompter: cannot open display:` GTK crash).
-  2. Runs `dbus-run-session -- sh -c 'eval "$(gnome-keyring-daemon --start --components=secrets 2>/dev/null || true)" && cd /workspace/project && exec <agent> "$@"' -- "$@"`.
+  2. Runs with explicit `--env HOME=/sandbox` and `dbus-run-session -- sh -c 'eval "$(gnome-keyring-daemon --start --components=secrets 2>/dev/null || true)" && ... && cd "${SANDBOX_WORKDIR:-/workspace/project}" && exec <agent> "$@"' -- "$@"`.
   3. Never nest single quotes inside an outer `sh -c '...'`.
 - Works across concurrent ephemeral (`--no-keep`) VMs without re-login.
 
@@ -69,23 +70,37 @@ Single source of truth lives in `penguintechinc/experiments/openshell/` and is c
 - `"enableTerminalSandbox": false` — disables `agy`'s nested Landlock sandbox, which otherwise fails inside OpenShell's Landlock boundary with `fork/exec /usr/local/bin/agy: operation not permitted`.
 - `"trustedWorkspaces"` must include `"/workspace/project"`.
 
-### 10. `gh` + `git` Auth via `--env-from GH_TOKEN`
-- Never pass tokens via `--env GH_TOKEN=...` (exposes secrets in argv / `ps`).
-- Wrappers resolve the token on the host in priority order:
+### 10. `gh`, `git`, `kubectl`/`helm`, and `doctl` Auth & Kubeconfig
+- Never pass tokens via `--env GH_TOKEN=...` or `--env DIGITALOCEAN_ACCESS_TOKEN=...` (exposes secrets in argv / `ps`).
+- **`GH_TOKEN`** resolution order (injected via `--env-from GH_TOKEN`):
   1. Exported `GH_TOKEN` / `GITHUB_TOKEN`
   2. Host keychain (`service=penguintech-openshell`, `account=GITHUB_TOKEN`) or `0600 ~/.config/openshell/keys.env` (recommended if you want a lower-privilege sandbox PAT)
   3. Fallback: `gh auth token` from host `gh` keyring
-- Injected via `export GH_TOKEN=...` + `--env-from GH_TOKEN`. Works for both `gh` CLI and `git fetch`/`git push` via `!gh auth git-credential`.
+- **`DIGITALOCEAN_ACCESS_TOKEN`** resolution order (injected via `--env-from DIGITALOCEAN_ACCESS_TOKEN`):
+  1. Exported `DIGITALOCEAN_ACCESS_TOKEN`
+  2. Host keychain (`service=penguintech-openshell`, `account=DIGITALOCEAN_ACCESS_TOKEN`) or `0600 ~/.config/openshell/keys.env`
+  3. Single-context fallback to host `doctl` `config.yaml` (only when `context` is unset or `default`)
+- **Kubeconfig sync (keeps the 3-bind-mount limit)**: wrappers pick `OPENSHELL_KUBECONFIG` (set `none` or `/dev/null` to disable) → `~/.config/openshell/kubeconfig` → `~/.kube/config`, atomically copy it (`0600`) to `~/<agent_dot>/kube/config`, symlink `/sandbox/.kube/config` to `/sandbox/<agent_dot>/kube/config` inside the VM, and pass `--env KUBECONFIG=/sandbox/.kube/config`.
+- **Private `dal2alpha` API server**: `192.168.8.41:6443` (controller) is allowed by default in `kubernetes.endpoints`; add or update that entry in `~/.config/openshell/agent-policy.yaml` if another controller IP:port is used.
 
 ### 11. Orca IDE SQLite Integration (`setup-orca.sh`)
 - Orca already supports `settings.agentCmdOverrides` in `~/.config/orca/profiles/local-default/profile-state.db` (`profile_state_documents`, `domain='settings'`).
 - Always refuse to modify while `SingletonLock` or `orcad.lock` is active.
 - Always back up the DB, update `content_hash = sha256(payload)` and `revision = revision + 1` atomically.
+- Orca passes host `--gemini-dir` / `--app-data-dir` paths (under `~/.config/orca/agy-sessions/<hash>` or `~/.config/orca/acp-listing-sessions/...`). `openshell-wrap-agy` rewrites them to `/sandbox/.gemini` + `antigravity-cli`, rewrites or drops unmounted `--log-file`/`--log_file`/`--log-dir`/`--log_dir` paths (plus `--cli_log_file`/`--cli-log-file`), preserves `$PWD` for `--add-dir` (rewriting `~/.gemini` to `/sandbox/.gemini`), and copies any missing Orca-migrated `conversations/*.db` and `brain/<id>` back into `~/.gemini/antigravity-cli/` without overwriting existing canonical files or mutating `~/.config/orca/`.
 
 ### 12. Building & Exporting the Rootfs Image (`make openshell-image`)
 - `openshell sandbox create --from <short-name>` tries Docker Hub unless given a local rootfs tarball.
-- `build-openshell-image.sh` uses `nerdctl` (requires rootless `buildkitd` running) or `docker`, stages the host `agy` binary into `/usr/local/bin/agy`, and exports `~/.local/share/openshell/agent-rootfs.tar.gz`.
+- `build-openshell-image.sh` prefers Apple's Containerization CLI (`container`) on macOS 26+ Apple Silicon, else `nerdctl` (requires rootless `buildkitd` running) or `docker` (override with `OPENSHELL_CONTAINER_RUNTIME`). It validates staged binaries with `is_linux_guest_executable` (POSIX `od` ELF/shebang check) so macOS Mach-O or wrong-arch ELFs are skipped (`OPENSHELL_LINUX_BIN_DIR` stages pre-built Linux guest binaries; `OPENSHELL_TARGET_ARCH` overrides target arch), stages optional `agy`, `opencode`, `aia`, `penguin`, `openshell-safe-fetch-mcp`, and public `/etc/agentic-assistant/edge-ca.pem` (never private keys), aligns `sandbox` to UID/GID `1000:1000` (matching `gateway.toml`), and exports `~/.local/share/openshell/agent-rootfs.tar.gz`.
+- **macOS compute driver note:** On Apple Silicon, `openshell-driver-vm` already uses `libkrun` + Apple `Hypervisor.framework` (lightweight microVMs, not raw QEMU); upstream OpenShell `v0.1.12` does not yet ship a built-in Apple Containerization compute driver (out-of-tree `vyncint/openshell-driver-applecontainer` exists).
 - Pin the base image by SHA256 digest and avoid `:latest` tags.
+
+### 13. Remote Rootless BuildKit (`make openshell-buildkit`)
+- OpenShell blocks nested user namespaces (`CLONE_NEWUSER` / `EPERM`), so daemons cannot run inside the microVM, and exposing host Docker/containerd sockets permits arbitrary host bind-mount escapes.
+- `make openshell-buildkit` installs pinned `moby/buildkit` `v0.35.2` (+ optional `rootlesskit` `v3.4.0` fallback when not on `PATH`), hardened `config/openshell/buildkitd.toml` (`insecure-entitlements = []`, `[cdi] disabled = true`, `[worker.oci] rootless = true`, `[worker.containerd] enabled = false`), mTLS PKI in `~/.local/state/openshell/buildkit-tls`, `openshell-buildkitd` launcher, and `openshell-buildkitd.service` (`Delegate=yes`). On macOS 26+ Apple Silicon it prints Apple `container run` instructions first (no Docker Desktop needed), followed by Docker Desktop/Colima/Lima instructions.
+- `openshell-buildkitd` requires `slirp4netns` or `pasta` (`--disable-host-loopback --port-driver=builtin -p 127.0.0.1:<port>:<port>/tcp4`) so build `RUN` steps cannot reach host loopback services.
+- Wrappers sync **only** `client/{ca.pem,cert.pem,key.pem}` (never `ca-key.pem` or `server-key.pem`) to `~/<agent_dot>/buildkit/` and write `openshell-remote` buildx config (individual file symlinks into `/sandbox/.buildkit` and `/sandbox/.docker/buildx/` to avoid virtiofs `.lock` contention). Opt out with `OPENSHELL_BUILDKIT=none`; override port with `OPENSHELL_BUILDKIT_PORT`.
+- Inside the VM, `buildctl` auto-injects `--tlsdir /sandbox/.buildkit` for TCP endpoints and `docker` is a build-only shim forwarding `build`/`buildx` to `docker-buildx`. Use `--output type=oci,dest=/tmp/image.tar` + `trivy image --input /tmp/image.tar` for local image scanning. `docker run`, `exec`, `ps`, `compose`, and `--load` are intentionally disabled.
 
 ## Troubleshooting Quick Reference
 
@@ -99,6 +114,8 @@ Single source of truth lives in `penguintechinc/experiments/openshell/` and is c
 | `fork/exec /usr/local/bin/agy: operation not permitted` | Nested Landlock in `agy` | Set `"enableTerminalSandbox": false` in `~/.gemini/antigravity-cli/settings.json` |
 | `open /dev/ptmx: permission denied` | PTY devices missing from policy | Add `/dev/ptmx` and `/dev/pts` to `agent-policy.yaml` `read_write` |
 | `gcr-prompter: cannot open display:` | Locked/missing `login.keyring` | Ensure `0600` unlocked `login.keyring` + `default` exist in `~/<dotdir>/xdg-data/keyrings/` |
+| `mkdir /home/<user>/.config: permission denied` (Antigravity/Orca) | Orca passed host `--gemini-dir` / `--app-data-dir` pointing under `~/.config/orca/` into the VM | Reinstall wrappers (`openshell-wrap-agy` rewrites them to `/sandbox/.gemini` + `antigravity-cli` and restores missing migrated DBs) |
+| `<host-pwd>: no such directory` (`run_command` / ACP `cwd`) | Project mounted only at `/workspace/project` instead of same path `$PWD` | Reinstall wrappers + `--force-config` (mounts `$PWD` at `$PWD` with `/home` in `agent-policy.yaml` and a `/workspace/project` symlink) |
 | `agy` prompts for theme/onboarding on every launch | Wrong `$HOME` mount or `colorScheme` | Mount at `/sandbox/<dotdir>` and use `"colorScheme": "solarized dark"` (space) |
 | `fatal: not a git repository: .../worktrees/...` | Worktree parent `.git` not mounted | Use updated `openshell-wrap-*` (mounts `/workspace/.git-common` + sets `GIT_DIR`/`GIT_WORK_TREE`) |
 | `gh: command not found` | Stale rootfs tarball | Re-run `make openshell-image` |
@@ -108,7 +125,7 @@ Single source of truth lives in `penguintechinc/experiments/openshell/` and is c
 ## Verification Commands
 
 ```bash
-# Offline test suite (36 tests: 19 openshell + 6 orca + 11 safe-fetch MCP)
+# Offline test suite (66 tests: 49 openshell + 6 orca + 11 safe-fetch MCP)
 make test
 
 # Offline policy validation

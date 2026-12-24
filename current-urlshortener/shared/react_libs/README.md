@@ -999,7 +999,7 @@ npm run typecheck
 
 ## License
 
-AGPL-3.0 - See LICENSE file for details
+MPL-2.0 - See the repository [LICENSE](../../../LICENSE) file for details.
 
 ## Author
 

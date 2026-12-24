@@ -58,7 +58,7 @@ website/
 ## Key Pages
 
 ### Pricing
-- **Open Source**: Free AGPL v3 license
+- **Open Source**: Free MPL-2.0 license
 - **Premium**: $5/user/month commercial license with advanced features
 - **Embedding**: Custom pricing for white-label/OEM licensing
 
@@ -146,4 +146,4 @@ server {
 
 ## License
 
-This website is part of the Squawk DNS project and follows the same AGPL v3 license.
+This website is part of the Squawk DNS project and follows the same MPL-2.0 license (see the repository `LICENSE`).
