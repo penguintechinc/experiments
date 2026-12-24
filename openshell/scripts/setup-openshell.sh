@@ -1164,6 +1164,8 @@ Type=simple
 ExecStart=${dest}/openshell-keychain-env -- ${dest}/openshell-gateway --config ${config_dir}/gateway.toml --disable-tls
 Restart=on-failure
 RestartSec=3
+MemoryHigh=28G
+MemoryMax=32G
 
 [Install]
 WantedBy=default.target

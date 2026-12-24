@@ -219,6 +219,7 @@ OPENSHELL_LAUNCHD_DIR="$TMP/launchd" PATH="$TMP/stubsvc:$PATH" setup_service_dar
 if [ -f "$TMP/systemd/openshell-gateway.service" ] \
   && [ -f "$TMP/systemd/openshell-cleanup.service" ] \
   && [ -f "$TMP/systemd/openshell-cleanup.timer" ] \
+  && grep -q "MemoryMax=32G" "$TMP/systemd/openshell-gateway.service" \
   && [ -f "$TMP/launchd/io.penguintech.openshell-gateway.plist" ] \
   && [ -f "$TMP/launchd/io.penguintech.openshell-cleanup.plist" ]; then
   pass
