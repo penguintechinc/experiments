@@ -123,6 +123,8 @@ pgvector = { version = "=0.4.2", features = ["postgres"] }
 
 # HTTP/WebSocket stack for server web/bridge crates (excluded from aa-protocol).
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "ws", "tokio"] }
+http = "=1.6.0"
+tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["handshake"] }
 tower = "=0.5.3"
 tower-http = { version = "=0.6.11", features = ["cors", "fs", "trace"] }
 hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio"] }

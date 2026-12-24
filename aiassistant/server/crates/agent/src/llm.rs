@@ -1501,6 +1501,7 @@ mod tests {
         assert_eq!(resp.content, "{\"facts\":[\"hydrogen medium ok\"]}");
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cli_subprocess_llms_support_gemini_claude_and_codex() {
         use std::os::unix::fs::PermissionsExt;

@@ -37,26 +37,29 @@ load_migrate_env() {
   fi
 }
 
-# Execute aa-server database migrations explicitly via aa_migrate credentials.
-# Prefers AA_SERVER_BIN, then cargo run inside the repo, then installed aa-server.
+# Execute unified aia database migrations explicitly via aa_migrate credentials.
+# Prefers AIA_BIN / AA_SERVER_BIN, then cargo run inside the repo, then installed aia.
 main() {
-  action="${1:-up}"
+  if [ "$#" -eq 0 ]; then
+    set -- up
+  fi
   load_migrate_env
 
-  log_msg "Running aa-server migrate ${action}"
-  if [ -n "${AA_SERVER_BIN:-}" ]; then
-    if [ ! -x "${AA_SERVER_BIN}" ]; then
-      log_msg "ERROR: AA_SERVER_BIN=${AA_SERVER_BIN} is not executable"
+  log_msg "Running aia migrate $*"
+  bin_override="${AIA_BIN:-${AA_SERVER_BIN:-}}"
+  if [ -n "${bin_override}" ]; then
+    if [ ! -x "${bin_override}" ]; then
+      log_msg "ERROR: binary ${bin_override} is not executable"
       exit 1
     fi
-    exec "${AA_SERVER_BIN}" migrate "${action}"
+    exec "${bin_override}" migrate "$@"
   elif [ -f "${REPO_ROOT}/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
     cd "${REPO_ROOT}"
-    exec cargo run --bin aa-server -- migrate "${action}"
-  elif command -v aa-server >/dev/null 2>&1; then
-    exec aa-server migrate "${action}"
+    exec cargo run --bin aia -- migrate "$@"
+  elif command -v aia >/dev/null 2>&1; then
+    exec aia migrate "$@"
   else
-    log_msg "ERROR: neither workspace Cargo.toml+cargo nor installed aa-server binary found"
+    log_msg "ERROR: neither workspace Cargo.toml+cargo nor installed aia binary found"
     exit 1
   fi
 }

@@ -1,0 +1,9 @@
+# actionlint config — see https://github.com/rhysd/actionlint/blob/main/docs/config.md
+#
+# actionlint v1.7.7's static runner-label table stops at windows-2025 and does
+# not yet list GitHub-hosted ARM64 Windows runners (`windows-11-arm`).
+# Allowlist `windows-11-arm` here until an actionlint release ships native
+# support for it.
+self-hosted-runner:
+  labels:
+    - windows-11-arm

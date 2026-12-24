@@ -6,6 +6,7 @@ pub mod config;
 pub mod enums;
 pub mod flags;
 pub mod sanitize;
+pub mod secrets;
 pub mod telemetry;
 
 /// Generated protobuf messages and `AssistantService` gRPC traits (`assistant.v1`).

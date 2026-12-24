@@ -12,6 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use aa_agent::{ChatMessage, LlmRequest, SidecarLlm};
+use aa_db::sqlite_vec::{
+    decode_embedding_blob, decode_string_array, parse_sqlite_ts, parse_sqlite_uuid,
+    sqlite_now_rfc3339,
+};
 use aa_db::{
     ArchRuleRecord, CreateArchRuleInput, CreatePackageInput, CreateRuleProposalInput, DbError,
     MemoryKind, PackageRecord, RecalledMemory, RuleProposalRecord, ScopedDb, unix_ms,
@@ -22,7 +26,7 @@ use aa_protocol::enums::{
     SeverityCode,
 };
 use metrics::{counter, histogram};
-use sea_orm::{ConnectionTrait, DbBackend, Statement};
+use sea_orm::{ConnectionTrait, DbBackend, QueryResult, Statement};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -492,13 +496,36 @@ pub async fn approve_and_write_skill(
         .filter_map(|raw| Uuid::parse_str(raw.trim()).ok())
         .collect();
 
+    let tenant_db_id = db.scope().tenant_id;
     let tenant_public_id = db.scope().tenant_public_id;
     let source_ids_clone = source_uuids.clone();
     let (updated_pkg, archived_ids) = db
         .with_tx(|tx| {
             Box::pin(async move {
-                let row = tx
-                    .query_one_raw(Statement::from_sql_and_values(
+                let backend = tx.get_database_backend();
+                let is_sqlite = backend == DbBackend::Sqlite;
+                let now_str = sqlite_now_rfc3339();
+                let row = if is_sqlite {
+                    tx.query_one_raw(Statement::from_sql_and_values(
+                        DbBackend::Sqlite,
+                        "UPDATE packages
+                         SET package_status = $1,
+                             updated_at = $2
+                         WHERE tenant_id = $3 AND public_id = $4
+                         RETURNING public_id, workspace_path, slug, name, version, summary,
+                                   instructions_markdown, scope_code, domain_code,
+                                   package_status, trigger_globs, source_memory_ids, rule_ids,
+                                   created_at, updated_at",
+                        [
+                            PackageStatusCode::Published.as_i16().into(),
+                            now_str.clone().into(),
+                            tenant_db_id.into(),
+                            package_public_id.to_string().into(),
+                        ],
+                    ))
+                    .await
+                } else {
+                    tx.query_one_raw(Statement::from_sql_and_values(
                         DbBackend::Postgres,
                         "UPDATE packages
                          SET package_status = $1,
@@ -514,37 +541,71 @@ pub async fn approve_and_write_skill(
                         ],
                     ))
                     .await
-                    .map_err(DbError::from_db_err)?
-                    .ok_or_else(|| DbError::NotFound(format!("package {package_public_id}")))?;
+                }
+                .map_err(DbError::from_db_err)?
+                .ok_or_else(|| DbError::NotFound(format!("package {package_public_id}")))?;
 
                 let mut archived = Vec::new();
                 if !source_ids_clone.is_empty() {
                     let archived_status = RecordStatus::Archived.as_i16();
+                    let active_status = RecordStatus::Active.as_i16();
                     for table in ["preferences", "facts", "team_lessons"] {
-                        let sql = format!(
-                            "UPDATE {table}
-                             SET status_code = $1,
-                                 graduated_package_id = $2,
-                                 updated_at = NOW()
-                             WHERE public_id = ANY($3::uuid[])
-                               AND status_code = $4
-                             RETURNING public_id"
-                        );
-                        let rows = tx
-                            .query_all_raw(Statement::from_sql_and_values(
+                        let rows = if is_sqlite {
+                            let placeholders: Vec<String> = (0..source_ids_clone.len())
+                                .map(|idx| format!("${}", idx + 6))
+                                .collect();
+                            let sql = format!(
+                                "UPDATE {table}
+                                 SET status_code = $1,
+                                     graduated_package_id = $2,
+                                     updated_at = $3
+                                 WHERE tenant_id = $4
+                                   AND status_code = $5
+                                   AND public_id IN ({})
+                                 RETURNING public_id",
+                                placeholders.join(", ")
+                            );
+                            let mut params: Vec<sea_orm::Value> =
+                                Vec::with_capacity(source_ids_clone.len() + 5);
+                            params.push(archived_status.into());
+                            params.push(pkg_internal_id.into());
+                            params.push(now_str.clone().into());
+                            params.push(tenant_db_id.into());
+                            params.push(active_status.into());
+                            for id in &source_ids_clone {
+                                params.push(id.to_string().into());
+                            }
+                            tx.query_all_raw(Statement::from_sql_and_values(
+                                DbBackend::Sqlite,
+                                sql,
+                                params,
+                            ))
+                            .await
+                        } else {
+                            let sql = format!(
+                                "UPDATE {table}
+                                 SET status_code = $1,
+                                     graduated_package_id = $2,
+                                     updated_at = NOW()
+                                 WHERE public_id = ANY($3::uuid[])
+                                   AND status_code = $4
+                                 RETURNING public_id"
+                            );
+                            tx.query_all_raw(Statement::from_sql_and_values(
                                 DbBackend::Postgres,
                                 sql,
                                 [
                                     archived_status.into(),
                                     pkg_internal_id.into(),
                                     source_ids_clone.clone().into(),
-                                    RecordStatus::Active.as_i16().into(),
+                                    active_status.into(),
                                 ],
                             ))
                             .await
-                            .map_err(DbError::from_db_err)?;
+                        }
+                        .map_err(DbError::from_db_err)?;
                         for r in rows {
-                            archived.push(r.try_get::<Uuid>("", "public_id")?);
+                            archived.push(parse_db_uuid(&r, "public_id", backend)?);
                         }
                     }
                 }
@@ -553,7 +614,7 @@ pub async fn approve_and_write_skill(
                 let domain_i16: i16 = row.try_get("", "domain_code")?;
                 let status_i16: i16 = row.try_get("", "package_status")?;
                 let updated = PackageRecord {
-                    public_id: row.try_get("", "public_id")?,
+                    public_id: parse_db_uuid(&row, "public_id", backend)?,
                     tenant_public_id,
                     team_public_id: pkg.team_public_id,
                     owner_user_public_id: pkg.owner_user_public_id,
@@ -566,11 +627,11 @@ pub async fn approve_and_write_skill(
                     scope_code: ScopeCode::try_from(scope_i16)?,
                     domain_code: DomainCode::try_from(domain_i16)?,
                     package_status: PackageStatusCode::try_from(status_i16)?,
-                    trigger_globs: row.try_get("", "trigger_globs")?,
-                    source_memory_ids: row.try_get("", "source_memory_ids")?,
-                    rule_ids: row.try_get("", "rule_ids")?,
-                    created_at: row.try_get("", "created_at")?,
-                    updated_at: row.try_get("", "updated_at")?,
+                    trigger_globs: parse_db_string_vec(&row, "trigger_globs", backend)?,
+                    source_memory_ids: parse_db_string_vec(&row, "source_memory_ids", backend)?,
+                    rule_ids: parse_db_string_vec(&row, "rule_ids", backend)?,
+                    created_at: parse_db_ts(&row, "created_at", backend)?,
+                    updated_at: parse_db_ts(&row, "updated_at", backend)?,
                 };
                 Ok((updated, archived))
             })
@@ -674,11 +735,29 @@ async fn fetch_package_with_internal_id(
     db: &ScopedDb,
     package_public_id: Uuid,
 ) -> Result<(i64, PackageRecord), DistillerError> {
+    let tenant_db_id = db.scope().tenant_id;
     let tenant_public_id = db.scope().tenant_public_id;
     db.with_tx(|tx| {
         Box::pin(async move {
-            let row = tx
-                .query_one_raw(Statement::from_sql_and_values(
+            let backend = tx.get_database_backend();
+            let row = if backend == DbBackend::Sqlite {
+                tx.query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "SELECT p.id, p.public_id, tm.public_id AS team_public_id,
+                            u.public_id AS owner_user_public_id,
+                            p.workspace_path, p.slug, p.name, p.version, p.summary,
+                            p.instructions_markdown, p.scope_code, p.domain_code,
+                            p.package_status, p.trigger_globs, p.source_memory_ids,
+                            p.rule_ids, p.created_at, p.updated_at
+                     FROM packages p
+                     LEFT JOIN teams tm ON tm.id = p.team_id
+                     LEFT JOIN users u ON u.id = p.owner_user_id
+                     WHERE p.tenant_id = $1 AND p.public_id = $2",
+                    [tenant_db_id.into(), package_public_id.to_string().into()],
+                ))
+                .await
+            } else {
+                tx.query_one_raw(Statement::from_sql_and_values(
                     DbBackend::Postgres,
                     "SELECT p.id, p.public_id, tm.public_id AS team_public_id,
                             u.public_id AS owner_user_public_id,
@@ -693,18 +772,19 @@ async fn fetch_package_with_internal_id(
                     [package_public_id.into()],
                 ))
                 .await
-                .map_err(DbError::from_db_err)?
-                .ok_or_else(|| DbError::NotFound(format!("package {package_public_id}")))?;
+            }
+            .map_err(DbError::from_db_err)?
+            .ok_or_else(|| DbError::NotFound(format!("package {package_public_id}")))?;
 
             let internal_id: i64 = row.try_get("", "id")?;
             let scope_i16: i16 = row.try_get("", "scope_code")?;
             let domain_i16: i16 = row.try_get("", "domain_code")?;
             let status_i16: i16 = row.try_get("", "package_status")?;
             let rec = PackageRecord {
-                public_id: row.try_get("", "public_id")?,
+                public_id: parse_db_uuid(&row, "public_id", backend)?,
                 tenant_public_id,
-                team_public_id: row.try_get("", "team_public_id")?,
-                owner_user_public_id: row.try_get("", "owner_user_public_id")?,
+                team_public_id: parse_opt_db_uuid(&row, "team_public_id", backend)?,
+                owner_user_public_id: parse_opt_db_uuid(&row, "owner_user_public_id", backend)?,
                 workspace_path: row.try_get("", "workspace_path")?,
                 slug: row.try_get("", "slug")?,
                 name: row.try_get("", "name")?,
@@ -714,11 +794,11 @@ async fn fetch_package_with_internal_id(
                 scope_code: ScopeCode::try_from(scope_i16)?,
                 domain_code: DomainCode::try_from(domain_i16)?,
                 package_status: PackageStatusCode::try_from(status_i16)?,
-                trigger_globs: row.try_get("", "trigger_globs")?,
-                source_memory_ids: row.try_get("", "source_memory_ids")?,
-                rule_ids: row.try_get("", "rule_ids")?,
-                created_at: row.try_get("", "created_at")?,
-                updated_at: row.try_get("", "updated_at")?,
+                trigger_globs: parse_db_string_vec(&row, "trigger_globs", backend)?,
+                source_memory_ids: parse_db_string_vec(&row, "source_memory_ids", backend)?,
+                rule_ids: parse_db_string_vec(&row, "rule_ids", backend)?,
+                created_at: parse_db_ts(&row, "created_at", backend)?,
+                updated_at: parse_db_ts(&row, "updated_at", backend)?,
             };
             Ok((internal_id, rec))
         })
@@ -733,104 +813,219 @@ async fn fetch_graduatable_signals(
     min_recall: i32,
     min_sessions: i32,
 ) -> Result<Vec<SignalCandidate>, DistillerError> {
+    let tenant_db_id = db.scope().tenant_id;
     let tenant_public_id = db.scope().tenant_public_id;
     let domain_filter = options.domain_filter.map(DomainCode::as_i16);
     let scope_filter = options.scope_filter.map(ScopeCode::as_i16);
     let lookback_hours = i32::try_from(options.lookback_hours).unwrap_or(i32::MAX);
     let active = RecordStatus::Active.as_i16();
+    let cutoff_rfc3339: Option<String> = if options.lookback_hours > 0 {
+        let cutoff =
+            OffsetDateTime::now_utc() - time::Duration::hours(i64::from(options.lookback_hours));
+        cutoff
+            .format(&time::format_description::well_known::Rfc3339)
+            .ok()
+    } else {
+        None
+    };
 
     let rows = db
         .with_tx(|tx| {
             Box::pin(async move {
-                let sql = "
-                    SELECT
-                        'preference'::text AS kind,
-                        p.public_id,
-                        tm.public_id AS team_public_id,
-                        p.scope_code,
-                        p.domain_code,
-                        1::smallint AS lesson_kind,
-                        p.title,
-                        p.content,
-                        ARRAY[]::text[] AS tags,
-                        ARRAY[]::text[] AS file_refs,
-                        p.recall_count,
-                        p.session_count,
-                        p.embedding::real[] AS embedding_vec,
-                        p.created_at,
-                        p.updated_at
-                    FROM preferences p
-                    LEFT JOIN teams tm ON tm.id = p.team_id
-                    WHERE p.status_code = $1
-                      AND p.graduated_package_id IS NULL
-                      AND p.recall_count >= $2
-                      AND p.session_count >= $3
-                      AND ($4::smallint IS NULL OR p.domain_code = $4)
-                      AND ($5::smallint IS NULL OR p.scope_code = $5)
-                      AND ($6::int <= 0 OR p.updated_at >= NOW() - make_interval(hours => $6))
+                let backend = tx.get_database_backend();
+                let is_sqlite = backend == DbBackend::Sqlite;
+                let raw_rows = if is_sqlite {
+                    let sql = "
+                        SELECT
+                            'preference' AS kind,
+                            p.public_id,
+                            tm.public_id AS team_public_id,
+                            p.scope_code,
+                            p.domain_code,
+                            1 AS lesson_kind,
+                            p.title,
+                            p.content,
+                            '[]' AS tags,
+                            '[]' AS file_refs,
+                            p.recall_count,
+                            p.session_count,
+                            p.embedding AS embedding_blob,
+                            p.created_at,
+                            p.updated_at
+                        FROM preferences p
+                        LEFT JOIN teams tm ON tm.id = p.team_id
+                        WHERE p.tenant_id = $1
+                          AND p.status_code = $2
+                          AND p.graduated_package_id IS NULL
+                          AND p.recall_count >= $3
+                          AND p.session_count >= $4
+                          AND ($5 IS NULL OR p.domain_code = $5)
+                          AND ($6 IS NULL OR p.scope_code = $6)
+                          AND ($7 IS NULL OR p.updated_at >= $7)
 
-                    UNION ALL
+                        UNION ALL
 
-                    SELECT
-                        'fact'::text AS kind,
-                        f.public_id,
-                        tm.public_id AS team_public_id,
-                        f.scope_code,
-                        f.domain_code,
-                        1::smallint AS lesson_kind,
-                        f.title,
-                        f.content,
-                        f.tags,
-                        f.file_refs,
-                        f.recall_count,
-                        f.session_count,
-                        f.embedding::real[] AS embedding_vec,
-                        f.created_at,
-                        f.updated_at
-                    FROM facts f
-                    LEFT JOIN teams tm ON tm.id = f.team_id
-                    WHERE f.status_code = $1
-                      AND f.graduated_package_id IS NULL
-                      AND f.recall_count >= $2
-                      AND f.session_count >= $3
-                      AND ($4::smallint IS NULL OR f.domain_code = $4)
-                      AND ($5::smallint IS NULL OR f.scope_code = $5)
-                      AND ($6::int <= 0 OR f.updated_at >= NOW() - make_interval(hours => $6))
+                        SELECT
+                            'fact' AS kind,
+                            f.public_id,
+                            tm.public_id AS team_public_id,
+                            f.scope_code,
+                            f.domain_code,
+                            1 AS lesson_kind,
+                            f.title,
+                            f.content,
+                            f.tags,
+                            f.file_refs,
+                            f.recall_count,
+                            f.session_count,
+                            f.embedding AS embedding_blob,
+                            f.created_at,
+                            f.updated_at
+                        FROM facts f
+                        LEFT JOIN teams tm ON tm.id = f.team_id
+                        WHERE f.tenant_id = $1
+                          AND f.status_code = $2
+                          AND f.graduated_package_id IS NULL
+                          AND f.recall_count >= $3
+                          AND f.session_count >= $4
+                          AND ($5 IS NULL OR f.domain_code = $5)
+                          AND ($6 IS NULL OR f.scope_code = $6)
+                          AND ($7 IS NULL OR f.updated_at >= $7)
 
-                    UNION ALL
+                        UNION ALL
 
-                    SELECT
-                        'team_lesson'::text AS kind,
-                        l.public_id,
-                        tm.public_id AS team_public_id,
-                        l.scope_code,
-                        l.domain_code,
-                        l.lesson_kind,
-                        l.title,
-                        l.content,
-                        l.tags,
-                        l.file_refs,
-                        l.recall_count,
-                        l.session_count,
-                        l.embedding::real[] AS embedding_vec,
-                        l.created_at,
-                        l.updated_at
-                    FROM team_lessons l
-                    LEFT JOIN teams tm ON tm.id = l.team_id
-                    WHERE l.status_code = $1
-                      AND l.graduated_package_id IS NULL
-                      AND l.recall_count >= $2
-                      AND l.session_count >= $3
-                      AND ($4::smallint IS NULL OR l.domain_code = $4)
-                      AND ($5::smallint IS NULL OR l.scope_code = $5)
-                      AND ($6::int <= 0 OR l.updated_at >= NOW() - make_interval(hours => $6))
+                        SELECT
+                            'team_lesson' AS kind,
+                            l.public_id,
+                            tm.public_id AS team_public_id,
+                            l.scope_code,
+                            l.domain_code,
+                            l.lesson_kind,
+                            l.title,
+                            l.content,
+                            l.tags,
+                            l.file_refs,
+                            l.recall_count,
+                            l.session_count,
+                            l.embedding AS embedding_blob,
+                            l.created_at,
+                            l.updated_at
+                        FROM team_lessons l
+                        LEFT JOIN teams tm ON tm.id = l.team_id
+                        WHERE l.tenant_id = $1
+                          AND l.status_code = $2
+                          AND l.graduated_package_id IS NULL
+                          AND l.recall_count >= $3
+                          AND l.session_count >= $4
+                          AND ($5 IS NULL OR l.domain_code = $5)
+                          AND ($6 IS NULL OR l.scope_code = $6)
+                          AND ($7 IS NULL OR l.updated_at >= $7)
 
-                    ORDER BY recall_count DESC, session_count DESC, updated_at DESC
-                    LIMIT 200
-                ";
+                        ORDER BY recall_count DESC, session_count DESC, updated_at DESC
+                        LIMIT 200
+                    ";
+                    tx.query_all_raw(Statement::from_sql_and_values(
+                        DbBackend::Sqlite,
+                        sql,
+                        [
+                            tenant_db_id.into(),
+                            active.into(),
+                            min_recall.into(),
+                            min_sessions.into(),
+                            domain_filter.into(),
+                            scope_filter.into(),
+                            cutoff_rfc3339.into(),
+                        ],
+                    ))
+                    .await
+                } else {
+                    let sql = "
+                        SELECT
+                            'preference'::text AS kind,
+                            p.public_id,
+                            tm.public_id AS team_public_id,
+                            p.scope_code,
+                            p.domain_code,
+                            1::smallint AS lesson_kind,
+                            p.title,
+                            p.content,
+                            ARRAY[]::text[] AS tags,
+                            ARRAY[]::text[] AS file_refs,
+                            p.recall_count,
+                            p.session_count,
+                            p.embedding::real[] AS embedding_vec,
+                            p.created_at,
+                            p.updated_at
+                        FROM preferences p
+                        LEFT JOIN teams tm ON tm.id = p.team_id
+                        WHERE p.status_code = $1
+                          AND p.graduated_package_id IS NULL
+                          AND p.recall_count >= $2
+                          AND p.session_count >= $3
+                          AND ($4::smallint IS NULL OR p.domain_code = $4)
+                          AND ($5::smallint IS NULL OR p.scope_code = $5)
+                          AND ($6::int <= 0 OR p.updated_at >= NOW() - make_interval(hours => $6))
 
-                let raw_rows = tx
-                    .query_all_raw(Statement::from_sql_and_values(
+                        UNION ALL
+
+                        SELECT
+                            'fact'::text AS kind,
+                            f.public_id,
+                            tm.public_id AS team_public_id,
+                            f.scope_code,
+                            f.domain_code,
+                            1::smallint AS lesson_kind,
+                            f.title,
+                            f.content,
+                            f.tags,
+                            f.file_refs,
+                            f.recall_count,
+                            f.session_count,
+                            f.embedding::real[] AS embedding_vec,
+                            f.created_at,
+                            f.updated_at
+                        FROM facts f
+                        LEFT JOIN teams tm ON tm.id = f.team_id
+                        WHERE f.status_code = $1
+                          AND f.graduated_package_id IS NULL
+                          AND f.recall_count >= $2
+                          AND f.session_count >= $3
+                          AND ($4::smallint IS NULL OR f.domain_code = $4)
+                          AND ($5::smallint IS NULL OR f.scope_code = $5)
+                          AND ($6::int <= 0 OR f.updated_at >= NOW() - make_interval(hours => $6))
+
+                        UNION ALL
+
+                        SELECT
+                            'team_lesson'::text AS kind,
+                            l.public_id,
+                            tm.public_id AS team_public_id,
+                            l.scope_code,
+                            l.domain_code,
+                            l.lesson_kind,
+                            l.title,
+                            l.content,
+                            l.tags,
+                            l.file_refs,
+                            l.recall_count,
+                            l.session_count,
+                            l.embedding::real[] AS embedding_vec,
+                            l.created_at,
+                            l.updated_at
+                        FROM team_lessons l
+                        LEFT JOIN teams tm ON tm.id = l.team_id
+                        WHERE l.status_code = $1
+                          AND l.graduated_package_id IS NULL
+                          AND l.recall_count >= $2
+                          AND l.session_count >= $3
+                          AND ($4::smallint IS NULL OR l.domain_code = $4)
+                          AND ($5::smallint IS NULL OR l.scope_code = $5)
+                          AND ($6::int <= 0 OR l.updated_at >= NOW() - make_interval(hours => $6))
+
+                        ORDER BY recall_count DESC, session_count DESC, updated_at DESC
+                        LIMIT 200
+                    ";
+                    tx.query_all_raw(Statement::from_sql_and_values(
                         DbBackend::Postgres,
                         sql,
                         [
@@ -843,7 +1038,8 @@ async fn fetch_graduatable_signals(
                         ],
                     ))
                     .await
-                    .map_err(DbError::from_db_err)?;
+                }
+                .map_err(DbError::from_db_err)?;
 
                 let mut out = Vec::with_capacity(raw_rows.len());
                 for row in raw_rows {
@@ -861,23 +1057,29 @@ async fn fetch_graduatable_signals(
                     let scope_i16: i16 = row.try_get("", "scope_code")?;
                     let domain_i16: i16 = row.try_get("", "domain_code")?;
                     let lesson_i16: i16 = row.try_get("", "lesson_kind")?;
+                    let embedding = if is_sqlite {
+                        let blob: Option<Vec<u8>> = row.try_get("", "embedding_blob")?;
+                        blob.as_deref().and_then(decode_embedding_blob)
+                    } else {
+                        row.try_get("", "embedding_vec")?
+                    };
                     out.push(SignalCandidate {
                         kind,
-                        public_id: row.try_get("", "public_id")?,
+                        public_id: parse_db_uuid(&row, "public_id", backend)?,
                         tenant_public_id,
-                        team_public_id: row.try_get("", "team_public_id")?,
+                        team_public_id: parse_opt_db_uuid(&row, "team_public_id", backend)?,
                         scope_code: ScopeCode::try_from(scope_i16)?,
                         domain_code: DomainCode::try_from(domain_i16)?,
                         lesson_kind: LessonKindCode::try_from(lesson_i16)?,
                         title: row.try_get("", "title")?,
                         content: row.try_get("", "content")?,
-                        tags: row.try_get("", "tags")?,
-                        file_refs: row.try_get("", "file_refs")?,
+                        tags: parse_db_string_vec(&row, "tags", backend)?,
+                        file_refs: parse_db_string_vec(&row, "file_refs", backend)?,
                         recall_count: row.try_get("", "recall_count")?,
                         session_count: row.try_get("", "session_count")?,
-                        embedding: row.try_get("", "embedding_vec")?,
-                        created_at: row.try_get("", "created_at")?,
-                        updated_at: row.try_get("", "updated_at")?,
+                        embedding,
+                        created_at: parse_db_ts(&row, "created_at", backend)?,
+                        updated_at: parse_db_ts(&row, "updated_at", backend)?,
                     });
                 }
                 Ok(out)
@@ -886,6 +1088,57 @@ async fn fetch_graduatable_signals(
         .await?;
 
     Ok(rows)
+}
+
+fn parse_db_uuid(row: &QueryResult, col: &str, backend: DbBackend) -> Result<Uuid, DbError> {
+    if backend == DbBackend::Sqlite {
+        let raw: String = row.try_get("", col)?;
+        parse_sqlite_uuid(&raw)
+    } else {
+        Ok(row.try_get("", col)?)
+    }
+}
+
+fn parse_opt_db_uuid(
+    row: &QueryResult,
+    col: &str,
+    backend: DbBackend,
+) -> Result<Option<Uuid>, DbError> {
+    if backend == DbBackend::Sqlite {
+        let raw: Option<String> = row.try_get("", col)?;
+        match raw.filter(|s| !s.trim().is_empty()) {
+            Some(s) => Ok(Some(parse_sqlite_uuid(&s)?)),
+            None => Ok(None),
+        }
+    } else {
+        Ok(row.try_get("", col)?)
+    }
+}
+
+fn parse_db_ts(
+    row: &QueryResult,
+    col: &str,
+    backend: DbBackend,
+) -> Result<OffsetDateTime, DbError> {
+    if backend == DbBackend::Sqlite {
+        let raw: String = row.try_get("", col)?;
+        Ok(parse_sqlite_ts(&raw))
+    } else {
+        Ok(row.try_get("", col)?)
+    }
+}
+
+fn parse_db_string_vec(
+    row: &QueryResult,
+    col: &str,
+    backend: DbBackend,
+) -> Result<Vec<String>, DbError> {
+    if backend == DbBackend::Sqlite {
+        let raw: String = row.try_get("", col)?;
+        Ok(decode_string_array(&raw))
+    } else {
+        Ok(row.try_get("", col)?)
+    }
 }
 
 fn cluster_signals(candidates: &[SignalCandidate]) -> Vec<Vec<SignalCandidate>> {
@@ -1834,5 +2087,117 @@ mod tests {
         assert_eq!(report.candidate_packages[0].source_memory_ids.len(), 2);
 
         cleanup_tenant(&mig_db, tenant_id).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sqlite_distiller_graduates_writes_skill_md_and_archives_sources() {
+        let mut cfg = DbConfig::new("sqlite::memory:");
+        cfg.max_connections = 1;
+        cfg.min_connections = 1;
+        let pool = connect_pool(&cfg).await.unwrap();
+        Migrator::up(&pool, None).await.unwrap();
+        let scope = ScopedDb::resolve_local_scope(&pool, "default", "default", true)
+            .await
+            .unwrap();
+        let db = ScopedDb::new(pool, scope);
+        let ws_dir = TempDir::new().unwrap();
+
+        let mut v_a1 = vec![0.0_f32; EMBEDDING_DIM];
+        v_a1[0] = 0.99;
+        v_a1[1] = 0.14;
+        let mut v_a2 = vec![0.0_f32; EMBEDDING_DIM];
+        v_a2[0] = 0.96;
+        v_a2[1] = 0.28;
+
+        let lesson = db
+            .create_team_lesson(CreateTeamLessonInput {
+                scope_code: Some(ScopeCode::Team),
+                domain_code: Some(DomainCode::Architecture),
+                lesson_kind: Some(LessonKindCode::AntiPattern),
+                title: "Never unwrap in production Rust".to_string(),
+                content: "Propagate errors with ? and Result instead of .unwrap() calls."
+                    .to_string(),
+                file_refs: vec!["server/crates/daemon/src/main.rs".to_string()],
+                embedding: Some(v_a1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let fact = db
+            .create_fact(CreateFactInput {
+                scope_code: Some(ScopeCode::Workspace),
+                domain_code: Some(DomainCode::Architecture),
+                title: "Clippy lint bans unwrap".to_string(),
+                content: "Production crates fail review on unwrap() outside cfg(test).".to_string(),
+                file_refs: vec!["server/crates/agent/src/lib.rs".to_string()],
+                embedding: Some(v_a2),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        db.with_tx(|tx| {
+            let l_id = lesson.record.public_id.to_string();
+            let f_id = fact.record.public_id.to_string();
+            Box::pin(async move {
+                tx.execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "UPDATE team_lessons SET recall_count = 4, session_count = 3 WHERE public_id = $1",
+                    [l_id.into()],
+                ))
+                .await
+                .map_err(DbError::from_db_err)?;
+                tx.execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "UPDATE facts SET recall_count = 3, session_count = 2 WHERE public_id = $1",
+                    [f_id.into()],
+                ))
+                .await
+                .map_err(DbError::from_db_err)?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+
+        let opts = DistillOptions {
+            workspace_path: Some(ws_dir.path().display().to_string()),
+            min_signal_count: 3,
+            ..Default::default()
+        };
+
+        let dry_report = run_distillation(
+            &db,
+            &DistillOptions {
+                dry_run: true,
+                ..opts.clone()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dry_report.examined_events, 2);
+        assert_eq!(dry_report.candidate_packages.len(), 1);
+        assert!(db.list_packages(None, None).await.unwrap().is_empty());
+
+        let report = run_distillation(&db, &opts, None).await.unwrap();
+        assert_eq!(report.examined_events, 2);
+        assert_eq!(report.candidate_packages.len(), 1);
+        assert_eq!(report.rule_proposals.len(), 1);
+
+        let approved =
+            approve_and_write_skill(&db, ws_dir.path(), report.candidate_packages[0].public_id)
+                .await
+                .unwrap();
+        assert_eq!(
+            approved.package.package_status,
+            PackageStatusCode::Published
+        );
+        assert_eq!(approved.archived_source_ids.len(), 2);
+        assert!(approved.skill_path.exists());
+
+        let second_run = run_distillation(&db, &opts, None).await.unwrap();
+        assert_eq!(second_run.examined_events, 0);
     }
 }

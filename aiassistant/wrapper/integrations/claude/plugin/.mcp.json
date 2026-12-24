@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "agentic-assistant": {
-      "command": "aa",
+      "command": "aia",
       "args": ["mcp"]
     }
   }

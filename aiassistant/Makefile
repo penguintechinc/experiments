@@ -129,18 +129,14 @@ smoke-test: build ## Verify built binaries, Compose config, and VMM host/templat
 		exit 1; \
 	fi; \
 	target_dir="$$($(CARGO) metadata --format-version 1 --no-deps | $(PYTHON) -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"; \
-	checked=0; \
-	for bin in aa aa-server; do \
-		bin_path="$$target_dir/debug/$$bin"; \
-		if [ ! -x "$$bin_path" ]; then \
-			echo "smoke-test: FAIL missing binary $$bin_path" >&2; \
-			exit 1; \
-		fi; \
-		"$$bin_path" --version >/dev/null; \
-		echo "smoke-test: $$bin --version ok"; \
-		checked=$$((checked + 1)); \
-	done; \
-	echo "smoke-test: $$checked binaries verified"; \
+	bin_path="$$target_dir/debug/aia"; \
+	if [ ! -x "$$bin_path" ]; then \
+		echo "smoke-test: FAIL missing binary $$bin_path" >&2; \
+		exit 1; \
+	fi; \
+	"$$bin_path" --version >/dev/null; \
+	"$$bin_path" server --help >/dev/null; \
+	echo "smoke-test: unified aia binary verified"; \
 	POSTGRES_PASSWORD=smoke AA_MIGRATE_PASSWORD=smoke AA_APP_PASSWORD=smoke \
 	DATABASE_URL=postgres://aa_app:smoke@127.0.0.1:5433/agentic_assistant \
 		$(CONTAINER_CLI) compose -f "$(COMPOSE_FILE)" config >/dev/null; \

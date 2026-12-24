@@ -133,6 +133,15 @@ impl ScopedDb {
         gh_org: &str,
         gh_project_number: i64,
     ) -> DbResult<BoardRecord> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::set_board_github_project(
+                self,
+                board_public_id,
+                gh_org,
+                gh_project_number,
+            )
+            .await;
+        }
         let org = gh_org.trim().to_string();
         if org.is_empty() {
             return Err(DbError::InvalidInput("gh_org cannot be empty".to_string()));
@@ -162,6 +171,9 @@ impl ScopedDb {
     /// Deletes a Kanban board and cascades to its tasks and notes.
     #[tracing::instrument(name = "aa_db.delete_board", skip(self))]
     pub async fn delete_board(&self, board_public_id: Uuid) -> DbResult<()> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::delete_board(self, board_public_id).await;
+        }
         self.with_tx(|tx| {
             Box::pin(async move {
                 let res = tx
@@ -303,6 +315,9 @@ impl ScopedDb {
     /// Fetches a single Kanban task by its external UUID `public_id`.
     #[tracing::instrument(name = "aa_db.get_task", skip(self))]
     pub async fn get_task(&self, task_public_id: Uuid) -> DbResult<TaskRecord> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::get_task(self, task_public_id).await;
+        }
         let tenant_public_id = self.scope.tenant_public_id;
         self.with_tx(|tx| {
             Box::pin(async move {
@@ -397,6 +412,9 @@ impl ScopedDb {
     /// Deletes a Kanban task and cascades to its task notes.
     #[tracing::instrument(name = "aa_db.delete_task", skip(self))]
     pub async fn delete_task(&self, task_public_id: Uuid) -> DbResult<()> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::delete_task(self, task_public_id).await;
+        }
         self.with_tx(|tx| {
             Box::pin(async move {
                 let res = tx
@@ -423,6 +441,9 @@ impl ScopedDb {
         &self,
         input: GithubTaskUpsert,
     ) -> DbResult<GithubUpsertOutcome> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::upsert_task_from_github(self, input).await;
+        }
         let tenant_id = self.scope.tenant_id;
         let tenant_public_id = self.scope.tenant_public_id;
         let title = input.title.trim().to_string();
@@ -567,6 +588,15 @@ impl ScopedDb {
         gh_item_id: &str,
         gh_issue_number: Option<i64>,
     ) -> DbResult<TaskRecord> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::mark_task_synced(
+                self,
+                task_public_id,
+                gh_item_id,
+                gh_issue_number,
+            )
+            .await;
+        }
         let item_id = gh_item_id.trim().to_string();
         if item_id.is_empty() {
             return Err(DbError::InvalidInput(
@@ -673,6 +703,9 @@ impl ScopedDb {
     /// Lists all notes attached to `task_public_id` ordered chronologically.
     #[tracing::instrument(name = "aa_db.list_task_notes", skip(self))]
     pub async fn list_task_notes(&self, task_public_id: Uuid) -> DbResult<Vec<TaskNoteRecord>> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::list_task_notes(self, task_public_id).await;
+        }
         let tenant_public_id = self.scope.tenant_public_id;
         self.with_tx(|tx| {
             Box::pin(async move {
@@ -894,6 +927,14 @@ impl ScopedDb {
         handoff_public_id: Uuid,
         status_code: RecordStatus,
     ) -> DbResult<HandoffRecord> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::update_handoff_status(
+                self,
+                handoff_public_id,
+                status_code,
+            )
+            .await;
+        }
         let tenant_public_id = self.scope.tenant_public_id;
         self.with_tx(|tx| {
             Box::pin(async move {
@@ -924,6 +965,9 @@ impl ScopedDb {
     /// Creates or updates a documentation staleness watch keyed on `(tenant, workspace_path, doc_path)`.
     #[tracing::instrument(name = "aa_db.upsert_doc_watch", skip(self, input))]
     pub async fn upsert_doc_watch(&self, input: UpsertDocWatchInput) -> DbResult<DocWatchRecord> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::upsert_doc_watch(self, input).await;
+        }
         let doc_path = input.doc_path.trim().to_string();
         if input.title.trim().is_empty() || doc_path.is_empty() {
             return Err(DbError::InvalidInput(
@@ -1024,6 +1068,9 @@ impl ScopedDb {
         watch_public_id: Uuid,
         code_hash: &str,
     ) -> DbResult<DocWatchRecord> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::touch_doc_watch(self, watch_public_id, code_hash).await;
+        }
         let tenant_public_id = self.scope.tenant_public_id;
         let code_hash = code_hash.to_string();
         self.with_tx(|tx| {
@@ -1059,6 +1106,15 @@ impl ScopedDb {
         doc_hash: &str,
         code_hash: Option<&str>,
     ) -> DbResult<DocWatchRecord> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::mark_doc_watch_verified(
+                self,
+                watch_public_id,
+                doc_hash,
+                code_hash,
+            )
+            .await;
+        }
         let tenant_public_id = self.scope.tenant_public_id;
         let doc_hash = doc_hash.to_string();
         let code_hash = code_hash.map(ToString::to_string);
@@ -1092,6 +1148,9 @@ impl ScopedDb {
     /// Deletes a documentation watch by UUID.
     #[tracing::instrument(name = "aa_db.delete_doc_watch", skip(self))]
     pub async fn delete_doc_watch(&self, watch_public_id: Uuid) -> DbResult<()> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::delete_doc_watch(self, watch_public_id).await;
+        }
         self.with_tx(|tx| {
             Box::pin(async move {
                 let res = tx
@@ -1116,6 +1175,9 @@ impl ScopedDb {
     /// Creates a new architectural rule; Tenant-scoped writes require `rules:admin`.
     #[tracing::instrument(name = "aa_db.create_arch_rule", skip(self, input))]
     pub async fn create_arch_rule(&self, input: CreateArchRuleInput) -> DbResult<ArchRuleRecord> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::create_arch_rule(self, input).await;
+        }
         let code = input.code.trim().to_string();
         if code.is_empty() || input.title.trim().is_empty() {
             return Err(DbError::InvalidInput(
@@ -1278,6 +1340,9 @@ impl ScopedDb {
         rule_public_id: Uuid,
         input: UpdateArchRuleInput,
     ) -> DbResult<ArchRuleRecord> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::update_arch_rule(self, rule_public_id, input).await;
+        }
         let tenant_public_id = self.scope.tenant_public_id;
         let sev_i16 = input.severity_code.map(SeverityCode::as_i16);
         let status_i16 = input.status_code.map(RecordStatus::as_i16);
@@ -1325,6 +1390,9 @@ impl ScopedDb {
     /// Deletes an architectural rule by UUID (subject to scope RLS delete policies).
     #[tracing::instrument(name = "aa_db.delete_arch_rule", skip(self))]
     pub async fn delete_arch_rule(&self, rule_public_id: Uuid) -> DbResult<()> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::delete_arch_rule(self, rule_public_id).await;
+        }
         self.with_tx(|tx| {
             Box::pin(async move {
                 let res = tx
@@ -1349,6 +1417,9 @@ impl ScopedDb {
     /// Creates a distilled `SKILL.md` package record in PostgreSQL.
     #[tracing::instrument(name = "aa_db.create_package", skip(self, input))]
     pub async fn create_package(&self, input: CreatePackageInput) -> DbResult<PackageRecord> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::create_package(self, input).await;
+        }
         let slug = input.slug.trim().to_string();
         let name = input.name.trim().to_string();
         if slug.is_empty() || name.is_empty() {
@@ -1460,6 +1531,9 @@ impl ScopedDb {
         workspace_path: Option<&str>,
         status: Option<PackageStatusCode>,
     ) -> DbResult<Vec<PackageRecord>> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::list_packages(self, workspace_path, status).await;
+        }
         let tenant_public_id = self.scope.tenant_public_id;
         let ws = workspace_path
             .map(str::trim)
@@ -1506,6 +1580,10 @@ impl ScopedDb {
         package_public_id: Uuid,
         status: PackageStatusCode,
     ) -> DbResult<PackageRecord> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::update_package_status(self, package_public_id, status)
+                .await;
+        }
         let tenant_public_id = self.scope.tenant_public_id;
         self.with_tx(|tx| {
             Box::pin(async move {
@@ -1539,6 +1617,9 @@ impl ScopedDb {
         &self,
         input: CreateRuleProposalInput,
     ) -> DbResult<RuleProposalRecord> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::create_rule_proposal(self, input).await;
+        }
         if input.title.trim().is_empty() || input.proposed_rule_code.trim().is_empty() {
             return Err(DbError::InvalidInput(
                 "rule proposal title and proposed_rule_code cannot be empty".to_string(),
@@ -1648,6 +1729,9 @@ impl ScopedDb {
         workspace_path: Option<&str>,
         status: Option<ProposalStatusCode>,
     ) -> DbResult<Vec<RuleProposalRecord>> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::list_rule_proposals(self, workspace_path, status).await;
+        }
         let tenant_public_id = self.scope.tenant_public_id;
         let ws = workspace_path
             .map(str::trim)
@@ -1694,6 +1778,14 @@ impl ScopedDb {
         proposal_public_id: Uuid,
         status: ProposalStatusCode,
     ) -> DbResult<RuleProposalRecord> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::update_rule_proposal_status(
+                self,
+                proposal_public_id,
+                status,
+            )
+            .await;
+        }
         let tenant_public_id = self.scope.tenant_public_id;
         self.with_tx(|tx| {
             Box::pin(async move {

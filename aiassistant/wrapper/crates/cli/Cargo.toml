@@ -10,14 +10,11 @@ publish.workspace = true
 workspace = true
 
 [[bin]]
-name = "aa"
-path = "src/bin/aa.rs"
-
-[[bin]]
-name = "agentic-assistant"
-path = "src/bin/agentic-assistant.rs"
+name = "aia"
+path = "src/bin/aia.rs"
 
 [dependencies]
+aa-daemon.workspace = true
 aa-edge = { path = "../edge" }
 aa-lsp = { path = "../lsp" }
 aa-mcp = { path = "../mcp" }
@@ -30,7 +27,6 @@ dirs.workspace = true
 hex.workspace = true
 keyring.workspace = true
 metrics.workspace = true
-nix.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
@@ -46,6 +42,9 @@ url.workspace = true
 uuid.workspace = true
 webpki-roots.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true

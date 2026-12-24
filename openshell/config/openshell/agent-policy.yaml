@@ -13,6 +13,11 @@ filesystem_policy:
     - /bin
     - /sbin
     - /etc
+    - /opt/uv-python
+    - /home/penguin/.agents
+    - /home/penguin/.claude
+    - /home/penguin/.local
+    - /etc/agentic-assistant
   read_write:
     - /tmp
     - /dev/null
@@ -35,6 +40,8 @@ network_policies:
         port: 443
     binaries:
       - path: /usr/local/bin/agy
+      - path: /usr/local/bin/aia
+      - path: /usr/local/bin/penguin
       - path: /usr/local/bin/claude
       - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
       - path: /usr/local/bin/codex
@@ -69,6 +76,8 @@ network_policies:
         port: 443
     binaries:
       - path: /usr/local/bin/agy
+      - path: /usr/local/bin/aia
+      - path: /usr/local/bin/penguin
       - path: /usr/local/bin/claude
       - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
       - path: /usr/local/bin/codex
@@ -92,6 +101,8 @@ network_policies:
         port: 443
     binaries:
       - path: /usr/local/bin/agy
+      - path: /usr/local/bin/aia
+      - path: /usr/local/bin/penguin
       - path: /usr/local/bin/claude
       - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
       - path: /usr/local/bin/codex
@@ -119,6 +130,8 @@ network_policies:
         port: 443
     binaries:
       - path: /usr/local/bin/agy
+      - path: /usr/local/bin/aia
+      - path: /usr/local/bin/penguin
       - path: /usr/local/bin/claude
       - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
       - path: /usr/local/bin/codex
@@ -128,3 +141,21 @@ network_policies:
       - path: /usr/bin/cargo
       - path: /usr/bin/curl
       - path: /usr/bin/python3
+
+  aa_edge:
+    name: aa-edge
+    endpoints:
+      - host: host.openshell.internal
+        port: 3848
+      - host: localhost
+        port: 3848
+      - host: 127.0.0.1
+        port: 3848
+    binaries:
+      - path: /usr/local/bin/aia
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/bin/node

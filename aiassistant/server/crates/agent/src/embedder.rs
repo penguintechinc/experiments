@@ -702,12 +702,13 @@ pub(crate) fn build_rustls_client(timeout: Duration) -> Result<reqwest::Client, 
         .map_err(|err| AgentError::HttpClient(err.to_string()))
 }
 
-/// OS keychain service name shared with `aa auth` for API keys and OIDC tokens.
-pub const KEYRING_SERVICE: &str = "agentic-assistant";
+/// OS keychain service name shared with `aia auth` for API keys and OIDC tokens.
+pub use aa_protocol::secrets::KEYRING_SERVICE;
 
 /// Resolves an LLM/embedder API key without plaintext config files:
 /// 1. Process environment variable (`env_var`, e.g. `GEMINI_API_KEY`)
-/// 2. OS Keychain (`keyring` service `"agentic-assistant"`, account `env_var` or `"llm:{provider}"`)
+/// 2. Unified secret store (`aa_protocol::secrets::load_api_key`, OS Keychain on
+///    Linux/Windows or `0600` encrypted `api-keys.enc` on macOS)
 /// 3. OpenShell Gateway (`openshell provider get <provider>`)
 ///
 /// Fails loudly with [`AgentError::MissingCredential`] when none provides a non-empty secret.
@@ -782,12 +783,20 @@ where
 fn read_api_key_from_keyring(provider: &str, env_var: &str) -> Option<String> {
     let candidates = [env_var.to_string(), format!("llm:{provider}")];
     for account in candidates {
-        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &account)
-            && let Ok(secret) = entry.get_password()
-        {
-            let trimmed = secret.trim().to_string();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
+        match aa_protocol::secrets::load_api_key(&account) {
+            Ok(Some((secret, _kind))) => {
+                let trimmed = secret.trim().to_string();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    account = %account,
+                    error = %err,
+                    "secret store unavailable while resolving API key; checking remaining fallbacks"
+                );
             }
         }
     }

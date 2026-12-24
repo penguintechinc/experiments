@@ -1,43 +1,59 @@
-//! Pure-Tokio `UnixListener` HTTP/1.1 JSON server and `EdgeEngine` request router
-//! serving `/v1/health`, `/v1/hook`, `/v1/action`, `/v1/modes`, `/v1/handoffs`,
-//! `/v1/evaluate`, and `/v1/mem0` on `$XDG_RUNTIME_DIR/agentic-assistant-edge.sock`.
+//! Pure-Tokio TLS + RFC 6455 WebSocket (`wss://127.0.0.1:3848/v1/ws`) and
+//! authenticated HTTPS/1.1 JSON server (`EdgeEngine`) with mandatory JWT verification,
+//! CSWSH `Origin` rejection, per-route OIDC scope enforcement, and user/tenant scoping.
 
-use std::path::Path;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use aa_protocol::SUPPORTED_API_VERSION;
-use aa_protocol::config::WrapperConfig;
+use aa_protocol::config::{AuthMode, WrapperConfig};
 use aa_protocol::enums::{DomainCode, HarnessKind, LessonKindCode, RecordStatus};
 use aa_protocol::proto::{
     EvaluateDocumentResponse, HandoffRecord, MemoryRecord, PaneActivity, RunDistillationRequest,
 };
+use futures_util::{SinkExt, StreamExt};
 use metrics::counter;
 use serde::Serialize;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use time::OffsetDateTime;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::Utf8Bytes;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use uuid::Uuid;
 
+use crate::auth::{
+    EdgeIdentity, EdgeJwtAuthenticator, SCOPE_ASSISTANT_READ, SCOPE_ASSISTANT_WRITE,
+    SCOPE_RULES_ADMIN,
+};
 use crate::cache::EdgeCache;
 use crate::client::ServerGrpcClient;
 use crate::digest::SessionDigestTracker;
 use crate::dto::{
     CreateHandoffHttpRequest, CreateHandoffHttpResponse, DiagnosticJson, DocWatchHitJson,
-    EdgeHealthResponse, EvaluateDocumentHttpRequest, EvaluateDocumentHttpResponse, HandoffJson,
-    HookHttpRequest, HookHttpResponse, Mem0CompatHttpRequest, Mem0CompatHttpResponse, MemoryJson,
-    ModesUpdateRequest, ModesUpdateResponse, PeerActivityJson, RuleJson, SkillPackageJson,
-    TaskJson, UniversalActionHttpRequest, UniversalActionHttpResponse, format_state_anchor,
-    now_unix_ms, parse_domain_code, parse_scope_code, truncate_chars,
+    EdgeHealthResponse, EdgeWsRequest, EdgeWsResponse, EvaluateDocumentHttpRequest,
+    EvaluateDocumentHttpResponse, HandoffJson, HookHttpRequest, HookHttpResponse,
+    Mem0CompatHttpRequest, Mem0CompatHttpResponse, MemoryJson, MintEdgeTokenRequest,
+    ModesUpdateRequest, ModesUpdateResponse, PeerActivityJson, RequestContextJson, RuleJson,
+    SkillPackageJson, TaskJson, UniversalActionHttpRequest, UniversalActionHttpResponse,
+    format_state_anchor, now_unix_ms, parse_domain_code, parse_scope_code, truncate_chars,
 };
 use crate::error::EdgeError;
 use crate::matcher::{EvaluationContext, detect_file_collisions};
-use crate::paths::{enforce_private_file, ensure_private_dir};
 use crate::spool::{OfflineSpool, SpoolPayload};
 
-const MAX_UDS_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_EDGE_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HTTP_HEAD_BYTES: usize = 8 * 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Core request processor backing the `aa edge` UDS HTTP/1.1 listener.
+/// Core request processor backing the authenticated `aia edge` TLS/WSS listener.
 #[derive(Debug)]
 pub struct EdgeEngine {
     cache: Arc<EdgeCache>,
@@ -84,7 +100,20 @@ impl EdgeEngine {
         &self.grpc
     }
 
-    /// Handles `GET /v1/health`.
+    fn grpc_for_caller(
+        &self,
+        identity: &EdgeIdentity,
+        caller_token: Option<&str>,
+    ) -> ServerGrpcClient {
+        if identity.auth_mode == AuthMode::Oidc
+            && let Some(token) = caller_token.map(str::trim).filter(|s| !s.is_empty())
+        {
+            return self.grpc.with_bearer_token(Some(token.to_string()));
+        }
+        self.grpc.clone()
+    }
+
+    /// Handles `GET /v1/health` (WS route `"health"`).
     pub fn health(&self) -> EdgeHealthResponse {
         let (ea_enabled, tpm_enabled) = self.cache.modes();
         EdgeHealthResponse {
@@ -97,16 +126,21 @@ impl EdgeEngine {
         }
     }
 
-    /// Handles `GET /v1/modes` and `POST /v1/modes`.
-    pub async fn update_modes(&self, req: ModesUpdateRequest) -> ModesUpdateResponse {
+    /// Handles `GET /v1/modes` and `POST /v1/modes` (WS routes `"modes.get"` / `"modes.update"`).
+    pub async fn update_modes(
+        &self,
+        req: ModesUpdateRequest,
+        identity: &EdgeIdentity,
+        caller_token: Option<&str>,
+    ) -> Result<ModesUpdateResponse, EdgeError> {
         let (ea_enabled, tpm_enabled) = self.cache.set_modes(req.ea_enabled, req.tpm_enabled).await;
         if req.ea_enabled.is_none() && req.tpm_enabled.is_none() {
-            return ModesUpdateResponse {
+            return Ok(ModesUpdateResponse {
                 ok: true,
                 ea_enabled,
                 tpm_enabled,
                 queued_offline: false,
-            };
+            });
         }
 
         let mut action = UniversalActionHttpRequest {
@@ -114,6 +148,7 @@ impl EdgeEngine {
             verb: "update".to_string(),
             ..Default::default()
         };
+        enforce_context_identity(&mut action.context, identity)?;
         action
             .attributes
             .insert("ea_enabled".to_string(), ea_enabled.to_string());
@@ -121,9 +156,9 @@ impl EdgeEngine {
             .attributes
             .insert("tpm_enabled".to_string(), tpm_enabled.to_string());
 
+        let grpc = self.grpc_for_caller(identity, caller_token);
         let mut queued_offline = false;
-        match self
-            .grpc
+        match grpc
             .universal_action(
                 action.into_proto(self.default_harness),
                 Some(self.sync_timeout),
@@ -151,21 +186,30 @@ impl EdgeEngine {
             }
         }
 
-        ModesUpdateResponse {
+        Ok(ModesUpdateResponse {
             ok: true,
             ea_enabled,
             tpm_enabled,
             queued_offline,
-        }
+        })
     }
 
-    /// Handles `POST /v1/hook`: clears compaction digests when needed, forwards to
-    /// `aa-server` or serves L1 cache + spools mutating hooks offline, and applies
-    /// `SessionDigestTracker` delta filtering and mode gates.
-    pub async fn handle_hook(&self, req: HookHttpRequest) -> HookHttpResponse {
+    /// Handles `POST /v1/hook` (WS route `"hook"`): enforces caller tenant/user identity,
+    /// clears compaction digests when needed, forwards to `aa-server` or serves L1 cache +
+    /// spools mutating hooks offline, and applies `SessionDigestTracker` delta filtering.
+    pub async fn handle_hook(
+        &self,
+        mut req: HookHttpRequest,
+        identity: &EdgeIdentity,
+        caller_token: Option<&str>,
+    ) -> Result<HookHttpResponse, EdgeError> {
+        identity.verify_tenant_match(req.tenant_id.as_deref())?;
+        req.tenant_id = Some(identity.tenant_public_id.to_string());
+        req.user_id = Some(identity.subject.clone());
+        enforce_context_identity(&mut req.context, identity)?;
         counter!("aa_edge_hooks_total").increment(1);
         let harness = req.resolved_harness_label();
-        let proto_req = req.into_proto(self.default_harness);
+        let proto_req = req.clone().into_proto(self.default_harness);
         let session_id = proto_req
             .context
             .as_ref()
@@ -203,7 +247,7 @@ impl EdgeEngine {
         {
             let activity = PaneActivity {
                 id: format!("local:{pane_id}"),
-                tenant_id: String::new(),
+                tenant_id: identity.tenant_public_id.to_string(),
                 team_id: String::new(),
                 workspace_id: proto_req
                     .context
@@ -216,7 +260,7 @@ impl EdgeEngine {
                 } else {
                     pane_id.clone()
                 },
-                user_id: String::new(),
+                user_id: identity.subject.clone(),
                 harness_kind: proto_req
                     .context
                     .as_ref()
@@ -245,8 +289,8 @@ impl EdgeEngine {
             self.cache.record_local_activity(activity).await;
         }
 
-        let mut response = match self
-            .grpc
+        let grpc = self.grpc_for_caller(identity, caller_token);
+        let mut response = match grpc
             .handle_hook(proto_req.clone(), Some(self.sync_timeout))
             .await
         {
@@ -257,8 +301,7 @@ impl EdgeEngine {
             Err(err) if err.is_unavailable() => {
                 self.cache.set_server_connected(false);
                 if should_spool_hook(&event_name)
-                    && let Err(spool_err) =
-                        self.spool.enqueue(SpoolPayload::Hook(req.clone())).await
+                    && let Err(spool_err) = self.spool.enqueue(SpoolPayload::Hook(req)).await
                 {
                     tracing::warn!(error = %spool_err, "failed to spool offline hook event");
                 }
@@ -372,7 +415,7 @@ impl EdgeEngine {
             }
         }
 
-        response
+        Ok(response)
     }
 
     async fn evaluate_hook_offline(
@@ -512,15 +555,19 @@ impl EdgeEngine {
         }
     }
 
-    /// Handles `POST /v1/action`, dispatching to `aa-server` or serving L1 cache /
-    /// spooling write actions offline.
+    /// Handles `POST /v1/action` (WS route `"action"`), enforcing tenant/user context
+    /// and dispatching to `aa-server` or serving L1 cache / spooling write actions offline.
     pub async fn handle_action(
         &self,
-        req: UniversalActionHttpRequest,
-    ) -> UniversalActionHttpResponse {
+        mut req: UniversalActionHttpRequest,
+        identity: &EdgeIdentity,
+        caller_token: Option<&str>,
+    ) -> Result<UniversalActionHttpResponse, EdgeError> {
+        enforce_context_identity(&mut req.context, identity)?;
         counter!("aa_edge_actions_total").increment(1);
         let resource = req.resource.trim().to_ascii_lowercase();
         let verb = req.verb.trim().to_ascii_lowercase();
+        let grpc = self.grpc_for_caller(identity, caller_token);
 
         if verb == "distill" {
             let distill_req = RunDistillationRequest {
@@ -538,57 +585,57 @@ impl EdgeEngine {
                 dry_run: req.attributes.get("dry_run").is_some_and(|v| v == "true"),
                 auto_propose_rules: true,
             };
-            return match self
-                .grpc
-                .run_distillation(distill_req, Some(Duration::from_secs(15)))
-                .await
-            {
-                Ok(res) => {
-                    self.cache.set_server_connected(true);
-                    let total = u32::try_from(
-                        res.distilled_memories.len()
-                            + res.candidate_packages.len()
-                            + res.rule_proposals.len(),
-                    )
-                    .unwrap_or(u32::MAX);
-                    UniversalActionHttpResponse {
-                        ok: true,
-                        summary: format!(
-                            "Distillation run {} examined {} events",
-                            res.run_id, res.examined_events
-                        ),
-                        total_count: total,
-                        memories: res
-                            .distilled_memories
-                            .iter()
-                            .map(MemoryJson::from)
-                            .collect(),
-                        packages: res
-                            .candidate_packages
-                            .iter()
-                            .map(SkillPackageJson::from)
-                            .collect(),
-                        proposals: res.rule_proposals.iter().map(Into::into).collect(),
-                        ..Default::default()
+            return Ok(
+                match grpc
+                    .run_distillation(distill_req, Some(Duration::from_secs(15)))
+                    .await
+                {
+                    Ok(res) => {
+                        self.cache.set_server_connected(true);
+                        let total = u32::try_from(
+                            res.distilled_memories.len()
+                                + res.candidate_packages.len()
+                                + res.rule_proposals.len(),
+                        )
+                        .unwrap_or(u32::MAX);
+                        UniversalActionHttpResponse {
+                            ok: true,
+                            summary: format!(
+                                "Distillation run {} examined {} events",
+                                res.run_id, res.examined_events
+                            ),
+                            total_count: total,
+                            memories: res
+                                .distilled_memories
+                                .iter()
+                                .map(MemoryJson::from)
+                                .collect(),
+                            packages: res
+                                .candidate_packages
+                                .iter()
+                                .map(SkillPackageJson::from)
+                                .collect(),
+                            proposals: res.rule_proposals.iter().map(Into::into).collect(),
+                            ..Default::default()
+                        }
                     }
-                }
-                Err(err) => {
-                    if err.is_unavailable() {
-                        self.cache.set_server_connected(false);
+                    Err(err) => {
+                        if err.is_unavailable() {
+                            self.cache.set_server_connected(false);
+                        }
+                        UniversalActionHttpResponse {
+                            ok: false,
+                            summary: format!("Distillation requires live aa-server: {err}"),
+                            degraded: true,
+                            ..Default::default()
+                        }
                     }
-                    UniversalActionHttpResponse {
-                        ok: false,
-                        summary: format!("Distillation requires live aa-server: {err}"),
-                        degraded: true,
-                        ..Default::default()
-                    }
-                }
-            };
+                },
+            );
         }
 
-        let proto_req = req.into_proto(self.default_harness);
-        match self
-            .grpc
+        let proto_req = req.clone().into_proto(self.default_harness);
+        match grpc
             .universal_action(
                 proto_req,
                 Some(self.sync_timeout.max(Duration::from_secs(5))),
@@ -597,18 +644,20 @@ impl EdgeEngine {
         {
             Ok(resp) => {
                 self.cache.set_server_connected(true);
-                resp.into()
+                Ok(resp.into())
             }
             Err(err) if err.is_unavailable() => {
                 self.cache.set_server_connected(false);
-                self.handle_action_offline(&resource, &verb, req).await
+                Ok(self
+                    .handle_action_offline(&resource, &verb, req, identity)
+                    .await)
             }
-            Err(err) => UniversalActionHttpResponse {
+            Err(err) => Ok(UniversalActionHttpResponse {
                 ok: false,
                 summary: err.to_string(),
                 degraded: false,
                 ..Default::default()
-            },
+            }),
         }
     }
 
@@ -617,6 +666,7 @@ impl EdgeEngine {
         resource: &str,
         verb: &str,
         req: UniversalActionHttpRequest,
+        identity: &EdgeIdentity,
     ) -> UniversalActionHttpResponse {
         let snap = self.cache.snapshot().await;
         let limit = usize::try_from(req.limit.unwrap_or(20)).unwrap_or(20);
@@ -757,10 +807,10 @@ impl EdgeEngine {
         if (resource == "memory" || resource == "memories") && verb == "create" {
             let mem = MemoryRecord {
                 id: Uuid::new_v4().to_string(),
-                tenant_id: String::new(),
+                tenant_id: identity.tenant_public_id.to_string(),
                 team_id: String::new(),
                 workspace_id: String::new(),
-                user_id: String::new(),
+                user_id: identity.subject.clone(),
                 scope_code: parse_scope_code(req.scope.as_deref(), req.scope_code),
                 domain_code: parse_domain_code(req.domain.as_deref(), req.domain_code),
                 status_code: RecordStatus::Active.as_i32(),
@@ -797,14 +847,17 @@ impl EdgeEngine {
         }
     }
 
-    /// Handles `POST /v1/handoffs`.
+    /// Handles `POST /v1/handoffs` (WS route `"handoffs"`).
     pub async fn create_handoff(
         &self,
-        req: CreateHandoffHttpRequest,
+        mut req: CreateHandoffHttpRequest,
+        identity: &EdgeIdentity,
+        caller_token: Option<&str>,
     ) -> Result<CreateHandoffHttpResponse, EdgeError> {
-        let proto_req = req.into_proto(self.default_harness);
-        match self
-            .grpc
+        enforce_context_identity(&mut req.context, identity)?;
+        let proto_req = req.clone().into_proto(self.default_harness);
+        let grpc = self.grpc_for_caller(identity, caller_token);
+        match grpc
             .create_handoff(
                 proto_req.clone(),
                 Some(self.sync_timeout.max(Duration::from_secs(5))),
@@ -867,37 +920,39 @@ impl EdgeEngine {
         }
     }
 
-    /// Handles `POST /v1/evaluate` via the sub-3ms L1 `LocalRuleMatcher` + contextual
-    /// hover enrichment, falling back to server `EvaluateDocument` if the L1 cache
-    /// has not yet received any rules or doc watches.
+    /// Handles `POST /v1/evaluate` (WS route `"evaluate"`) via the sub-3ms L1
+    /// `LocalRuleMatcher` + contextual hover enrichment.
     pub async fn evaluate_document(
         &self,
-        req: EvaluateDocumentHttpRequest,
-    ) -> EvaluateDocumentHttpResponse {
+        mut req: EvaluateDocumentHttpRequest,
+        identity: &EdgeIdentity,
+        caller_token: Option<&str>,
+    ) -> Result<EvaluateDocumentHttpResponse, EdgeError> {
+        enforce_context_identity(&mut req.context, identity)?;
         let snap = self.cache.snapshot().await;
         let current_pane = req.context.as_ref().map(|c| c.pane_id.as_str());
         let current_session = req.context.as_ref().map(|c| c.session_id.as_str());
         let (_, tpm_enabled) = self.cache.modes();
 
         if !tpm_enabled {
-            return EvaluateDocumentHttpResponse {
+            return Ok(EvaluateDocumentHttpResponse {
                 file_path: req.file_path,
                 ..Default::default()
-            };
+            });
         }
 
+        let grpc = self.grpc_for_caller(identity, caller_token);
         if snap.matcher.rule_count() == 0
             && snap.matcher.doc_watch_count() == 0
             && self.cache.is_server_connected()
-            && let Ok(resp) = self
-                .grpc
+            && let Ok(resp) = grpc
                 .evaluate_document(
-                    req.into_proto(self.default_harness),
+                    req.clone().into_proto(self.default_harness),
                     Some(self.sync_timeout),
                 )
                 .await
         {
-            return resp.into();
+            return Ok(resp.into());
         }
 
         let eval_ctx = EvaluationContext {
@@ -915,7 +970,7 @@ impl EdgeEngine {
             .matcher
             .evaluate_document(&req.file_path, &req.content, &eval_ctx);
 
-        EvaluateDocumentResponse {
+        Ok(EvaluateDocumentResponse {
             file_path: outcome.file_path,
             diagnostics: outcome.diagnostics,
             hover: outcome.hover,
@@ -925,15 +980,25 @@ impl EdgeEngine {
             has_blocking_diagnostics: outcome.has_blocking_diagnostics,
             evaluation_ms: outcome.evaluation_ms,
         }
-        .into()
+        .into())
     }
 
-    /// Handles `POST /v1/mem0` for `aa-mcp` Mem0 compatibility tools.
-    pub async fn handle_mem0(&self, req: Mem0CompatHttpRequest) -> Mem0CompatHttpResponse {
+    /// Handles `POST /v1/mem0` (WS route `"mem0"`), overwriting `user_id` and `context`
+    /// from the verified JWT so callers cannot spoof another user or tenant.
+    pub async fn handle_mem0(
+        &self,
+        mut req: Mem0CompatHttpRequest,
+        identity: &EdgeIdentity,
+        caller_token: Option<&str>,
+    ) -> Result<Mem0CompatHttpResponse, EdgeError> {
+        enforce_context_identity(&mut req.context, identity)?;
+        // Never trust caller-supplied user_id; bind strictly to verified JWT `sub`.
+        req.user_id = Some(identity.subject.clone());
+
         let op = req.operation.trim().to_ascii_lowercase();
-        let proto_req = req.into_proto(self.default_harness);
-        match self
-            .grpc
+        let proto_req = req.clone().into_proto(self.default_harness);
+        let grpc = self.grpc_for_caller(identity, caller_token);
+        match grpc
             .mem0_compat(
                 proto_req,
                 Some(self.sync_timeout.max(Duration::from_secs(5))),
@@ -942,7 +1007,7 @@ impl EdgeEngine {
         {
             Ok(resp) => {
                 self.cache.set_server_connected(true);
-                resp.into()
+                Ok(resp.into())
             }
             Err(err) if err.is_unavailable() => {
                 self.cache.set_server_connected(false);
@@ -961,7 +1026,7 @@ impl EdgeEngine {
                         .take(limit)
                         .map(MemoryJson::from)
                         .collect();
-                    return Mem0CompatHttpResponse {
+                    return Ok(Mem0CompatHttpResponse {
                         ok: true,
                         message: format!(
                             "Returned {} cached memory record(s) (offline L1 cache)",
@@ -970,7 +1035,7 @@ impl EdgeEngine {
                         memory: None,
                         memories,
                         degraded: true,
-                    };
+                    });
                 }
 
                 if op == "add"
@@ -978,10 +1043,10 @@ impl EdgeEngine {
                 {
                     let mem = MemoryRecord {
                         id: Uuid::new_v4().to_string(),
-                        tenant_id: String::new(),
+                        tenant_id: identity.tenant_public_id.to_string(),
                         team_id: String::new(),
                         workspace_id: String::new(),
-                        user_id: req.user_id.clone().unwrap_or_default(),
+                        user_id: identity.subject.clone(),
                         scope_code: parse_scope_code(req.scope.as_deref(), req.scope_code),
                         domain_code: req.domain_code.unwrap_or(DomainCode::General.as_i32()),
                         status_code: RecordStatus::Active.as_i32(),
@@ -999,52 +1064,67 @@ impl EdgeEngine {
                     self.cache.record_local_memory(mem.clone()).await;
                     match self.spool.enqueue(SpoolPayload::Mem0Compat(req)).await {
                         Ok(_) => {
-                            return Mem0CompatHttpResponse {
+                            return Ok(Mem0CompatHttpResponse {
                                 ok: true,
                                 message: "Queued offline in aa-edge spool".to_string(),
                                 memory: Some(MemoryJson::from(&mem)),
                                 memories: Vec::new(),
                                 degraded: true,
-                            };
+                            });
                         }
                         Err(spool_err) => {
-                            return Mem0CompatHttpResponse {
+                            return Ok(Mem0CompatHttpResponse {
                                 ok: false,
                                 message: format!("Offline spool error: {spool_err}"),
                                 memory: None,
                                 memories: Vec::new(),
                                 degraded: true,
-                            };
+                            });
                         }
                     }
                 }
 
                 match self.spool.enqueue(SpoolPayload::Mem0Compat(req)).await {
-                    Ok(_) => Mem0CompatHttpResponse {
+                    Ok(_) => Ok(Mem0CompatHttpResponse {
                         ok: true,
                         message: format!("Queued mem0 `{op}` offline in aa-edge spool"),
                         memory: None,
                         memories: Vec::new(),
                         degraded: true,
-                    },
-                    Err(spool_err) => Mem0CompatHttpResponse {
+                    }),
+                    Err(spool_err) => Ok(Mem0CompatHttpResponse {
                         ok: false,
                         message: format!("Offline spool error: {spool_err}"),
                         memory: None,
                         memories: Vec::new(),
                         degraded: true,
-                    },
+                    }),
                 }
             }
-            Err(err) => Mem0CompatHttpResponse {
+            Err(err) => Ok(Mem0CompatHttpResponse {
                 ok: false,
                 message: err.to_string(),
                 memory: None,
                 memories: Vec::new(),
                 degraded: false,
-            },
+            }),
         }
     }
+}
+
+/// Validates that any request-supplied `tenant_id` matches the verified JWT tenant
+/// and overwrites `tenant_id` and `user_id` with the verified JWT claims.
+pub fn enforce_context_identity(
+    ctx: &mut Option<RequestContextJson>,
+    identity: &EdgeIdentity,
+) -> Result<(), EdgeError> {
+    if let Some(existing) = ctx.as_ref() {
+        identity.verify_tenant_match(Some(&existing.tenant_id))?;
+    }
+    let target = ctx.get_or_insert_with(RequestContextJson::default);
+    target.tenant_id = identity.tenant_public_id.to_string();
+    target.user_id = identity.subject.clone();
+    Ok(())
 }
 
 fn should_spool_hook(event_name: &str) -> bool {
@@ -1055,28 +1135,236 @@ fn should_spool_hook(event_name: &str) -> bool {
     )
 }
 
-/// Binds the `0600` Unix Domain Socket at `socket_path` and serves HTTP/1.1 JSON
-/// requests until `shutdown_rx` signals `true`.
-pub async fn serve_unix_http(
-    socket_path: &Path,
+fn is_read_only_hook_event(event_name: &str) -> bool {
+    let lower = event_name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "sessionstart" | "userpromptsubmit" | "precompact" | "postcompact"
+    )
+}
+
+/// Dispatches a single authenticated route from either WebSocket or HTTPS/1.1 fallback.
+pub async fn dispatch_authenticated_route(
+    engine: &EdgeEngine,
+    authenticator: &EdgeJwtAuthenticator,
+    identity: &EdgeIdentity,
+    caller_token: Option<&str>,
+    route: &str,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, (u16, String)> {
+    let norm = route.trim();
+    match norm {
+        "health" => {
+            identity
+                .require_scope(SCOPE_ASSISTANT_READ)
+                .map_err(edge_err_to_status)?;
+            serde_json::to_value(engine.health()).map_err(internal_serde_err)
+        }
+        "modes.get" => {
+            identity
+                .require_scope(SCOPE_ASSISTANT_READ)
+                .map_err(edge_err_to_status)?;
+            let resp = engine
+                .update_modes(
+                    ModesUpdateRequest {
+                        ea_enabled: None,
+                        tpm_enabled: None,
+                    },
+                    identity,
+                    caller_token,
+                )
+                .await
+                .map_err(edge_err_to_status)?;
+            serde_json::to_value(resp).map_err(internal_serde_err)
+        }
+        "modes.update" => {
+            identity
+                .require_scope(SCOPE_ASSISTANT_WRITE)
+                .map_err(edge_err_to_status)?;
+            let req: ModesUpdateRequest = parse_payload(payload)?;
+            let resp = engine
+                .update_modes(req, identity, caller_token)
+                .await
+                .map_err(edge_err_to_status)?;
+            serde_json::to_value(resp).map_err(internal_serde_err)
+        }
+        "hook" => {
+            let req: HookHttpRequest = parse_payload(payload)?;
+            let required = if is_read_only_hook_event(&req.hook_event) {
+                SCOPE_ASSISTANT_READ
+            } else {
+                SCOPE_ASSISTANT_WRITE
+            };
+            identity
+                .require_scope(required)
+                .map_err(edge_err_to_status)?;
+            let resp = engine
+                .handle_hook(req, identity, caller_token)
+                .await
+                .map_err(edge_err_to_status)?;
+            serde_json::to_value(resp).map_err(internal_serde_err)
+        }
+        "action" => {
+            let req: UniversalActionHttpRequest = parse_payload(payload)?;
+            let resource = req.resource.trim().to_ascii_lowercase();
+            let verb = req.verb.trim().to_ascii_lowercase();
+            let required = if matches!(verb.as_str(), "search" | "list" | "get") {
+                SCOPE_ASSISTANT_READ
+            } else if resource == "rule" || resource == "rules" {
+                SCOPE_RULES_ADMIN
+            } else {
+                SCOPE_ASSISTANT_WRITE
+            };
+            identity
+                .require_scope(required)
+                .map_err(edge_err_to_status)?;
+            let resp = engine
+                .handle_action(req, identity, caller_token)
+                .await
+                .map_err(edge_err_to_status)?;
+            serde_json::to_value(resp).map_err(internal_serde_err)
+        }
+        "handoffs" => {
+            identity
+                .require_scope(SCOPE_ASSISTANT_WRITE)
+                .map_err(edge_err_to_status)?;
+            let req: CreateHandoffHttpRequest = parse_payload(payload)?;
+            let resp = engine
+                .create_handoff(req, identity, caller_token)
+                .await
+                .map_err(edge_err_to_status)?;
+            serde_json::to_value(resp).map_err(internal_serde_err)
+        }
+        "evaluate" => {
+            identity
+                .require_scope(SCOPE_ASSISTANT_READ)
+                .map_err(edge_err_to_status)?;
+            let req: EvaluateDocumentHttpRequest = parse_payload(payload)?;
+            let resp = engine
+                .evaluate_document(req, identity, caller_token)
+                .await
+                .map_err(edge_err_to_status)?;
+            serde_json::to_value(resp).map_err(internal_serde_err)
+        }
+        "mem0" => {
+            let req: Mem0CompatHttpRequest = parse_payload(payload)?;
+            let op = req.operation.trim().to_ascii_lowercase();
+            let required = if matches!(op.as_str(), "search" | "get_all") {
+                SCOPE_ASSISTANT_READ
+            } else {
+                SCOPE_ASSISTANT_WRITE
+            };
+            identity
+                .require_scope(required)
+                .map_err(edge_err_to_status)?;
+            let resp = engine
+                .handle_mem0(req, identity, caller_token)
+                .await
+                .map_err(edge_err_to_status)?;
+            serde_json::to_value(resp).map_err(internal_serde_err)
+        }
+        "auth.mint" => {
+            identity
+                .require_scope(SCOPE_RULES_ADMIN)
+                .map_err(edge_err_to_status)?;
+            let req: MintEdgeTokenRequest = parse_payload(payload)?;
+            let resp = authenticator
+                .mint_attenuated_token(identity, &req)
+                .map_err(edge_err_to_status)?;
+            serde_json::to_value(resp).map_err(internal_serde_err)
+        }
+        other => Err((404, format!("unknown edge route: {other}"))),
+    }
+}
+
+fn parse_payload<T: serde::de::DeserializeOwned>(
+    value: serde_json::Value,
+) -> Result<T, (u16, String)> {
+    let normalized = if value.is_null() {
+        serde_json::json!({})
+    } else {
+        value
+    };
+    serde_json::from_value(normalized).map_err(|err| (400, err.to_string()))
+}
+
+fn edge_err_to_status(err: EdgeError) -> (u16, String) {
+    let status = match &err {
+        EdgeError::Unauthorized(_) => 401,
+        EdgeError::Forbidden(_) => 403,
+        EdgeError::InvalidRequest(_) | EdgeError::Json(_) | EdgeError::HttpProtocol(_) => 400,
+        EdgeError::ServerUnavailable(_) | EdgeError::Grpc { .. } => 502,
+        _ => 500,
+    };
+    (status, err.to_string())
+}
+
+fn internal_serde_err(err: serde_json::Error) -> (u16, String) {
+    (500, err.to_string())
+}
+
+/// Binds `bind_addr`, starts the TLS + WebSocket + authenticated HTTPS accept loop in a
+/// background task, and returns the resolved [`SocketAddr`] and task handle.
+pub async fn spawn_edge_wss(
+    bind_addr: SocketAddr,
+    tls_acceptor: TlsAcceptor,
+    authenticator: Arc<EdgeJwtAuthenticator>,
+    engine: Arc<EdgeEngine>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<Result<(), EdgeError>>), EdgeError> {
+    let listener = bind_edge_listener(bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    tracing::info!(addr = %local_addr, "aa-edge HTTPS WebSocket listener ready");
+    let handle = tokio::spawn(async move {
+        run_accept_loop(listener, tls_acceptor, authenticator, engine, shutdown_rx).await
+    });
+    Ok((local_addr, handle))
+}
+
+/// Binds `bind_addr` and serves the TLS + WebSocket (`wss://.../v1/ws`) and authenticated
+/// HTTPS/1.1 JSON listener until `shutdown_rx` signals `true`.
+pub async fn serve_edge_wss(
+    bind_addr: SocketAddr,
+    tls_acceptor: TlsAcceptor,
+    authenticator: Arc<EdgeJwtAuthenticator>,
+    engine: Arc<EdgeEngine>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), EdgeError> {
+    let listener = bind_edge_listener(bind_addr).await?;
+    serve_edge_wss_on_listener(listener, tls_acceptor, authenticator, engine, shutdown_rx).await
+}
+
+/// Serves an already-bound TLS + WebSocket listener until `shutdown_rx` signals `true`.
+pub async fn serve_edge_wss_on_listener(
+    listener: TcpListener,
+    tls_acceptor: TlsAcceptor,
+    authenticator: Arc<EdgeJwtAuthenticator>,
+    engine: Arc<EdgeEngine>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), EdgeError> {
+    let local_addr = listener.local_addr()?;
+    tracing::info!(addr = %local_addr, "aa-edge HTTPS WebSocket listener ready");
+    run_accept_loop(listener, tls_acceptor, authenticator, engine, shutdown_rx).await
+}
+
+/// Binds a TCP listener for `aia edge`, mapping `AddrInUse` to [`EdgeError::BindInUse`].
+pub async fn bind_edge_listener(bind_addr: SocketAddr) -> Result<TcpListener, EdgeError> {
+    match TcpListener::bind(bind_addr).await {
+        Ok(listener) => Ok(listener),
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+            Err(EdgeError::BindInUse(bind_addr.to_string()))
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+async fn run_accept_loop(
+    listener: TcpListener,
+    tls_acceptor: TlsAcceptor,
+    authenticator: Arc<EdgeJwtAuthenticator>,
     engine: Arc<EdgeEngine>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), EdgeError> {
-    if let Some(parent) = socket_path.parent() {
-        ensure_private_dir(parent)?;
-    }
-
-    if socket_path.exists() {
-        if UnixStream::connect(socket_path).await.is_ok() {
-            return Err(EdgeError::SocketInUse(socket_path.to_path_buf()));
-        }
-        std::fs::remove_file(socket_path)?;
-    }
-
-    let listener = UnixListener::bind(socket_path)?;
-    enforce_private_file(socket_path)?;
-    tracing::info!(socket = %socket_path.display(), "aa-edge HTTP/1.1 UDS listener ready");
-
     loop {
         tokio::select! {
             changed = shutdown_rx.changed() => {
@@ -1086,49 +1374,124 @@ pub async fn serve_unix_http(
             }
             accepted = listener.accept() => {
                 match accepted {
-                    Ok((stream, _addr)) => {
+                    Ok((tcp_stream, remote_addr)) => {
+                        let acceptor = tls_acceptor.clone();
+                        let auth = Arc::clone(&authenticator);
                         let eng = Arc::clone(&engine);
                         tokio::spawn(async move {
-                            if let Err(err) = handle_http_connection(stream, eng).await {
-                                tracing::debug!(error = %err, "edge UDS HTTP connection ended");
+                            if let Err(err) = handle_tls_connection(tcp_stream, acceptor, auth, eng).await {
+                                tracing::debug!(remote = %remote_addr, error = %err, "edge WSS/HTTPS connection ended");
                             }
                         });
                     }
                     Err(err) => {
-                        tracing::warn!(error = %err, "edge UDS accept error");
+                        tracing::warn!(error = %err, "edge TCP accept error");
                     }
                 }
             }
         }
     }
-
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(socket_path);
-    }
     Ok(())
 }
 
-async fn handle_http_connection(
-    stream: UnixStream,
-    engine: Arc<EdgeEngine>,
-) -> Result<(), EdgeError> {
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
+struct ParsedHttpHead {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+}
 
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line).await?;
-    if n == 0 {
-        return Ok(());
+impl ParsedHttpHead {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+async fn read_http_head<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<Option<ParsedHttpHead>, EdgeError> {
+    let mut raw = Vec::with_capacity(512);
+    let mut byte = [0_u8; 1];
+    loop {
+        let n = tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.read(&mut byte))
+            .await
+            .map_err(|_| {
+                EdgeError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out reading edge HTTP request headers",
+                ))
+            })??;
+        if n == 0 {
+            if raw.is_empty() {
+                return Ok(None);
+            }
+            return Err(EdgeError::HttpProtocol(
+                "unexpected EOF reading HTTP request headers".to_string(),
+            ));
+        }
+        raw.push(byte[0]);
+        if raw.len() > MAX_HTTP_HEAD_BYTES {
+            return Err(EdgeError::HttpProtocol(
+                "HTTP request headers exceed 8 KiB limit".to_string(),
+            ));
+        }
+        if raw.ends_with(b"\r\n\r\n") || raw.ends_with(b"\n\n") {
+            break;
+        }
     }
 
+    let head_str = std::str::from_utf8(&raw)
+        .map_err(|_| EdgeError::HttpProtocol("HTTP headers contain non-UTF-8 bytes".to_string()))?;
+    let mut lines = head_str.lines();
+    let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
+    let method = parts.next().unwrap_or("").to_string();
     let raw_target = parts.next().unwrap_or("");
-    let path = raw_target.split('?').next().unwrap_or(raw_target);
+    let path = raw_target
+        .split('?')
+        .next()
+        .unwrap_or(raw_target)
+        .to_string();
 
-    if method.is_empty() || path.is_empty() {
+    let mut headers = Vec::new();
+    for line in lines {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+
+    Ok(Some(ParsedHttpHead {
+        method,
+        path,
+        headers,
+    }))
+}
+
+async fn handle_tls_connection(
+    tcp_stream: TcpStream,
+    tls_acceptor: TlsAcceptor,
+    authenticator: Arc<EdgeJwtAuthenticator>,
+    engine: Arc<EdgeEngine>,
+) -> Result<(), EdgeError> {
+    let mut tls_stream: TlsStream<TcpStream> =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, tls_acceptor.accept(tcp_stream))
+            .await
+            .map_err(|_| EdgeError::Tls("TLS handshake timed out".to_string()))?
+            .map_err(|err| EdgeError::Tls(format!("TLS handshake failed: {err}")))?;
+
+    let Some(head) = read_http_head(&mut tls_stream).await? else {
+        return Ok(());
+    };
+
+    if head.method.is_empty() || head.path.is_empty() {
         write_json_response(
-            &mut write_half,
+            &mut tls_stream,
             400,
             "Bad Request",
             &serde_json::json!({"error": "malformed HTTP request line"}),
@@ -1137,177 +1500,210 @@ async fn handle_http_connection(
         return Ok(());
     }
 
-    let mut content_length: usize = 0;
-    let mut is_chunked = false;
-    let mut expect_continue = false;
-
-    loop {
-        let mut header_line = String::new();
-        let bytes = reader.read_line(&mut header_line).await?;
-        if bytes == 0 || header_line == "\r\n" || header_line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = header_line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            if key == "content-length" {
-                content_length = val.parse::<usize>().map_err(|_| {
-                    EdgeError::HttpProtocol(format!("invalid Content-Length: {val:?}"))
-                })?;
-            } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
-                is_chunked = true;
-            } else if key == "expect" && val.eq_ignore_ascii_case("100-continue") {
-                expect_continue = true;
-            }
-        }
+    // Reject browser-based Cross-Site WebSocket Hijacking (CSWSH) and CORS preflight attempts.
+    if head.header("origin").is_some() {
+        write_json_response(
+            &mut tls_stream,
+            403,
+            "Forbidden",
+            &serde_json::json!({"error": "cross-origin requests are forbidden"}),
+        )
+        .await?;
+        return Ok(());
     }
+
+    // Mandatory Bearer JWT authentication before WebSocket upgrade or any HTTPS route.
+    let Some(auth_header) = head.header("authorization") else {
+        write_json_response(
+            &mut tls_stream,
+            401,
+            "Unauthorized",
+            &serde_json::json!({"error": "missing Authorization Bearer token"}),
+        )
+        .await?;
+        return Ok(());
+    };
+    let Some(token) = auth_header
+        .strip_prefix("Bearer ")
+        .or_else(|| auth_header.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        write_json_response(
+            &mut tls_stream,
+            401,
+            "Unauthorized",
+            &serde_json::json!({"error": "Authorization header must use Bearer <jwt>"}),
+        )
+        .await?;
+        return Ok(());
+    };
+
+    let identity = match authenticator.authenticate_token(token).await {
+        Ok(id) => id,
+        Err(err) => {
+            let (status, msg) = edge_err_to_status(err);
+            let reason = if status == 403 {
+                "Forbidden"
+            } else {
+                "Unauthorized"
+            };
+            write_json_response(
+                &mut tls_stream,
+                status,
+                reason,
+                &serde_json::json!({"error": msg}),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let is_ws_upgrade = head.method == "GET"
+        && head.path == "/v1/ws"
+        && head
+            .header("upgrade")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("websocket"));
+
+    if is_ws_upgrade {
+        if let Err(err) = identity.require_scope(SCOPE_ASSISTANT_READ) {
+            let (status, msg) = edge_err_to_status(err);
+            write_json_response(
+                &mut tls_stream,
+                status,
+                "Forbidden",
+                &serde_json::json!({"error": msg}),
+            )
+            .await?;
+            return Ok(());
+        }
+        let Some(ws_key) = head.header("sec-websocket-key").filter(|k| !k.is_empty()) else {
+            write_json_response(
+                &mut tls_stream,
+                400,
+                "Bad Request",
+                &serde_json::json!({"error": "missing Sec-WebSocket-Key header"}),
+            )
+            .await?;
+            return Ok(());
+        };
+
+        let accept_key = derive_accept_key(ws_key.as_bytes());
+        let upgrade_resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_key}\r\n\r\n"
+        );
+        tls_stream.write_all(upgrade_resp.as_bytes()).await?;
+        tls_stream.flush().await?;
+
+        let ws_cfg = WebSocketConfig::default()
+            .max_message_size(Some(MAX_EDGE_HTTP_BODY_BYTES))
+            .max_frame_size(Some(MAX_EDGE_HTTP_BODY_BYTES));
+        let mut ws_stream =
+            WebSocketStream::from_raw_socket(tls_stream, Role::Server, Some(ws_cfg)).await;
+        serve_ws_frames(&mut ws_stream, &engine, &authenticator, &identity, token).await;
+        return Ok(());
+    }
+
+    // Authenticated HTTPS/1.1 fallback routes (same JWT + scope + tenant validation).
+    let content_length: usize = match head.header("content-length") {
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| EdgeError::HttpProtocol(format!("invalid Content-Length: {raw:?}")))?,
+        None => 0,
+    };
+    let is_chunked = head
+        .header("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let expect_continue = head
+        .header("expect")
+        .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"));
 
     if expect_continue {
-        write_half
+        tls_stream
             .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
             .await?;
-        write_half.flush().await?;
+        tls_stream.flush().await?;
     }
 
-    let body = if is_chunked {
-        read_chunked_request_body(&mut reader).await?
-    } else if content_length > MAX_UDS_HTTP_BODY_BYTES {
+    if !is_chunked && content_length > MAX_EDGE_HTTP_BODY_BYTES {
         write_json_response(
-            &mut write_half,
+            &mut tls_stream,
             413,
             "Payload Too Large",
             &serde_json::json!({"error": "request body exceeds 8 MiB limit"}),
         )
         .await?;
         return Ok(());
+    }
+
+    let body = if is_chunked {
+        let mut reader = BufReader::new(&mut tls_stream);
+        read_chunked_request_body(&mut reader).await?
     } else if content_length > 0 {
         let mut buf = vec![0_u8; content_length];
-        reader.read_exact(&mut buf).await?;
+        tls_stream.read_exact(&mut buf).await?;
         buf
     } else {
         Vec::new()
     };
 
-    match (method, path) {
-        ("GET", "/v1/health") => {
-            let resp = engine.health();
-            write_json_response(&mut write_half, 200, "OK", &resp).await?;
-        }
-        ("GET", "/v1/modes") => {
-            let resp = engine
-                .update_modes(ModesUpdateRequest {
-                    ea_enabled: None,
-                    tpm_enabled: None,
-                })
-                .await;
-            write_json_response(&mut write_half, 200, "OK", &resp).await?;
-        }
-        ("POST", "/v1/modes") => match parse_json_body::<ModesUpdateRequest>(&body) {
-            Ok(req) => {
-                let resp = engine.update_modes(req).await;
-                write_json_response(&mut write_half, 200, "OK", &resp).await?;
-            }
-            Err(err) => {
-                write_json_response(
-                    &mut write_half,
-                    400,
-                    "Bad Request",
-                    &serde_json::json!({"error": err.to_string()}),
-                )
-                .await?;
-            }
-        },
-        ("POST", "/v1/hook") => match parse_json_body::<HookHttpRequest>(&body) {
-            Ok(req) => {
-                let resp = engine.handle_hook(req).await;
-                write_json_response(&mut write_half, 200, "OK", &resp).await?;
-            }
-            Err(err) => {
-                write_json_response(
-                    &mut write_half,
-                    400,
-                    "Bad Request",
-                    &serde_json::json!({"error": err.to_string()}),
-                )
-                .await?;
-            }
-        },
-        ("POST", "/v1/action") => match parse_json_body::<UniversalActionHttpRequest>(&body) {
-            Ok(req) => {
-                let resp = engine.handle_action(req).await;
-                write_json_response(&mut write_half, 200, "OK", &resp).await?;
-            }
-            Err(err) => {
-                write_json_response(
-                    &mut write_half,
-                    400,
-                    "Bad Request",
-                    &serde_json::json!({"error": err.to_string()}),
-                )
-                .await?;
-            }
-        },
-        ("POST", "/v1/handoffs") => match parse_json_body::<CreateHandoffHttpRequest>(&body) {
-            Ok(req) => match engine.create_handoff(req).await {
-                Ok(resp) => {
-                    write_json_response(&mut write_half, 200, "OK", &resp).await?;
-                }
-                Err(err) => {
-                    write_json_response(
-                        &mut write_half,
-                        502,
-                        "Bad Gateway",
-                        &serde_json::json!({"ok": false, "error": err.to_string()}),
-                    )
-                    .await?;
-                }
-            },
-            Err(err) => {
-                write_json_response(
-                    &mut write_half,
-                    400,
-                    "Bad Request",
-                    &serde_json::json!({"error": err.to_string()}),
-                )
-                .await?;
-            }
-        },
-        ("POST", "/v1/evaluate") => match parse_json_body::<EvaluateDocumentHttpRequest>(&body) {
-            Ok(req) => {
-                let resp = engine.evaluate_document(req).await;
-                write_json_response(&mut write_half, 200, "OK", &resp).await?;
-            }
-            Err(err) => {
-                write_json_response(
-                    &mut write_half,
-                    400,
-                    "Bad Request",
-                    &serde_json::json!({"error": err.to_string()}),
-                )
-                .await?;
-            }
-        },
-        ("POST", "/v1/mem0") => match parse_json_body::<Mem0CompatHttpRequest>(&body) {
-            Ok(req) => {
-                let resp = engine.handle_mem0(req).await;
-                write_json_response(&mut write_half, 200, "OK", &resp).await?;
-            }
-            Err(err) => {
-                write_json_response(
-                    &mut write_half,
-                    400,
-                    "Bad Request",
-                    &serde_json::json!({"error": err.to_string()}),
-                )
-                .await?;
-            }
-        },
-        _ => {
+    let route = match (head.method.as_str(), head.path.as_str()) {
+        ("GET", "/v1/health") => Some("health"),
+        ("GET", "/v1/modes") => Some("modes.get"),
+        ("POST", "/v1/modes") => Some("modes.update"),
+        ("POST", "/v1/hook") => Some("hook"),
+        ("POST", "/v1/action") => Some("action"),
+        ("POST", "/v1/handoffs") => Some("handoffs"),
+        ("POST", "/v1/evaluate") => Some("evaluate"),
+        ("POST", "/v1/mem0") => Some("mem0"),
+        ("POST", "/v1/auth/mint") => Some("auth.mint"),
+        _ => None,
+    };
+
+    let Some(route_name) = route else {
+        write_json_response(
+            &mut tls_stream,
+            404,
+            "Not Found",
+            &serde_json::json!({"error": format!("unknown route: {} {}", head.method, head.path)}),
+        )
+        .await?;
+        return Ok(());
+    };
+
+    let payload = match parse_json_value(&body) {
+        Ok(val) => val,
+        Err(err) => {
             write_json_response(
-                &mut write_half,
-                404,
-                "Not Found",
-                &serde_json::json!({"error": format!("unknown route: {method} {path}")}),
+                &mut tls_stream,
+                400,
+                "Bad Request",
+                &serde_json::json!({"error": err.to_string()}),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    match dispatch_authenticated_route(
+        &engine,
+        &authenticator,
+        &identity,
+        Some(token),
+        route_name,
+        payload,
+    )
+    .await
+    {
+        Ok(data) => {
+            write_json_response(&mut tls_stream, 200, "OK", &data).await?;
+        }
+        Err((status, msg)) => {
+            write_json_response(
+                &mut tls_stream,
+                status,
+                http_reason(status),
+                &serde_json::json!({"error": msg}),
             )
             .await?;
         }
@@ -1316,15 +1712,125 @@ async fn handle_http_connection(
     Ok(())
 }
 
-fn parse_json_body<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, EdgeError> {
+async fn serve_ws_frames(
+    ws: &mut WebSocketStream<TlsStream<TcpStream>>,
+    engine: &EdgeEngine,
+    authenticator: &EdgeJwtAuthenticator,
+    identity: &EdgeIdentity,
+    caller_token: &str,
+) {
+    while let Some(frame_res) = ws.next().await {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        if identity.is_expired(now) {
+            let _ = ws
+                .send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Library(4401),
+                    reason: Utf8Bytes::from_static("token expired"),
+                })))
+                .await;
+            break;
+        }
+
+        let msg = match frame_res {
+            Ok(m) => m,
+            Err(err) => {
+                tracing::debug!(error = %err, "edge WebSocket read failed");
+                break;
+            }
+        };
+
+        match msg {
+            Message::Ping(payload) => {
+                if ws.send(Message::Pong(payload)).await.is_err() {
+                    break;
+                }
+            }
+            Message::Pong(_) => {}
+            Message::Close(_) => {
+                let _ = ws.send(Message::Close(None)).await;
+                break;
+            }
+            Message::Text(text) => {
+                let resp = match serde_json::from_str::<EdgeWsRequest>(text.as_str()) {
+                    Ok(req) => {
+                        match dispatch_authenticated_route(
+                            engine,
+                            authenticator,
+                            identity,
+                            Some(caller_token),
+                            &req.route,
+                            req.payload,
+                        )
+                        .await
+                        {
+                            Ok(data) => EdgeWsResponse {
+                                id: req.id,
+                                status: 200,
+                                data: Some(data),
+                                error: None,
+                            },
+                            Err((status, msg)) => EdgeWsResponse {
+                                id: req.id,
+                                status,
+                                data: None,
+                                error: Some(msg),
+                            },
+                        }
+                    }
+                    Err(err) => EdgeWsResponse {
+                        id: String::new(),
+                        status: 400,
+                        data: None,
+                        error: Some(format!("malformed WebSocket request JSON: {err}")),
+                    },
+                };
+
+                let Ok(serialized) = serde_json::to_string(&resp) else {
+                    break;
+                };
+                if ws.send(Message::text(serialized)).await.is_err() {
+                    break;
+                }
+            }
+            Message::Binary(_) | Message::Frame(_) => {
+                let err_resp = EdgeWsResponse {
+                    id: String::new(),
+                    status: 400,
+                    data: None,
+                    error: Some(
+                        "binary WebSocket frames are not supported; send UTF-8 JSON".to_string(),
+                    ),
+                };
+                if let Ok(serialized) = serde_json::to_string(&err_resp) {
+                    let _ = ws.send(Message::text(serialized)).await;
+                }
+            }
+        }
+    }
+}
+
+fn parse_json_value(bytes: &[u8]) -> Result<serde_json::Value, EdgeError> {
     if bytes.is_empty() {
-        Ok(serde_json::from_slice(b"{}")?)
+        Ok(serde_json::json!({}))
     } else {
         Ok(serde_json::from_slice(bytes)?)
     }
 }
 
-async fn write_json_response<W: tokio::io::AsyncWrite + Unpin, T: Serialize>(
+fn http_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        502 => "Bad Gateway",
+        _ => "Internal Server Error",
+    }
+}
+
+async fn write_json_response<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
     status: u16,
     reason: &str,
@@ -1357,7 +1863,7 @@ async fn read_chunked_request_body<R: AsyncBufReadExt + Unpin>(
         if chunk_size == 0 {
             break;
         }
-        if out.len().saturating_add(chunk_size) > MAX_UDS_HTTP_BODY_BYTES {
+        if out.len().saturating_add(chunk_size) > MAX_EDGE_HTTP_BODY_BYTES {
             return Err(EdgeError::HttpProtocol(
                 "chunked request body exceeds 8 MiB limit".to_string(),
             ));

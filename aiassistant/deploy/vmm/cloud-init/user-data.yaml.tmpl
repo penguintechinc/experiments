@@ -37,8 +37,8 @@ write_files:
     permissions: "0644"
     owner: "root:root"
     content: |
-      0 * * * * /usr/local/bin/aa-server distill --once
-      */15 * * * * /usr/local/bin/aa-server sync-all
+      0 * * * * /usr/local/bin/aia server distill --once
+      */15 * * * * /usr/local/bin/aia server sync-all
 
   - path: /etc/agentic-assistant/init-roles.sql
     permissions: "0600"
@@ -137,7 +137,7 @@ write_files:
       fi
 
       systemctl daemon-reload
-      if [ -x /usr/local/bin/aa-server ]; then
+      if [ -x /usr/local/bin/aia ]; then
         systemctl enable --now aa-server.service
         systemctl enable --now aa-distiller.service
       fi
@@ -150,14 +150,14 @@ write_files:
       Description=Agentic Assistant Server Appliance (gRPC + WebUI bridge)
       After=network-online.target postgresql.service
       Requires=postgresql.service
-      ConditionFileIsExecutable=/usr/local/bin/aa-server
+      ConditionFileIsExecutable=/usr/local/bin/aia
 
       [Service]
       Type=simple
       User=aa
       Group=aa
       EnvironmentFile=/etc/agentic-assistant/aa-server.env
-      ExecStart=/usr/local/bin/aa-server
+      ExecStart=/usr/local/bin/aia server serve --no-edge
       Restart=on-failure
       RestartSec=3
       NoNewPrivileges=true
@@ -177,7 +177,7 @@ write_files:
       Description=Agentic Assistant Scheduled Distiller & GitHub Sync (supercronic)
       After=network-online.target postgresql.service aa-server.service
       Requires=postgresql.service
-      ConditionFileIsExecutable=/usr/local/bin/aa-server
+      ConditionFileIsExecutable=/usr/local/bin/aia
 
       [Service]
       Type=simple

@@ -21,7 +21,7 @@ use toml_edit::{DocumentMut, Item, Table, value};
 
 use crate::backend::WrapperClient;
 
-/// Arguments for `aa action`.
+/// Arguments for `aia action`.
 #[derive(Debug, Clone, Args)]
 pub struct ActionArgs {
     /// Read canonical JSON request from stdin and emit JSON response.
@@ -68,7 +68,7 @@ pub struct ActionArgs {
     pub limit: Option<u32>,
 }
 
-/// Arguments for `aa handoff` and `aa drop`.
+/// Arguments for `aia handoff` and `aia drop`.
 #[derive(Debug, Clone, Args)]
 pub struct HandoffArgs {
     /// Destination agent, pane ID, or harness label.
@@ -100,7 +100,7 @@ pub struct HandoffArgs {
     pub json: bool,
 }
 
-/// Subcommands for `aa rule`.
+/// Subcommands for `aia rule`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum RuleCmd {
     /// List active governance rules.
@@ -161,7 +161,7 @@ pub enum RuleCmd {
     },
 }
 
-/// Arguments for `aa distill`.
+/// Arguments for `aia distill`.
 #[derive(Debug, Clone, Args)]
 pub struct DistillArgs {
     /// Preview distilled lessons and candidate rule proposals without persisting writes.
@@ -184,7 +184,7 @@ pub struct DistillArgs {
     pub json: bool,
 }
 
-/// Subcommands for `aa skill`.
+/// Subcommands for `aia skill`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum SkillCmd {
     /// List distilled skill packages.
@@ -217,7 +217,7 @@ pub enum SkillCmd {
     },
 }
 
-/// Subcommands for `aa board`.
+/// Subcommands for `aia board`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum BoardCmd {
     /// List Kanban tasks/boards for the active workspace.
@@ -254,7 +254,7 @@ pub enum BoardCmd {
     },
 }
 
-/// Subcommands for `aa task`.
+/// Subcommands for `aia task`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum TaskCmd {
     /// List Kanban tasks.
@@ -314,7 +314,7 @@ pub enum TaskCmd {
     },
 }
 
-/// Subcommands for `aa config`.
+/// Subcommands for `aia config`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum ConfigCmd {
     /// Display resolved effective configuration across global, workspace, and env layers.
@@ -335,7 +335,7 @@ pub enum ConfigCmd {
     },
 }
 
-/// Executes `aa action`.
+/// Executes `aia action`.
 pub async fn run_action(args: ActionArgs, config: &AssistantConfig) -> Result<()> {
     let client = WrapperClient::new(config.clone(), std::env::current_dir().ok());
     let req = if args.json && args.resource.is_none() && args.verb.is_none() {
@@ -345,11 +345,11 @@ pub async fn run_action(args: ActionArgs, config: &AssistantConfig) -> Result<()
             .read_to_string(&mut raw)?;
         if raw.trim().is_empty() {
             bail!(
-                "`aa action --json` expects UniversalAction JSON on stdin when --resource/--verb are omitted"
+                "`aia action --json` expects UniversalAction JSON on stdin when --resource/--verb are omitted"
             );
         }
         serde_json::from_str::<UniversalActionHttpRequest>(&raw)
-            .context("invalid JSON passed to `aa action --json` stdin")?
+            .context("invalid JSON passed to `aia action --json` stdin")?
     } else {
         UniversalActionHttpRequest {
             api_version: SUPPORTED_API_VERSION.to_string(),
@@ -378,7 +378,7 @@ pub async fn run_action(args: ActionArgs, config: &AssistantConfig) -> Result<()
     print_action_response(&resp, args.json)
 }
 
-/// Executes `aa handoff` / `aa drop`.
+/// Executes `aia handoff` / `aia drop`.
 pub async fn run_handoff(args: HandoffArgs, config: &AssistantConfig) -> Result<()> {
     let client = WrapperClient::new(config.clone(), std::env::current_dir().ok());
     let to_harness_label = aa_edge::parse_harness_label(&args.to).map(|k| k.as_str().to_string());
@@ -407,7 +407,7 @@ pub async fn run_handoff(args: HandoffArgs, config: &AssistantConfig) -> Result<
     Ok(())
 }
 
-/// Executes `aa recall <query>`.
+/// Executes `aia recall <query>`.
 pub async fn run_recall(
     query: String,
     scope: Option<String>,
@@ -432,7 +432,7 @@ pub async fn run_recall(
     print_action_response(&resp, as_json)
 }
 
-/// Executes `aa pref <key> <text>`.
+/// Executes `aia pref <key> <text>`.
 pub async fn run_pref(
     key: String,
     text: String,
@@ -461,7 +461,7 @@ pub async fn run_pref(
     print_action_response(&resp, as_json)
 }
 
-/// Executes `aa fact <title> <text>`.
+/// Executes `aia fact <title> <text>`.
 pub async fn run_fact(
     title: String,
     text: String,
@@ -491,7 +491,7 @@ pub async fn run_fact(
     print_action_response(&resp, as_json)
 }
 
-/// Executes `aa note <title> <text>`.
+/// Executes `aia note <title> <text>`.
 pub async fn run_note(
     title: String,
     text: String,
@@ -518,7 +518,7 @@ pub async fn run_note(
     print_action_response(&resp, as_json)
 }
 
-/// Executes `aa lesson --kind <kind> <title> <text>`.
+/// Executes `aia lesson --kind <kind> <title> <text>`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_lesson(
     kind: String,
@@ -552,7 +552,7 @@ pub async fn run_lesson(
     print_action_response(&resp, as_json)
 }
 
-/// Executes `aa rule <list|add|toggle>`.
+/// Executes `aia rule <list|add|toggle>`.
 pub async fn run_rule_command(cmd: RuleCmd, config: &AssistantConfig) -> Result<()> {
     let client = WrapperClient::new(config.clone(), std::env::current_dir().ok());
     match cmd {
@@ -629,7 +629,7 @@ pub async fn run_rule_command(cmd: RuleCmd, config: &AssistantConfig) -> Result<
     }
 }
 
-/// Executes `aa distill`.
+/// Executes `aia distill`.
 pub async fn run_distill(args: DistillArgs, config: &AssistantConfig) -> Result<()> {
     let client = WrapperClient::new(config.clone(), std::env::current_dir().ok());
     let domain_code = args
@@ -680,7 +680,7 @@ pub async fn run_distill(args: DistillArgs, config: &AssistantConfig) -> Result<
     Ok(())
 }
 
-/// Executes `aa skill <list|approve|dismiss>`.
+/// Executes `aia skill <list|approve|dismiss>`.
 pub async fn run_skill_command(cmd: SkillCmd, config: &AssistantConfig) -> Result<()> {
     let client = WrapperClient::new(config.clone(), std::env::current_dir().ok());
     match cmd {
@@ -736,7 +736,7 @@ pub async fn run_skill_command(cmd: SkillCmd, config: &AssistantConfig) -> Resul
     }
 }
 
-/// Executes `aa board <list|create|sync>`.
+/// Executes `aia board <list|create|sync>`.
 pub async fn run_board_command(cmd: BoardCmd, config: &AssistantConfig) -> Result<()> {
     let client = WrapperClient::new(config.clone(), std::env::current_dir().ok());
     match cmd {
@@ -811,7 +811,7 @@ pub async fn run_board_command(cmd: BoardCmd, config: &AssistantConfig) -> Resul
     }
 }
 
-/// Executes `aa task <list|create|update>`.
+/// Executes `aia task <list|create|update>`.
 pub async fn run_task_command(cmd: TaskCmd, config: &AssistantConfig) -> Result<()> {
     let client = WrapperClient::new(config.clone(), std::env::current_dir().ok());
     match cmd {
@@ -883,7 +883,7 @@ pub async fn run_task_command(cmd: TaskCmd, config: &AssistantConfig) -> Result<
     }
 }
 
-/// Executes `aa config <show|set>`.
+/// Executes `aia config <show|set>`.
 pub fn run_config_command(cmd: ConfigCmd, config: &AssistantConfig) -> Result<()> {
     match cmd {
         ConfigCmd::Show { json } => {
@@ -961,7 +961,7 @@ pub fn set_config_toml_key(config_path: &PathBuf, dotted_key: &str, raw_val: &st
     Ok(())
 }
 
-/// Executes `aa healthcheck [--json]`.
+/// Executes `aia healthcheck [--json]`.
 pub async fn run_healthcheck(as_json: bool, config: &AssistantConfig) -> Result<()> {
     let client = WrapperClient::new(config.clone(), std::env::current_dir().ok());
     let timeout = Duration::from_millis(config.wrapper.connect_timeout_ms.max(1_000));
@@ -978,6 +978,7 @@ pub async fn run_healthcheck(as_json: bool, config: &AssistantConfig) -> Result<
             "edge": match &edge_res {
                 Ok(h) => json!({
                     "healthy": true,
+                    "endpoint": client.edge_endpoint(),
                     "server_connected": h.server_connected,
                     "generation": h.generation,
                     "ea_enabled": h.ea_enabled,
@@ -986,6 +987,7 @@ pub async fn run_healthcheck(as_json: bool, config: &AssistantConfig) -> Result<
                 }),
                 Err(err) => json!({
                     "healthy": false,
+                    "endpoint": client.edge_endpoint(),
                     "error": err.to_string(),
                 }),
             },
@@ -1006,28 +1008,33 @@ pub async fn run_healthcheck(as_json: bool, config: &AssistantConfig) -> Result<
     } else {
         match &edge_res {
             Ok(h) => println!(
-                "aa edge: OK (server_connected={}, generation={}, EA={}, TPM={}, spool_pending={})",
-                h.server_connected, h.generation, h.ea_enabled, h.tpm_enabled, h.spool_pending
+                "aia edge ({}): OK (server_connected={}, generation={}, EA={}, TPM={}, spool_pending={})",
+                client.edge_endpoint(),
+                h.server_connected,
+                h.generation,
+                h.ea_enabled,
+                h.tpm_enabled,
+                h.spool_pending
             ),
-            Err(err) => println!("aa edge: DOWN ({err})"),
+            Err(err) => println!("aia edge ({}): DOWN ({err})", client.edge_endpoint()),
         }
         match &server_res {
             Ok(snapshot_gen) => println!(
-                "aa-server ({}): OK (snapshot_generation={snapshot_gen})",
+                "aia serve ({}): OK (snapshot_generation={snapshot_gen})",
                 config.wrapper.server_endpoint
             ),
             Err(err) => println!(
-                "aa-server ({}): DOWN ({err})",
+                "aia serve ({}): DOWN ({err})",
                 config.wrapper.server_endpoint
             ),
         }
     }
 
     if !server_ok && !edge_ok {
-        bail!("neither aa-server nor aa edge is reachable");
+        bail!("neither aia serve nor aia edge is reachable");
     }
     if !server_ok {
-        bail!("aa-server gRPC endpoint is unreachable");
+        bail!("aia serve gRPC endpoint is unreachable");
     }
     Ok(())
 }

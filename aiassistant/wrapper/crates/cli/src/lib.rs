@@ -1,6 +1,7 @@
-//! `aa-cli`: unified thin Rust CLI (`aa` and `agentic-assistant`) orchestrating
-//! the L1 `aa edge` daemon, 5-harness lifecycle hooks, stdio MCP & LSP servers,
-//! Qdrant/markdown memory importer, OIDC authentication, and ergonomic EA/TPM workflows.
+//! `aa-cli`: single unified `aia` Rust binary orchestrating the Agentic Assistant
+//! server daemon (`aia serve` / `aia server`), L1 WSS edge listener (`aia edge`),
+//! 5-harness lifecycle hooks, stdio MCP & LSP servers, memory importer, OIDC auth,
+//! and EA/TPM/DEV workflows.
 
 pub mod auth;
 pub mod backend;
@@ -28,31 +29,53 @@ use crate::hook::{HookHarness, run_hook_command};
 use crate::hooks_install::{HooksInstallCmd, run_hooks_command};
 use crate::import::{ImportMemoriesArgs, run_import_memories};
 
-/// Top-level CLI parser shared by both `aa` and `agentic-assistant` binaries.
+/// Top-level CLI parser for the single unified `aia` binary (server, edge, CLI, hooks, MCP, and LSP).
 #[derive(Debug, Parser)]
 #[command(
-    name = "aa",
+    name = "aia",
     version,
-    about = "Agentic Assistant thin wrapper CLI (hooks, edge daemon, MCP, LSP, and EA/TPM workflows)"
+    about = "Agentic Assistant unified CLI and server daemon (serve, edge, hooks, MCP, LSP, and EA/TPM workflows)"
 )]
 pub struct Cli {
     /// Override workspace root directory used to resolve `.agentic-assistant.toml`.
     #[arg(long, global = true)]
     pub workspace_root: Option<PathBuf>,
 
+    /// Optional path to `config.toml` or workspace root overriding default config discovery.
+    #[arg(long, global = true)]
+    pub config: Option<PathBuf>,
+
     /// Subcommand to execute.
     #[command(subcommand)]
     pub command: Command,
 }
 
-/// Top-level `aa` subcommands.
+/// Top-level `aia` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Run the local L1 edge daemon listening on `$XDG_RUNTIME_DIR/agentic-assistant-edge.sock`.
+    /// Run the unified Agentic Assistant server (gRPC, HTTP/WebUI, and embedded WSS edge listener).
+    Serve(aa_daemon::cli::ServeArgs),
+    /// Server daemon and administration commands (`serve`, `migrate`, `distill`, `sync-all`, `healthcheck`).
+    Server(aa_daemon::cli::ServerArgs),
+    /// Run or inspect database schema migrations explicitly (`up`, `status`, `down`).
+    Migrate(aa_daemon::cli::MigrateArgs),
+    /// Run the local L1 edge daemon serving authenticated `wss://127.0.0.1:3848/v1/ws`.
     Edge {
-        /// Override UDS socket path.
+        /// Override HTTPS WebSocket bind address (`IP:PORT`).
         #[arg(long)]
-        socket: Option<PathBuf>,
+        bind: Option<String>,
+        /// Override TLS server leaf certificate PEM path.
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        /// Override TLS server leaf private key PEM path.
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+        /// Override local CA certificate PEM path.
+        #[arg(long)]
+        tls_ca: Option<PathBuf>,
+        /// Allow binding to a non-loopback interface (e.g. VMM bridge).
+        #[arg(long)]
+        allow_non_loopback: bool,
         /// Override offline spool JSONL path.
         #[arg(long)]
         spool: Option<PathBuf>,
@@ -211,7 +234,7 @@ pub enum Command {
         #[command(subcommand)]
         cmd: HooksInstallCmd,
     },
-    /// Check `aa edge` UDS and `aa-server` gRPC connectivity.
+    /// Check `aia edge` WSS and `aia serve` gRPC connectivity.
     Healthcheck {
         /// Emit JSON health report.
         #[arg(long)]
@@ -222,12 +245,74 @@ pub enum Command {
 /// Executes the parsed CLI invocation asynchronously with OpenTelemetry initialized on stderr.
 pub async fn run_cli() -> Result<i32> {
     let cli = Cli::parse();
+
+    match cli.command {
+        Command::Serve(serve_args) => {
+            aa_daemon::run_cli_with_workspace(
+                aa_daemon::cli::Cli {
+                    config: cli.config,
+                    command: Some(aa_daemon::cli::Command::Serve(serve_args)),
+                },
+                cli.workspace_root,
+            )
+            .await
+            .map_err(|err| anyhow::anyhow!(err))?;
+            return Ok(0);
+        }
+        Command::Server(server_args) => {
+            aa_daemon::run_cli_with_workspace(
+                aa_daemon::cli::Cli {
+                    config: cli.config,
+                    command: server_args.command,
+                },
+                cli.workspace_root,
+            )
+            .await
+            .map_err(|err| anyhow::anyhow!(err))?;
+            return Ok(0);
+        }
+        Command::Migrate(migrate_args) => {
+            aa_daemon::run_cli_with_workspace(
+                aa_daemon::cli::Cli {
+                    config: cli.config,
+                    command: Some(aa_daemon::cli::Command::Migrate(migrate_args)),
+                },
+                cli.workspace_root,
+            )
+            .await
+            .map_err(|err| anyhow::anyhow!(err))?;
+            return Ok(0);
+        }
+        _ => {}
+    }
+
     let workspace_root = cli
         .workspace_root
         .clone()
         .or_else(|| std::env::current_dir().ok());
-    let config = AssistantConfig::load(workspace_root.as_deref())
-        .context("failed loading agentic-assistant configuration")?;
+    let mut config =
+        AssistantConfig::load_unvalidated(cli.config.as_deref(), workspace_root.as_deref())
+            .context("failed loading agentic-assistant configuration")?;
+
+    let validate_edge_bind = if let Command::Edge {
+        bind,
+        allow_non_loopback,
+        ..
+    } = &cli.command
+    {
+        if let Some(bind_addr) = bind {
+            config.wrapper.edge_bind_addr = bind_addr.clone();
+        }
+        if *allow_non_loopback {
+            config.wrapper.edge_allow_non_loopback = true;
+        }
+        true
+    } else {
+        false
+    };
+    config
+        .validate_with_options(validate_edge_bind)
+        .context("invalid agentic-assistant configuration")?;
 
     let service_name = match &cli.command {
         Command::Edge { .. } => "aa-edge",
@@ -246,24 +331,37 @@ pub async fn run_cli() -> Result<i32> {
     let bearer_token = load_active_bearer_token(&config);
 
     match cli.command {
-        Command::Edge { socket, spool } => {
+        Command::Edge {
+            bind,
+            tls_cert,
+            tls_key,
+            tls_ca,
+            allow_non_loopback,
+            spool,
+        } => {
             let (tx, rx) = tokio::sync::watch::channel(false);
-            let ctrl_tx = tx.clone();
-            tokio::spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
-                let _ = ctrl_tx.send(true);
+            let signal_tx = tx.clone();
+            let signal_task = tokio::spawn(async move {
+                wait_for_shutdown_signal().await;
+                let _ = signal_tx.send(true);
             });
-            aa_edge::run_edge_daemon(
+            let res = aa_edge::run_edge_daemon(
                 config,
                 EdgeDaemonOptions {
-                    socket_path: socket,
+                    bind_addr: bind,
+                    tls_cert_path: tls_cert,
+                    tls_key_path: tls_key,
+                    tls_ca_path: tls_ca,
+                    allow_non_loopback,
                     spool_path: spool,
                     workspace_root,
                     bearer_token,
                 },
                 rx,
             )
-            .await?;
+            .await;
+            signal_task.abort();
+            res?;
             Ok(0)
         }
         Command::Hook { harness, event } => {
@@ -379,6 +477,31 @@ pub async fn run_cli() -> Result<i32> {
             run_healthcheck(json, &config).await?;
             Ok(0)
         }
+        Command::Serve(_) | Command::Server(_) | Command::Migrate(_) => {
+            anyhow::bail!("internal error: server command reached client dispatch")
+        }
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut term_sig) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term_sig.recv() => {}
+                }
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed registering SIGTERM handler; waiting on Ctrl-C");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 
@@ -737,7 +860,7 @@ mod tests {
         // Verify non-destructive merge + required entries + CLAUDE_CODE_PLUGIN_DIRS upgrade.
         let claude_after = std::fs::read_to_string(home.join(".claude/settings.json")).unwrap();
         assert!(claude_after.contains("existing-coderag"));
-        assert!(claude_after.contains("aa hook claude SessionStart"));
+        assert!(claude_after.contains("aia hook claude SessionStart"));
         let claude_after_json: Value = serde_json::from_str(&claude_after).unwrap();
         assert_eq!(
             claude_after_json["env"]["CLAUDE_CODE_PLUGIN_DIRS"],
@@ -768,7 +891,7 @@ mod tests {
         assert!(!codex_toml_after.contains("codex_hooks"));
         assert!(codex_toml_after.contains("hooks.state"));
         assert!(codex_toml_after.contains("sha256:"));
-        assert!(codex_toml_after.contains("command = \"aa\""));
+        assert!(codex_toml_after.contains("command = \"aia\""));
 
         let agy_after = std::fs::read_to_string(home.join(".gemini/config/hooks.json")).unwrap();
         assert!(agy_after.contains("penguin-standard-hooks"));
@@ -782,7 +905,7 @@ mod tests {
             &std::fs::read_to_string(home.join(".config/opencode/opencode.jsonc")).unwrap(),
         )
         .unwrap();
-        assert_eq!(oc_after["mcp"]["mem0"]["command"], json!(["aa", "mcp"]));
+        assert_eq!(oc_after["mcp"]["mem0"]["command"], json!(["aia", "mcp"]));
         assert_eq!(oc_after["mcp"]["coderag"]["command"], json!(["run.sh"]));
 
         assert!(
@@ -891,7 +1014,7 @@ mod tests {
         std::fs::write(&token_path, tampered).unwrap();
         assert!(load_encrypted_tokens_file(&token_path).is_err());
 
-        // `aa config set` updates TOML and validates schema.
+        // `aia config set` updates TOML and validates schema.
         let cfg_path = temp.path().join("config.toml");
         set_config_toml_key(&cfg_path, "modes.ea", "false").unwrap();
         set_config_toml_key(&cfg_path, "hooks.sync_timeout_ms", "1500").unwrap();
@@ -1034,5 +1157,185 @@ mod tests {
             offline_ctx.contains("Active Tasks:") && offline_ctx.contains("Queued task item"),
             "degraded offline response should surface Active Tasks fallback: {offline_out}"
         );
+    }
+
+    #[test]
+    fn hooks_installer_migrates_legacy_aa_hooks_and_mcp_entries_to_aia() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path();
+
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"command -v aa >/dev/null 2>&1 && exec aa hook claude SessionStart || printf '{}\\n'"}]},{"hooks":[{"type":"command","command":"custom-user-hook"}]}]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{"mcpServers":{"agentic-assistant":{"type":"stdio","command":"aa","args":["mcp"],"env":{}}}}"#,
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::write(
+            home.join(".codex/hooks.json"),
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"command -v aa >/dev/null 2>&1 && exec aa hook codex SessionStart || printf '{}\\n'"}]},{"hooks":[{"type":"command","command":"custom-codex-hook"}]}]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".codex/config.toml"),
+            "[mcp_servers.agentic-assistant]\ncommand = \"aa\"\nargs = [\"mcp\"]\n",
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        std::fs::write(
+            home.join(".gemini/config/mcp_config.json"),
+            r#"{"mcpServers":{"agentic-assistant":{"type":"stdio","command":"aa","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
+        std::fs::write(
+            home.join(".config/opencode/opencode.jsonc"),
+            r#"{"mcp":{"agentic-assistant":{"type":"local","command":["aa","mcp"],"enabled":true}}}"#,
+        )
+        .unwrap();
+
+        install_hooks(home, InstallHarnessTarget::All).unwrap();
+
+        let claude_settings = std::fs::read_to_string(home.join(".claude/settings.json")).unwrap();
+        assert!(claude_settings.contains("custom-user-hook"));
+        assert!(claude_settings.contains("aia hook claude SessionStart"));
+        assert!(!claude_settings.contains("aa hook claude "));
+
+        let claude_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap())
+                .unwrap();
+        assert_eq!(claude_json["mcpServers"]["mem0"]["command"], "aia");
+        assert_eq!(
+            claude_json["mcpServers"]["agentic-assistant"]["command"],
+            "aia"
+        );
+
+        let codex_hooks = std::fs::read_to_string(home.join(".codex/hooks.json")).unwrap();
+        assert!(codex_hooks.contains("custom-codex-hook"));
+        assert!(codex_hooks.contains("aia hook codex SessionStart"));
+        assert!(!codex_hooks.contains("aa hook codex "));
+
+        let codex_toml = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        assert!(!codex_toml.contains("command = \"aa\""));
+        assert!(codex_toml.contains("command = \"aia\""));
+
+        let agy_mcp: Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".gemini/config/mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(agy_mcp["mcpServers"]["agentic-assistant"]["command"], "aia");
+        assert_eq!(agy_mcp["mcpServers"]["mem0"]["command"], "aia");
+
+        let oc_after: Value = parse_jsonc(
+            &std::fs::read_to_string(home.join(".config/opencode/opencode.jsonc")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            oc_after["mcp"]["agentic-assistant"]["command"],
+            json!(["aia", "mcp"])
+        );
+        assert_eq!(oc_after["mcp"]["mem0"]["command"], json!(["aia", "mcp"]));
+    }
+
+    #[test]
+    fn cli_parses_unified_server_serve_migrate_and_client_subcommands() {
+        let serve = Cli::try_parse_from(["aia", "serve"]).unwrap();
+        assert!(matches!(serve.command, Command::Serve(_)));
+
+        let serve_custom = Cli::try_parse_from([
+            "aia",
+            "serve",
+            "--no-edge",
+            "--grpc-bind",
+            "127.0.0.1:50056",
+            "--edge-bind",
+            "127.0.0.1:3849",
+        ])
+        .unwrap();
+        match serve_custom.command {
+            Command::Serve(args) => {
+                assert!(args.no_edge);
+                assert_eq!(args.grpc_bind.as_deref(), Some("127.0.0.1:50056"));
+                assert_eq!(args.edge_bind.as_deref(), Some("127.0.0.1:3849"));
+            }
+            other => panic!("expected Serve, got {other:?}"),
+        }
+
+        let server_default = Cli::try_parse_from(["aia", "server"]).unwrap();
+        match server_default.command {
+            Command::Server(args) => assert!(args.command.is_none()),
+            other => panic!("expected Server, got {other:?}"),
+        }
+
+        let server_serve = Cli::try_parse_from(["aia", "server", "serve", "--no-edge"]).unwrap();
+        match server_serve.command {
+            Command::Server(args) => match args.command {
+                Some(aa_daemon::cli::Command::Serve(s)) => assert!(s.no_edge),
+                other => panic!("expected Some(Serve), got {other:?}"),
+            },
+            other => panic!("expected Server, got {other:?}"),
+        }
+
+        let server_mig = Cli::try_parse_from(["aia", "server", "migrate", "status"]).unwrap();
+        assert!(matches!(
+            server_mig.command,
+            Command::Server(aa_daemon::cli::ServerArgs {
+                command: Some(aa_daemon::cli::Command::Migrate(_))
+            })
+        ));
+
+        let top_mig = Cli::try_parse_from(["aia", "migrate", "up"]).unwrap();
+        assert!(matches!(top_mig.command, Command::Migrate(_)));
+
+        let server_distill = Cli::try_parse_from(["aia", "server", "distill", "--once"]).unwrap();
+        assert!(matches!(
+            server_distill.command,
+            Command::Server(aa_daemon::cli::ServerArgs {
+                command: Some(aa_daemon::cli::Command::Distill(_))
+            })
+        ));
+
+        let server_sync = Cli::try_parse_from(["aia", "server", "sync-all"]).unwrap();
+        assert!(matches!(
+            server_sync.command,
+            Command::Server(aa_daemon::cli::ServerArgs {
+                command: Some(aa_daemon::cli::Command::SyncAll)
+            })
+        ));
+
+        let server_hc = Cli::try_parse_from([
+            "aia",
+            "server",
+            "healthcheck",
+            "--url",
+            "http://127.0.0.1:3847/api/v1/health",
+        ])
+        .unwrap();
+        assert!(matches!(
+            server_hc.command,
+            Command::Server(aa_daemon::cli::ServerArgs {
+                command: Some(aa_daemon::cli::Command::Healthcheck(_))
+            })
+        ));
+
+        let edge = Cli::try_parse_from(["aia", "edge", "--bind", "127.0.0.1:3848"]).unwrap();
+        assert!(matches!(edge.command, Command::Edge { .. }));
+
+        let client_distill = Cli::try_parse_from(["aia", "distill"]).unwrap();
+        assert!(matches!(client_distill.command, Command::Distill(_)));
+
+        let client_hc = Cli::try_parse_from(["aia", "healthcheck", "--json"]).unwrap();
+        assert!(matches!(
+            client_hc.command,
+            Command::Healthcheck { json: true }
+        ));
     }
 }

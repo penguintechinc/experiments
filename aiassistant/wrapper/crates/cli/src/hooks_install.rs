@@ -1,4 +1,4 @@
-//! Non-destructive 5-harness hook, MCP, and plugin installer (`aa hooks install|uninstall|status`)
+//! Non-destructive 5-harness hook, MCP, and plugin installer (`aia hooks install|uninstall|status`)
 //! creating timestamped byte-for-byte backups in `<home>/.config/agentic-assistant/hook-backups/<ts>/`
 //! before updating Claude Code, Codex, Antigravity, OpenCode, and Orca configurations.
 
@@ -141,7 +141,7 @@ const ORCA_PLUGIN_FILES: &[(&str, &str)] = &[
     ),
 ];
 
-/// Harness selector for `aa hooks` commands.
+/// Harness selector for `aia hooks` commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum InstallHarnessTarget {
     /// All 5 supported harnesses (`claude`, `codex`, `antigravity`, `opencode`, `orca`).
@@ -159,7 +159,7 @@ pub enum InstallHarnessTarget {
     Orca,
 }
 
-/// Subcommands for `aa hooks`.
+/// Subcommands for `aia hooks`.
 #[derive(Debug, Clone, clap::Subcommand)]
 pub enum HooksInstallCmd {
     /// Install Agentic Assistant hooks, MCP registration, and plugins with byte-for-byte backups.
@@ -329,7 +329,7 @@ impl BackupRecorder {
     }
 }
 
-/// Summary produced by `aa hooks install` or `aa hooks uninstall`.
+/// Summary produced by `aia hooks install` or `aia hooks uninstall`.
 #[derive(Debug, Clone, Serialize)]
 pub struct HooksInstallReport {
     /// Operation performed (`"install"` or `"uninstall"`).
@@ -342,7 +342,7 @@ pub struct HooksInstallReport {
     pub touched_paths: Vec<PathBuf>,
 }
 
-/// Executes `aa hooks <install|uninstall|status>`.
+/// Executes `aia hooks <install|uninstall|status>`.
 pub fn run_hooks_command(cmd: HooksInstallCmd) -> Result<()> {
     match cmd {
         HooksInstallCmd::Install {
@@ -517,7 +517,7 @@ pub fn uninstall_hooks(
         let settings_path = target_home.join(".claude/settings.json");
         if settings_path.is_file() {
             let mut doc = read_json_object(&settings_path)?;
-            strip_aa_claude_codex_hooks(&mut doc, "aa hook claude ");
+            strip_aa_claude_codex_hooks(&mut doc, &["aia hook claude ", "aa hook claude "]);
             write_pretty_json(&settings_path, &doc)?;
             touched.push(settings_path);
         }
@@ -536,7 +536,7 @@ pub fn uninstall_hooks(
         let hooks_path = target_home.join(".codex/hooks.json");
         if hooks_path.is_file() {
             let mut doc = read_json_object(&hooks_path)?;
-            strip_aa_claude_codex_hooks(&mut doc, "aa hook codex ");
+            strip_aa_claude_codex_hooks(&mut doc, &["aia hook codex ", "aa hook codex "]);
             write_pretty_json(&hooks_path, &doc)?;
             touched.push(hooks_path);
         }
@@ -621,21 +621,21 @@ pub fn inspect_hooks_status(target_home: &Path) -> Result<Value> {
         "target_home": target_home,
         "latest_backup": latest_backup,
         "claude": {
-            "hooks_installed": file_contains(&claude_settings, "aa hook claude "),
-            "mem0_mcp_configured": file_contains(&claude_json, "\"aa\""),
+            "hooks_installed": file_contains(&claude_settings, "aia hook claude "),
+            "mem0_mcp_configured": file_contains(&claude_json, "\"aia\""),
             "plugin_installed": claude_plugin.is_file(),
             "panel_mod_installed": claude_mod.exists(),
         },
         "codex": {
-            "hooks_installed": file_contains(&codex_hooks, "aa hook codex "),
+            "hooks_installed": file_contains(&codex_hooks, "aia hook codex "),
             "hooks_state_trusted": file_contains(&codex_cfg, "hooks.state"),
-            "mem0_mcp_configured": file_contains(&codex_cfg, "mcp_servers.mem0") && file_contains(&codex_cfg, "\"aa\""),
+            "mem0_mcp_configured": file_contains(&codex_cfg, "mcp_servers.mem0") && file_contains(&codex_cfg, "\"aia\""),
             "plugin_installed": codex_plugin.is_file(),
         },
         "antigravity": {
             "gemini_hooks_installed": file_contains(&agy_gemini_hooks, "\"agentic-assistant\""),
             "agents_hooks_installed": file_contains(&agy_agents_hooks, "\"agentic-assistant\""),
-            "mem0_mcp_configured": file_contains(&agy_mcp, "\"aa\""),
+            "mem0_mcp_configured": file_contains(&agy_mcp, "\"aia\""),
             "plugin_installed": agy_plugin.is_file(),
         },
         "opencode": {
@@ -700,7 +700,11 @@ fn install_claude(
     backup.backup_file(&settings_path)?;
     let mut settings = read_json_object(&settings_path)?;
     let tpl: Value = serde_json::from_str(CLAUDE_HOOKS_TEMPLATE)?;
-    merge_hooks_manifest(&mut settings, &tpl, "aa hook claude ")?;
+    merge_hooks_manifest(
+        &mut settings,
+        &tpl,
+        &["aia hook claude ", "aa hook claude "],
+    )?;
     ensure_claude_plugin_dirs(&mut settings);
     write_pretty_json(&settings_path, &settings)?;
     touched.push(settings_path);
@@ -713,11 +717,12 @@ fn install_claude(
         "mem0",
         json!({
             "type": "stdio",
-            "command": "aa",
+            "command": "aia",
             "args": ["mcp"],
             "env": {}
         }),
     );
+    migrate_legacy_json_mcp_command(&mut claude_json, "mcpServers", "agentic-assistant");
     write_pretty_json(&claude_json_path, &claude_json)?;
     touched.push(claude_json_path);
 
@@ -770,7 +775,7 @@ fn install_codex(
     backup.backup_file(&hooks_path)?;
     let mut hooks_doc = read_json_object(&hooks_path)?;
     let tpl: Value = serde_json::from_str(CODEX_HOOKS_TEMPLATE)?;
-    merge_hooks_manifest(&mut hooks_doc, &tpl, "aa hook codex ")?;
+    merge_hooks_manifest(&mut hooks_doc, &tpl, &["aia hook codex ", "aa hook codex "])?;
     write_pretty_json(&hooks_path, &hooks_doc)?;
     touched.push(hooks_path.clone());
 
@@ -798,10 +803,19 @@ fn install_codex(
     ensure_toml_table(&mut doc, &["mcp_servers", "mem0"]);
     if let Some(tbl) = doc["mcp_servers"]["mem0"].as_table_mut() {
         tbl.remove("env");
-        tbl.insert("command", value("aa"));
+        tbl.insert("command", value("aia"));
         let mut args = Array::new();
         args.push("mcp");
         tbl.insert("args", value(args));
+    }
+    if let Some(legacy_tbl) = doc
+        .get_mut("mcp_servers")
+        .and_then(Item::as_table_mut)
+        .and_then(|s| s.get_mut("agentic-assistant"))
+        .and_then(Item::as_table_mut)
+        && legacy_tbl.get("command").and_then(Item::as_str) == Some("aa")
+    {
+        legacy_tbl.insert("command", value("aia"));
     }
 
     update_codex_hooks_state(&mut doc, &hooks_path, &hooks_doc)?;
@@ -852,11 +866,12 @@ fn install_antigravity(
         "mem0",
         json!({
             "type": "stdio",
-            "command": "aa",
+            "command": "aia",
             "args": ["mcp"],
             "env": {}
         }),
     );
+    migrate_legacy_json_mcp_command(&mut mcp_doc, "mcpServers", "agentic-assistant");
     write_pretty_json(&mcp_path, &mcp_doc)?;
     touched.push(mcp_path);
 
@@ -909,10 +924,19 @@ fn install_opencode(
                 "mem0".to_string(),
                 json!({
                     "type": "local",
-                    "command": ["aa", "mcp"],
+                    "command": ["aia", "mcp"],
                     "enabled": true
                 }),
             );
+            if let Some(arr) = mcp_obj
+                .get_mut("agentic-assistant")
+                .and_then(Value::as_object_mut)
+                .and_then(|s| s.get_mut("command"))
+                .and_then(Value::as_array_mut)
+                && arr.first().and_then(Value::as_str) == Some("aa")
+            {
+                arr[0] = json!("aia");
+            }
         }
 
         let perm_val = root
@@ -1128,7 +1152,7 @@ fn update_codex_hooks_state(
             };
             for (h_idx, handler) in handlers.iter().enumerate() {
                 let cmd = handler.get("command").and_then(Value::as_str).unwrap_or("");
-                if !cmd.contains("aa hook codex ") {
+                if !cmd.contains("aia hook codex ") {
                     continue;
                 }
                 let state_key = format!("{hooks_path_str}:{snake_event}:{g_idx}:{h_idx}");
@@ -1214,8 +1238,8 @@ fn compute_codex_hook_hash(
     )))
 }
 
-fn merge_hooks_manifest(doc: &mut Value, template: &Value, marker: &str) -> Result<()> {
-    strip_aa_claude_codex_hooks(doc, marker);
+fn merge_hooks_manifest(doc: &mut Value, template: &Value, markers: &[&str]) -> Result<()> {
+    strip_aa_claude_codex_hooks(doc, markers);
 
     let root = doc
         .as_object_mut()
@@ -1252,7 +1276,7 @@ fn merge_hooks_manifest(doc: &mut Value, template: &Value, marker: &str) -> Resu
     Ok(())
 }
 
-fn strip_aa_claude_codex_hooks(doc: &mut Value, marker: &str) {
+fn strip_aa_claude_codex_hooks(doc: &mut Value, markers: &[&str]) {
     let Some(hooks_obj) = doc
         .as_object_mut()
         .and_then(|o| o.get_mut("hooks"))
@@ -1270,12 +1294,25 @@ fn strip_aa_claude_codex_hooks(doc: &mut Value, marker: &str) {
                         handlers.iter().any(|h| {
                             h.get("command")
                                 .and_then(Value::as_str)
-                                .is_some_and(|cmd| cmd.contains(marker))
+                                .is_some_and(|cmd| markers.iter().any(|m| cmd.contains(m)))
                         })
                     });
                 !has_aa
             });
         }
+    }
+}
+
+fn migrate_legacy_json_mcp_command(doc: &mut Value, container_key: &str, server_name: &str) {
+    if let Some(entry_obj) = doc
+        .as_object_mut()
+        .and_then(|root| root.get_mut(container_key))
+        .and_then(Value::as_object_mut)
+        .and_then(|servers| servers.get_mut(server_name))
+        .and_then(Value::as_object_mut)
+        && entry_obj.get("command").and_then(Value::as_str) == Some("aa")
+    {
+        entry_obj.insert("command".to_string(), json!("aia"));
     }
 }
 

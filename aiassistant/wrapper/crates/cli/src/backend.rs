@@ -1,5 +1,5 @@
-//! Shared HTTP client (rustls `aws-lc-rs` + `webpki-roots`), edge UDS vs direct
-//! `aa-server` gRPC dispatch helper, workspace detection, and git branch helper.
+//! Shared HTTP client (rustls `aws-lc-rs` + `webpki-roots`), edge `wss://` WebSocket + JWT
+//! vs direct `aa-server` gRPC dispatch helper, workspace detection, and git branch helper.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -7,10 +7,11 @@ use std::time::Duration;
 use aa_edge::{
     CreateHandoffHttpRequest, CreateHandoffHttpResponse, EdgeError, EdgeHealthResponse,
     HookHttpRequest, HookHttpResponse, ServerGrpcClient, UniversalActionHttpRequest,
-    UniversalActionHttpResponse, edge_uds_get_json, edge_uds_post_json, resolve_edge_socket_path,
+    UniversalActionHttpResponse, edge_ws_call_with_reload, load_edge_bearer_token,
+    resolve_edge_ca_path, resolve_edge_endpoint,
 };
 use aa_protocol::SUPPORTED_API_VERSION;
-use aa_protocol::config::{AssistantConfig, AuthMode};
+use aa_protocol::config::AssistantConfig;
 use aa_protocol::enums::HarnessKind;
 use aa_protocol::proto::{
     GetEdgeSnapshotRequest, ImportMemoriesRequest, ImportMemoriesResponse, RunDistillationRequest,
@@ -19,29 +20,24 @@ use aa_protocol::proto::{
 
 use crate::auth::load_active_bearer_token;
 
-/// Unified wrapper backend client choosing `aa edge` UDS first with direct
-/// `aa-server` gRPC fallback and OIDC bearer token injection when configured.
+/// Unified wrapper backend client choosing `aia edge` authenticated `wss://` WebSocket
+/// first with direct `aa-server` gRPC fallback on transport unavailability.
 #[derive(Debug, Clone)]
 pub struct WrapperClient {
     config: AssistantConfig,
-    edge_socket: PathBuf,
+    edge_endpoint: String,
+    edge_ca_path: PathBuf,
+    explicit_edge_token: Option<Option<String>>,
     grpc: ServerGrpcClient,
     workspace_root: PathBuf,
 }
 
 impl WrapperClient {
     /// Creates a [`WrapperClient`] for `config` and `workspace_root`, automatically
-    /// loading cached OIDC bearer tokens when `auth.mode == Oidc`.
+    /// loading cached OIDC bearer tokens while resolving edge JWTs dynamically per call.
     pub fn new(config: AssistantConfig, workspace_root: Option<PathBuf>) -> Self {
         aa_edge::ensure_rustls_crypto_provider();
-        let token = if config.auth.mode == AuthMode::Oidc {
-            load_active_bearer_token(&config)
-        } else {
-            std::env::var("AA_AUTH_TOKEN")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        };
+        let grpc_token = load_active_bearer_token(&config);
         let root = workspace_root
             .or_else(|| {
                 std::env::var("AA_WORKSPACE_ROOT")
@@ -54,17 +50,66 @@ impl WrapperClient {
             .unwrap_or_else(|| PathBuf::from("."));
 
         Self {
-            edge_socket: resolve_edge_socket_path(),
-            grpc: ServerGrpcClient::new(config.wrapper.clone(), token),
+            edge_endpoint: resolve_edge_endpoint(Some(&config.wrapper)),
+            edge_ca_path: resolve_edge_ca_path(Some(&config.wrapper)),
+            explicit_edge_token: None,
+            grpc: ServerGrpcClient::new(config.wrapper.clone(), grpc_token),
             config,
             workspace_root: root,
         }
     }
 
-    /// Overrides the edge UDS socket path (used in tests).
-    pub fn with_edge_socket(mut self, socket_path: PathBuf) -> Self {
-        self.edge_socket = socket_path;
+    /// Overrides the edge `wss://` endpoint URL (used in tests).
+    pub fn with_edge_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.edge_endpoint = endpoint.into();
         self
+    }
+
+    /// Overrides the trusted edge CA certificate PEM path (used in tests).
+    pub fn with_edge_ca_path(mut self, ca_path: PathBuf) -> Self {
+        self.edge_ca_path = ca_path;
+        self
+    }
+
+    /// Overrides the bearer JWT presented to `aia edge` (used in tests).
+    pub fn with_edge_token(mut self, token: Option<String>) -> Self {
+        self.explicit_edge_token = Some(token.filter(|t| !t.trim().is_empty()));
+        self
+    }
+
+    fn active_edge_token(&self) -> Option<String> {
+        match &self.explicit_edge_token {
+            Some(explicit) => explicit.clone(),
+            None => load_edge_bearer_token(self.config.auth.mode),
+        }
+    }
+
+    async fn call_edge<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
+        &self,
+        route: &str,
+        payload: &Req,
+        timeout: Duration,
+    ) -> Result<Resp, EdgeError> {
+        edge_ws_call_with_reload(
+            &self.edge_endpoint,
+            Some(&self.edge_ca_path),
+            || self.active_edge_token(),
+            self.explicit_edge_token.is_none(),
+            route,
+            payload,
+            timeout,
+        )
+        .await
+    }
+
+    /// Returns the configured `aia edge` `wss://` endpoint URL.
+    pub fn edge_endpoint(&self) -> &str {
+        &self.edge_endpoint
+    }
+
+    /// Returns the configured edge CA certificate PEM path.
+    pub fn edge_ca_path(&self) -> &Path {
+        &self.edge_ca_path
     }
 
     /// Returns resolved [`AssistantConfig`].
@@ -82,9 +127,10 @@ impl WrapperClient {
         &self.grpc
     }
 
-    /// Queries `GET /v1/health` on the local `aa edge` Unix Domain Socket.
+    /// Queries route `"health"` on the authenticated `aia edge` `wss://` endpoint.
     pub async fn edge_health(&self, timeout: Duration) -> Result<EdgeHealthResponse, EdgeError> {
-        edge_uds_get_json(&self.edge_socket, "/v1/health", timeout).await
+        self.call_edge("health", &serde_json::json!({}), timeout)
+            .await
     }
 
     /// Checks `aa-server` gRPC availability using `GetEdgeSnapshot`.
@@ -102,28 +148,19 @@ impl WrapperClient {
         Ok(resp.generation)
     }
 
-    /// Dispatches a hook event via `aa edge` UDS `/v1/hook` with direct `aa-server`
-    /// gRPC fallback bounded by `timeout`.
+    /// Dispatches a hook event via `aia edge` WSS route `"hook"` with direct `aa-server`
+    /// gRPC fallback ONLY on transport unavailability (never on auth/TLS rejection).
     pub async fn dispatch_hook(
         &self,
         req: HookHttpRequest,
         timeout: Duration,
     ) -> Result<HookHttpResponse, EdgeError> {
-        if self.edge_socket.exists() {
-            match edge_uds_post_json::<_, HookHttpResponse>(
-                &self.edge_socket,
-                "/v1/hook",
-                &req,
-                timeout,
-            )
-            .await
-            {
-                Ok(resp) => return Ok(resp),
-                Err(err) if err.is_unavailable() => {
-                    tracing::debug!(error = %err, "aa edge socket unavailable; falling back to direct gRPC");
-                }
-                Err(err) => return Err(err),
+        match self.call_edge::<_, HookHttpResponse>("hook", &req, timeout).await {
+            Ok(resp) => return Ok(resp),
+            Err(err) if err.is_unavailable() => {
+                tracing::debug!(error = %err, "aia edge WSS unavailable; falling back to direct gRPC");
             }
+            Err(err) => return Err(err),
         }
 
         let proto_req = req.into_proto(self.config.wrapper.default_harness);
@@ -131,8 +168,8 @@ impl WrapperClient {
         Ok(HookHttpResponse::from_proto(resp, false))
     }
 
-    /// Dispatches a universal action via `aa edge` UDS `/v1/action` with direct
-    /// `aa-server` gRPC fallback.
+    /// Dispatches a universal action via `aia edge` WSS route `"action"` with direct
+    /// `aa-server` gRPC fallback ONLY on transport unavailability.
     pub async fn dispatch_action(
         &self,
         mut req: UniversalActionHttpRequest,
@@ -149,21 +186,15 @@ impl WrapperClient {
         }
         let timeout = Duration::from_millis(self.config.wrapper.request_timeout_ms.max(1_500));
 
-        if self.edge_socket.exists() {
-            match edge_uds_post_json::<_, UniversalActionHttpResponse>(
-                &self.edge_socket,
-                "/v1/action",
-                &req,
-                timeout,
-            )
+        match self
+            .call_edge::<_, UniversalActionHttpResponse>("action", &req, timeout)
             .await
-            {
-                Ok(resp) => return Ok(resp),
-                Err(err) if err.is_unavailable() => {
-                    tracing::debug!(error = %err, "aa edge socket unavailable; falling back to direct gRPC");
-                }
-                Err(err) => return Err(err),
+        {
+            Ok(resp) => return Ok(resp),
+            Err(err) if err.is_unavailable() => {
+                tracing::debug!(error = %err, "aia edge WSS unavailable; falling back to direct gRPC");
             }
+            Err(err) => return Err(err),
         }
 
         let proto_req = req.into_proto(self.config.wrapper.default_harness);
@@ -171,8 +202,8 @@ impl WrapperClient {
         Ok(resp.into())
     }
 
-    /// Creates a handoff via `aa edge` UDS `/v1/handoffs` with direct `aa-server`
-    /// gRPC fallback.
+    /// Creates a handoff via `aia edge` WSS route `"handoffs"` with direct `aa-server`
+    /// gRPC fallback ONLY on transport unavailability.
     pub async fn create_handoff(
         &self,
         mut req: CreateHandoffHttpRequest,
@@ -189,21 +220,15 @@ impl WrapperClient {
         }
         let timeout = Duration::from_millis(self.config.wrapper.request_timeout_ms.max(1_500));
 
-        if self.edge_socket.exists() {
-            match edge_uds_post_json::<_, CreateHandoffHttpResponse>(
-                &self.edge_socket,
-                "/v1/handoffs",
-                &req,
-                timeout,
-            )
+        match self
+            .call_edge::<_, CreateHandoffHttpResponse>("handoffs", &req, timeout)
             .await
-            {
-                Ok(resp) => return Ok(resp),
-                Err(err) if err.is_unavailable() => {
-                    tracing::debug!(error = %err, "aa edge socket unavailable; falling back to direct gRPC");
-                }
-                Err(err) => return Err(err),
+        {
+            Ok(resp) => return Ok(resp),
+            Err(err) if err.is_unavailable() => {
+                tracing::debug!(error = %err, "aia edge WSS unavailable; falling back to direct gRPC");
             }
+            Err(err) => return Err(err),
         }
 
         let proto_req = req.into_proto(self.config.wrapper.default_harness);

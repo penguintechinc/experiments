@@ -1,18 +1,18 @@
-//! Command-line interface definitions for `aa-server`.
+//! Command-line interface definitions for the Agentic Assistant server (`aia server` / `aia serve`).
 
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-/// Top-level CLI entrypoint for the `aa-server` daemon.
+/// Top-level CLI parser for server daemon operations (`aia server`).
 #[derive(Debug, Parser)]
 #[command(
-    name = "aa-server",
+    name = "aia server",
     version,
-    about = "Agentic Assistant server daemon (gRPC, HTTP/WebUI bridge, distiller, migrations)"
+    about = "Agentic Assistant server daemon (gRPC, HTTP/WebUI bridge, embedded WSS edge, distiller, migrations)"
 )]
 pub struct Cli {
-    /// Optional path to `config.toml` overriding default discovery.
+    /// Optional path to `config.toml` or workspace root overriding default discovery.
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
 
@@ -21,10 +21,18 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
-/// Supported `aa-server` subcommands.
-#[derive(Debug, Subcommand)]
+/// Arguments for `aia server` (defaults to `serve` when no subcommand is given).
+#[derive(Debug, Default, Clone, Args)]
+pub struct ServerArgs {
+    /// Server subcommand to execute; defaults to `serve` when omitted.
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+/// Supported server daemon subcommands.
+#[derive(Debug, Clone, Subcommand)]
 pub enum Command {
-    /// Run the Tonic gRPC server, Axum REST/WebSocket/WebUI server, and sidecar worker.
+    /// Run the Tonic gRPC server, Axum REST/WebSocket/WebUI server, embedded WSS edge, and worker.
     Serve(ServeArgs),
     /// Run or inspect database schema migrations explicitly (`up`, `status`, `down`).
     Migrate(MigrateArgs),
@@ -54,9 +62,37 @@ pub struct ServeArgs {
     /// Optional Linux AF_VSOCK port for VM guest/host gRPC transport.
     #[arg(long)]
     pub vsock_port: Option<u32>,
+
+    /// Disable the embedded WSS edge listener (`AA_SERVER_NO_EDGE=1` / `AA_SERVER_DISABLE_EDGE=1`).
+    #[arg(long)]
+    pub no_edge: bool,
+
+    /// Override embedded WSS edge bind address (`IP:PORT`).
+    #[arg(long)]
+    pub edge_bind: Option<String>,
+
+    /// Override embedded edge TLS leaf certificate PEM path.
+    #[arg(long)]
+    pub edge_tls_cert: Option<PathBuf>,
+
+    /// Override embedded edge TLS leaf private key PEM path.
+    #[arg(long)]
+    pub edge_tls_key: Option<PathBuf>,
+
+    /// Override embedded edge CA certificate PEM path.
+    #[arg(long)]
+    pub edge_tls_ca: Option<PathBuf>,
+
+    /// Allow binding the embedded edge listener to a non-loopback address.
+    #[arg(long)]
+    pub edge_allow_non_loopback: bool,
+
+    /// Override embedded edge offline spool JSONL path.
+    #[arg(long)]
+    pub edge_spool: Option<PathBuf>,
 }
 
-/// Action selector for `aa-server migrate`.
+/// Action selector for `aia migrate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum MigrateAction {
     /// Apply all pending database migrations.
