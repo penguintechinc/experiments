@@ -260,6 +260,52 @@ network_policies:
       - path: /usr/local/bin/pip
       - path: /usr/local/bin/pip3
 
+  model_registries:
+    name: model-registries
+    endpoints:
+      - host: huggingface.co
+        port: 443
+        access: read-only
+      - host: "*.huggingface.co"
+        port: 443
+        access: read-only
+      - host: hf.co
+        port: 443
+        access: read-only
+      - host: "*.hf.co"
+        port: 443
+        access: read-only
+    binaries:
+      - path: /usr/local/bin/agy
+      - path: /usr/local/bin/claude
+      - path: /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe
+      - path: /usr/local/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex
+      - path: /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
+      - path: /usr/local/bin/opencode
+      - path: /usr/local/bin/aia
+      - path: /usr/local/bin/aa
+      - path: /usr/local/bin/aa-server
+      - path: /usr/local/bin/agentic-assistant
+      - path: /usr/local/bin/uv
+      - path: /usr/bin/uv
+      - path: /usr/bin/python3
+      - path: /usr/bin/python3.14
+      - path: /usr/bin/pip
+      - path: /usr/bin/pip3
+      - path: /usr/local/bin/pip
+      - path: /usr/local/bin/pip3
+      - path: /usr/bin/curl
+      - path: /usr/bin/git
+      - path: /usr/lib/git-core/git-remote-http
+      - path: /usr/lib/git-core/git-remote-https
+      - path: /usr/libexec/git-core/git-remote-http
+      - path: /usr/libexec/git-core/git-remote-https
+      - path: /usr/bin/node
+      - path: /usr/local/bin/node
+      - path: /usr/bin/ollama
+      - path: /usr/local/bin/ollama
+
   cdn_releases:
     name: cdn-releases
     endpoints:
