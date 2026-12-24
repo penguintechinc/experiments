@@ -286,6 +286,8 @@ pub enum DaemonRequest {
     },
     /// Flushes buffered OpenTelemetry logs, metrics, and spans immediately.
     FlushTelemetry,
+    /// Reloads daemon config (`daemon.toml`) and hot-swaps active sandbox policies.
+    Reload,
     /// Requests graceful shutdown of `gshelld`.
     Shutdown,
 }

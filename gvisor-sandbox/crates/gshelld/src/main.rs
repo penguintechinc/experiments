@@ -22,10 +22,13 @@ use std::process;
 /// Selects either daemon run mode or one-shot `--healthcheck` probing.
 #[derive(Debug, Clone)]
 struct CliOptions {
+    config_path: Option<PathBuf>,
     socket_path: PathBuf,
     state_dir: PathBuf,
     max_age_hours: u64,
     reap_interval_secs: u64,
+    max_age_set: bool,
+    reap_interval_set: bool,
     healthcheck: bool,
 }
 
@@ -39,34 +42,15 @@ fn apply_config_file(
     max_age_set: bool,
     reap_interval_set: bool,
 ) -> Result<(), String> {
-    let contents = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read config file {}: {e}", path.display()))?;
-    for (idx, raw_line) in contents.lines().enumerate() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() || line.starts_with('[') {
-            continue;
+    let (max_age_hours, reap_interval_secs) = daemon::parse_daemon_toml_overrides(path)?;
+    if let Some(v) = max_age_hours {
+        if !max_age_set {
+            opts.max_age_hours = v;
         }
-        let Some((key, val)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let val = val.trim();
-        if key == "max_age_hours" && !max_age_set {
-            opts.max_age_hours = val.parse::<u64>().map_err(|_| {
-                format!(
-                    "invalid max_age_hours in {}:{}: {val}",
-                    path.display(),
-                    idx + 1
-                )
-            })?;
-        } else if key == "reap_interval_secs" && !reap_interval_set {
-            opts.reap_interval_secs = val.parse::<u64>().map_err(|_| {
-                format!(
-                    "invalid reap_interval_secs in {}:{}: {val}",
-                    path.display(),
-                    idx + 1
-                )
-            })?;
+    }
+    if let Some(v) = reap_interval_secs {
+        if !reap_interval_set {
+            opts.reap_interval_secs = v;
         }
     }
     Ok(())
@@ -81,10 +65,13 @@ where
 {
     let raw: Vec<String> = args.into_iter().collect();
     let mut opts = CliOptions {
+        config_path: None,
         socket_path: default_control_socket_path(),
         state_dir: default_state_dir(),
         max_age_hours: 24,
         reap_interval_secs: 900,
+        max_age_set: false,
+        reap_interval_set: false,
         healthcheck: false,
     };
     let mut config_path: Option<PathBuf> = None;
@@ -151,6 +138,9 @@ where
         i += 1;
     }
 
+    opts.max_age_set = max_age_set;
+    opts.reap_interval_set = reap_interval_set;
+    opts.config_path = config_path.clone();
     if let Some(cfg) = config_path {
         apply_config_file(&cfg, &mut opts, max_age_set, reap_interval_set)?;
     }
@@ -225,6 +215,9 @@ fn main() {
         state_dir: opts.state_dir,
         max_age_secs: opts.max_age_hours.saturating_mul(3600),
         reap_interval_secs: opts.reap_interval_secs,
+        config_path: opts.config_path,
+        max_age_cli_override: opts.max_age_set,
+        reap_interval_cli_override: opts.reap_interval_set,
     };
 
     if let Err(err) = daemon::run_daemon(config, telemetry.clone()) {
