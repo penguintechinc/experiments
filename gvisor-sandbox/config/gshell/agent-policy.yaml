@@ -181,6 +181,8 @@ network_policies:
       - path: /usr/bin/gh
       - path: /usr/bin/curl
       - path: /usr/bin/python3
+      - path: /usr/bin/go
+      - path: /usr/local/go/bin/go
 
   package_registries:
     name: package-registries
@@ -313,6 +315,8 @@ network_policies:
         port: 443
       - host: storage.googleapis.com
         port: 443
+      - host: dl.google.com
+        port: 443
       - host: objects.githubusercontent.com
         port: 443
       - host: release-assets.githubusercontent.com
@@ -328,6 +332,8 @@ network_policies:
       - path: /usr/bin/gh
       - path: /usr/bin/curl
       - path: /usr/bin/python3
+      - path: /usr/bin/go
+      - path: /usr/local/go/bin/go
 
   public_docs:
     name: public-docs
@@ -612,6 +618,8 @@ credentials:
       - path: /usr/bin/gh
       - path: /usr/bin/curl
       - path: /usr/bin/python3
+      - path: /usr/bin/go
+      - path: /usr/local/go/bin/go
 
 mcp_servers:
   github:
