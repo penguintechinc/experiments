@@ -95,7 +95,7 @@ make pre-commit
 
 ### Rust Toolchains (rustup, host-proxied mode)
 
-When the agent policy allows `cargo`, every executable `~/.rustup/toolchains/*/bin/cargo` under the bound `~/.rustup` is recorded as a binary alias, so crates.io egress is attributed to rustup's toolchain binary. The guest `RUSTUP_HOME` is set to the bound `~/.rustup` unless policy or the CLI already sets it, or the host has no `RUSTUP_HOME` to pass through. `/root/.rustup` is never aliased.
+When the agent policy allows `cargo`, every executable `~/.rustup/toolchains/*/bin/cargo` under the bound `~/.rustup` is recorded as a binary alias, so crates.io egress is attributed to rustup's toolchain binary. The guest `RUSTUP_HOME` defaults to the bound `~/.rustup`. The default is skipped when policy `env.set` or the CLI already sets `RUSTUP_HOME`, or when it is listed in `pass_through` and is set on the host. `/root/.rustup` is never aliased. Do not mount `~/.rustup` or any parent directory read-write, and do not use `$HOME` as the workdir: a sandbox that can write there could replace the trusted cargo binary. This already applies to `~/.cargo/bin`.
 
 The toolchain must already be installed on the host, because `~/.rustup` is mounted read-only in the guest. Install it with `rustup toolchain install <version>`.
 
