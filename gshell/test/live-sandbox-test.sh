@@ -218,7 +218,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     printf '  rebuild_rootfs:\n'
     printf '    %s rootfs build --manifest %s/tools.yaml --rootfs %s --agents %s --agents-dir %s\n' "$GSHELL_BIN" "$CONFIG_DIR" "$ROOTFS_DIR" "$AGENT" "$AGENTS_DIR"
   fi
-  printf '  checks (17):\n'
+  printf '  checks (18):\n'
   printf '    1. doctor: %s doctor\n' "$GSHELL_BIN"
   printf '    2. userns_home: %s %s -- /bin/sh (verify uid=1000 gid=1000, writable HOME, /workspace)\n' "$GSHELL_BIN" "${RUN_ARGS[*]}"
   printf '    3. bwrap: %s %s -- bwrap --ro-bind / / --dev /dev --proc /proc -- /bin/echo bwrap-ok\n' "$GSHELL_BIN" "${RUN_ARGS[*]}"
@@ -237,6 +237,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   printf '   15. github_mcp_gateway: verify GSHELL_MCP_GATEWAY_LOCAL_ADDR, ~/.claude.json github entry (claude), unknown server rejection, and live MCP probe (WARN if unauthenticated)\n'
   printf '   16. dbus_keyring: verify synthetic /etc/machine-id and private dbus-run-session + gnome-keyring-daemon (WARN if absent on host)\n'
   printf '   17. git_hooks_and_sign: verify read-only .git/hooks mount and host-side git-sign proxy trampoline/forged-payload rejection\n'
+  printf '   18. rustup_crates_io: host-proxied RUSTUP_HOME and host rustup cargo fetch from index.crates.io (skipped without host toolchains or in image mode)\n'
   exit 0
 fi
 
@@ -645,6 +646,31 @@ if out="$(cd "$ROOT" && "$GSHELL_BIN" "${RUN_ARGS[@]}" -- /bin/sh -c "$GIT_HOOKS
   record_pass "git_hooks_and_sign" "$(one_line "$out")"
 else
   record_fail "git_hooks_and_sign" "$(one_line "$out")"
+fi
+
+# 18. Host-proxied rustup cargo reaches crates.io (host mode only; skipped when the host has no rustup toolchain).
+# shellcheck disable=SC2016
+RUSTUP_CRATES_CMD='set -eu; want_home="$1"; cargo_bin="$2"; if [ "${RUSTUP_HOME:-}" != "$want_home" ]; then echo "RUSTUP_HOME=${RUSTUP_HOME:-unset} expected $want_home"; exit 1; fi; [ -x "$cargo_bin" ] || { echo "cargo not executable in sandbox: $cargo_bin"; exit 1; }; dir="/tmp/gshell-rustup-live.$$"; export CARGO_HOME="/tmp/gshell-rustup-live-cargo.$$"; rm -rf "$dir" "$CARGO_HOME"; mkdir -p "$dir/src"; printf "%s\n" "[package]" "name = \"rustup-probe\"" "version = \"0.0.0\"" "edition = \"2021\"" "" "[dependencies]" "itoa = \"=1.0.11\"" > "$dir/Cargo.toml"; : > "$dir/src/lib.rs"; set +e; out="$(cd "$dir" && timeout 60 "$cargo_bin" fetch 2>&1)"; rc=$?; set -e; printf "%s\n" "$out" | tail -20; rm -rf "$dir" "$CARGO_HOME"; if [ "$rc" -eq 124 ]; then echo "RUSTUP_LIVE=timeout"; exit 1; fi; if [ "$rc" -ne 0 ]; then echo "RUSTUP_LIVE=fail rc=$rc"; exit 1; fi; echo "RUSTUP_LIVE=ok"'
+RUSTUP_HOST_HOME="${HOME}/.rustup"
+RUSTUP_HOST_CARGO=""
+if [ "$EFFECTIVE_ROOTFS_MODE" != "host" ]; then
+  record_warn "rustup_crates_io" "skipped in '${EFFECTIVE_ROOTFS_MODE}' rootfs mode (host-proxied rustup applies to host mode only)"
+else
+  for tc in "${RUSTUP_HOST_HOME}/toolchains"/*/; do
+    if [ -x "${tc}bin/cargo" ]; then
+      RUSTUP_HOST_CARGO="${tc}bin/cargo"
+      break
+    fi
+  done
+  if [ -z "$RUSTUP_HOST_CARGO" ]; then
+    record_warn "rustup_crates_io" "skipped: no executable toolchains/*/bin/cargo under ${RUSTUP_HOST_HOME} on the host"
+  elif out="$("$GSHELL_BIN" "${RUN_ARGS[@]}" -- /bin/sh -c "$RUSTUP_CRATES_CMD" _ "$RUSTUP_HOST_HOME" "$RUSTUP_HOST_CARGO" 2>&1)"; then
+    record_pass "rustup_crates_io" "cargo=${RUSTUP_HOST_CARGO} $(one_line "$out")"
+  elif printf '%s\n' "$out" | grep -qiE '403|binary_not_allowed|forbidden'; then
+    record_fail "rustup_crates_io" "cargo=${RUSTUP_HOST_CARGO} blocked by egress (403/binary_not_allowed): $(one_line "$out")"
+  else
+    record_fail "rustup_crates_io" "cargo=${RUSTUP_HOST_CARGO} $(one_line "$out")"
+  fi
 fi
 
 printf 'live-sandbox-test: examined=%d passed=%d failed=%d warned=%d\n' "$EXAMINED" "$PASSED" "$FAILED" "$WARNED"
