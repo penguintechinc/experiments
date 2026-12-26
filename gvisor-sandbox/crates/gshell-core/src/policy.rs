@@ -5,7 +5,7 @@
 
 use crate::agent::AgentKind;
 use crate::yaml::{parse_yaml, to_yaml};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -366,6 +366,98 @@ impl Default for McpAuthConfig {
     }
 }
 
+/// Optional per-MCP isolation tier enforced by `gshelld` when spawning an MCP server.
+///
+/// Defaults to [`Self::Host`] (Option 1 — unsandboxed host capability broker).
+/// Option 2 ([`Self::Os`]) applies OS-native process confinement (Linux Landlock
+/// or macOS Seatbelt). `gvisor` is intentionally unsupported for MCP servers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum McpIsolationMode {
+    /// Option 1: run directly on the host with scrubbed environment allowlist (default).
+    #[default]
+    Host,
+    /// Option 2: confine the process via OS-native Landlock (Linux/WSL2) or Seatbelt (macOS).
+    Os,
+}
+
+impl McpIsolationMode {
+    /// Returns the canonical lowercase string (`"host"` or `"os"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Os => "os",
+        }
+    }
+
+    /// Parses `"host"` or `"os"`, rejecting unsupported modes including `"gvisor"`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "host" => Ok(Self::Host),
+            "os" => Ok(Self::Os),
+            other => Err(format!(
+                "invalid MCP isolation mode '{other}' (expected 'host' or 'os'; gVisor is not supported for MCP servers)"
+            )),
+        }
+    }
+}
+
+impl Serialize for McpIsolationMode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for McpIsolationMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Optional OS-native confinement settings for a single [`McpServerRule`].
+///
+/// When omitted from policy or plugin manifests, `mode` defaults to
+/// [`McpIsolationMode::Host`] so MCP servers remain fully host-accessible.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpIsolationConfig {
+    /// Isolation tier (`"host"` default or `"os"`).
+    #[serde(default)]
+    pub mode: McpIsolationMode,
+    /// Enforcement posture when OS confinement is unavailable (`"best_effort"` or `"hard_requirement"`).
+    #[serde(default = "default_mcp_isolation_compatibility")]
+    pub compatibility: String,
+    /// Additional host paths permitted read-only under `mode: os`.
+    #[serde(default)]
+    pub fs_ro: Vec<String>,
+    /// Additional host paths permitted read-write under `mode: os`.
+    #[serde(default)]
+    pub fs_rw: Vec<String>,
+    /// Permits loopback socket connections when `allow_network` is `false` (default `true`).
+    #[serde(default = "default_true")]
+    pub allow_loopback: bool,
+    /// Permits non-loopback outbound network access under `mode: os` (default `false`).
+    #[serde(default)]
+    pub allow_network: bool,
+    /// Optional TCP connect port allowlist (`1..=65535`) enforced via Landlock ABI v4+ / Seatbelt.
+    #[serde(default)]
+    pub allow_tcp_ports: Vec<u16>,
+}
+
+impl Default for McpIsolationConfig {
+    /// Defaults to unsandboxed Option 1 (`mode: Host`, `compatibility: "best_effort"`).
+    fn default() -> Self {
+        Self {
+            mode: McpIsolationMode::Host,
+            compatibility: default_mcp_isolation_compatibility(),
+            fs_ro: Vec::new(),
+            fs_rw: Vec::new(),
+            allow_loopback: true,
+            allow_network: false,
+            allow_tcp_ports: Vec::new(),
+        }
+    }
+}
+
 /// Declarative host-bridged MCP server entry exposed over `ChannelPurpose::McpGateway`.
 ///
 /// Supports remote hosted HTTP MCPs (`https://...`), local host HTTP MCPs
@@ -404,6 +496,15 @@ pub struct McpServerRule {
     /// Host environment variables forwarded into a host `stdio` MCP child process.
     #[serde(default)]
     pub env_pass_through: Vec<String>,
+    /// Optional per-MCP isolation configuration (defaults to unsandboxed `host`).
+    #[serde(default)]
+    pub isolation: McpIsolationConfig,
+    /// Optional inline JSON-RPC allowlist globs restricting exposed/callable MCP tools.
+    #[serde(default)]
+    pub allow_tools: Vec<String>,
+    /// Optional inline JSON-RPC denylist globs taking precedence over `allow_tools`.
+    #[serde(default)]
+    pub deny_tools: Vec<String>,
 }
 
 /// Outcome of evaluating a proxy `CONNECT` target against a [`PolicyManifest`].
@@ -472,6 +573,144 @@ fn default_mcp_auth_mode() -> String {
     "none".to_string()
 }
 
+/// Returns default MCP OS isolation compatibility mode (`"best_effort"`).
+fn default_mcp_isolation_compatibility() -> String {
+    "best_effort".to_string()
+}
+
+/// Forbidden home-relative directory/file chains rejected in `isolation.fs_ro`/`fs_rw`.
+pub const FORBIDDEN_MCP_HOME_PREFIXES: &[&[&str]] = &[
+    &[".ssh"],
+    &[".gnupg"],
+    &[".aws"],
+    &[".kube"],
+    &[".config", "gshell"],
+    &[".local", "share", "keyrings"],
+    &[".netrc"],
+    &[".git-credentials"],
+    &[".docker", "config.json"],
+];
+
+/// Validates a host path declared under `mcp_servers.<name>.isolation.fs_ro`/`fs_rw`.
+///
+/// Rejects broad root/home paths, credential/key stores and any ancestor covering
+/// them, and Windows DrvFS DPAPI/Credential Manager directories and their ancestors.
+pub fn validate_mcp_isolation_path(raw: &str, ctx: &str) -> Result<(), String> {
+    if !is_normalized_mcp_command_path(raw) {
+        return Err(format!(
+            "{ctx} '{raw}' must be a normalized absolute or ~/ path without '..'"
+        ));
+    }
+    if matches!(raw, "/" | "~" | "~/" | "/home" | "/Users" | "/root")
+        || raw == "/etc/shadow"
+        || raw.starts_with("/etc/shadow/")
+        || raw == "/etc/gshadow"
+        || raw.starts_with("/etc/gshadow/")
+    {
+        return Err(format!(
+            "{ctx} '{raw}' is too broad or sensitive for MCP OS isolation"
+        ));
+    }
+
+    let home_rel_segs: Option<Vec<&str>> = if let Some(rest) = raw.strip_prefix("~/") {
+        Some(rest.split('/').filter(|s| !s.is_empty()).collect())
+    } else if let Some(home) = resolve_host_home_dir() {
+        let home_s = home.to_string_lossy();
+        let home_trimmed = home_s.trim_end_matches('/');
+        if !home_trimmed.is_empty() {
+            if raw == home_trimmed {
+                return Err(format!(
+                    "{ctx} '{raw}' must not expose the entire home directory"
+                ));
+            }
+            raw.strip_prefix(home_trimmed)
+                .and_then(|tail| tail.strip_prefix('/'))
+                .map(|rel| rel.split('/').filter(|s| !s.is_empty()).collect())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(segs) = home_rel_segs {
+        if segs.is_empty() {
+            return Err(format!(
+                "{ctx} '{raw}' must not expose the entire home directory"
+            ));
+        }
+        for forbidden in FORBIDDEN_MCP_HOME_PREFIXES {
+            if segs.starts_with(forbidden) || forbidden.starts_with(segs.as_slice()) {
+                return Err(format!(
+                    "{ctx} '{raw}' covers sensitive path '~/{}'",
+                    forbidden.join("/")
+                ));
+            }
+        }
+    }
+
+    let lower_segs: Vec<String> = raw
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    if lower_segs.len() >= 2
+        && lower_segs[0] == "mnt"
+        && lower_segs[1].len() == 1
+        && lower_segs[1].as_bytes()[0].is_ascii_alphabetic()
+    {
+        let is_drvfs_blocked = match lower_segs.len() {
+            2 => true,
+            3 => lower_segs[2] == "users",
+            4 => lower_segs[2] == "users",
+            5 => lower_segs[2] == "users" && lower_segs[4] == "appdata",
+            6 => {
+                lower_segs[2] == "users"
+                    && lower_segs[4] == "appdata"
+                    && matches!(lower_segs[5].as_str(), "roaming" | "local")
+            }
+            7 => {
+                lower_segs[2] == "users"
+                    && lower_segs[4] == "appdata"
+                    && matches!(lower_segs[5].as_str(), "roaming" | "local")
+                    && lower_segs[6] == "microsoft"
+            }
+            _ => {
+                lower_segs[2] == "users"
+                    && lower_segs[4] == "appdata"
+                    && matches!(lower_segs[5].as_str(), "roaming" | "local")
+                    && lower_segs[6] == "microsoft"
+                    && matches!(lower_segs[7].as_str(), "protect" | "credentials" | "crypto")
+            }
+        };
+        if is_drvfs_blocked {
+            return Err(format!(
+                "{ctx} '{raw}' covers a protected Windows DrvFS credential path"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates an MCP inline tool filter glob pattern (`1..=128` chars of `[A-Za-z0-9._:*?-]`).
+pub fn validate_mcp_tool_glob(pattern: &str, ctx: &str) -> Result<(), String> {
+    if pattern.is_empty() || pattern.len() > 128 {
+        return Err(format!(
+            "{ctx} '{pattern}' must be between 1 and 128 characters"
+        ));
+    }
+    if !pattern
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'*' | b'?' | b'-'))
+    {
+        return Err(format!(
+            "{ctx} '{pattern}' contains invalid characters (expected [A-Za-z0-9._:*?-])"
+        ));
+    }
+    Ok(())
+}
+
 /// Validates a declarative MCP server identifier (`[A-Za-z0-9._-]{1,64}`, not `.`/`..`).
 pub fn is_valid_mcp_server_name(name: &str) -> bool {
     !name.is_empty()
@@ -494,6 +733,58 @@ pub fn is_normalized_absolute_path(path: &str) -> bool {
         return false;
     }
     path.split('/').all(|seg| seg != ".." && seg != ".")
+}
+
+/// Validates a `stdio` MCP command path (normalized absolute path or normalized `~/...` path).
+pub fn is_normalized_mcp_command_path(path: &str) -> bool {
+    if path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    if is_normalized_absolute_path(path) {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        if rest.is_empty() {
+            return false;
+        }
+        return is_normalized_absolute_path(&format!("/{rest}"));
+    }
+    false
+}
+
+/// Resolves the host user's home directory from `$HOME`, falling back to `getpwuid` on Unix.
+pub fn resolve_host_home_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CStr;
+        let euid = unsafe { libc::geteuid() };
+        let pw = unsafe { libc::getpwuid(euid) };
+        if !pw.is_null() {
+            let dir_ptr = unsafe { (*pw).pw_dir };
+            if !dir_ptr.is_null() {
+                let cstr = unsafe { CStr::from_ptr(dir_ptr) };
+                if let Ok(s) = cstr.to_str() {
+                    if !s.is_empty() {
+                        return Some(PathBuf::from(s));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Expands a leading `~/` prefix in an MCP `command` or `arg` using `home` (or host home).
+pub fn expand_mcp_tilde_path(raw: &str, home: Option<&Path>) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(h) = home.map(Path::to_path_buf).or_else(resolve_host_home_dir) {
+            return h.join(rest);
+        }
+    }
+    PathBuf::from(raw)
 }
 
 /// Validates a credential vault provider identifier (`[A-Za-z0-9_-]+`).
@@ -691,7 +982,7 @@ fn canonicalize_usr_merge(path: &str) -> String {
 }
 
 /// Filters binary allowlist entries to exclude other agents and add staged paths.
-fn filter_binaries_for_agent(bins: &[BinaryRule], agent: AgentKind) -> Vec<BinaryRule> {
+fn filter_binaries_for_agent(bins: &[BinaryRule], agent: &AgentKind) -> Vec<BinaryRule> {
     if bins.is_empty() {
         return Vec::new();
     }
@@ -705,7 +996,7 @@ fn filter_binaries_for_agent(bins: &[BinaryRule], agent: AgentKind) -> Vec<Binar
                     out.push(b.clone());
                 }
             }
-            Some(owner) if owner == agent => {
+            Some(owner) if owner == *agent => {
                 saw_agent = true;
                 if seen.insert(b.path.clone()) {
                     out.push(b.clone());
@@ -716,9 +1007,8 @@ fn filter_binaries_for_agent(bins: &[BinaryRule], agent: AgentKind) -> Vec<Binar
     }
     if saw_agent {
         for staged in agent.staged_binary_paths() {
-            let s = (*staged).to_string();
-            if seen.insert(s.clone()) {
-                out.push(BinaryRule { path: s });
+            if seen.insert(staged.clone()) {
+                out.push(BinaryRule { path: staged });
             }
         }
     }
@@ -1059,9 +1349,9 @@ impl PolicyManifest {
                     }
                     match rule.command {
                         Some(ref cmd) => {
-                            if !is_normalized_absolute_path(cmd) {
+                            if !is_normalized_mcp_command_path(cmd) {
                                 errors.push(format!(
-                                    "mcp_servers.{name}.command '{cmd}' must be a normalized absolute path without '..'"
+                                    "mcp_servers.{name}.command '{cmd}' must be a normalized absolute or ~/ path without '..'"
                                 ));
                             }
                         }
@@ -1169,6 +1459,53 @@ impl PolicyManifest {
                     errors.push(format!("mcp_servers.{name}.agents[{idx}]: {err}"));
                 }
             }
+
+            if !matches!(
+                rule.isolation.compatibility.as_str(),
+                "best_effort" | "hard_requirement"
+            ) {
+                errors.push(format!(
+                    "mcp_servers.{name}.isolation.compatibility '{}' is invalid (expected 'best_effort' or 'hard_requirement')",
+                    rule.isolation.compatibility
+                ));
+            }
+            for (idx, p) in rule.isolation.fs_ro.iter().enumerate() {
+                if let Err(err) = validate_mcp_isolation_path(
+                    p,
+                    &format!("mcp_servers.{name}.isolation.fs_ro[{idx}]"),
+                ) {
+                    errors.push(err);
+                }
+            }
+            for (idx, p) in rule.isolation.fs_rw.iter().enumerate() {
+                if let Err(err) = validate_mcp_isolation_path(
+                    p,
+                    &format!("mcp_servers.{name}.isolation.fs_rw[{idx}]"),
+                ) {
+                    errors.push(err);
+                }
+            }
+            for (idx, &port) in rule.isolation.allow_tcp_ports.iter().enumerate() {
+                if port == 0 {
+                    errors.push(format!(
+                        "mcp_servers.{name}.isolation.allow_tcp_ports[{idx}] must be 1..=65535"
+                    ));
+                }
+            }
+            for (idx, pat) in rule.allow_tools.iter().enumerate() {
+                if let Err(err) =
+                    validate_mcp_tool_glob(pat, &format!("mcp_servers.{name}.allow_tools[{idx}]"))
+                {
+                    errors.push(err);
+                }
+            }
+            for (idx, pat) in rule.deny_tools.iter().enumerate() {
+                if let Err(err) =
+                    validate_mcp_tool_glob(pat, &format!("mcp_servers.{name}.deny_tools[{idx}]"))
+                {
+                    errors.push(err);
+                }
+            }
         }
 
         if errors.is_empty() {
@@ -1197,7 +1534,7 @@ impl PolicyManifest {
                     .endpoints
                     .retain(|ep| agent.allows_model_provider_host(&ep.host));
             }
-            filtered.binaries = filter_binaries_for_agent(&rule.binaries, agent);
+            filtered.binaries = filter_binaries_for_agent(&rule.binaries, &agent);
             net_rules.insert(key.clone(), filtered);
         }
         scoped.network_policies = net_rules;
@@ -1208,7 +1545,7 @@ impl PolicyManifest {
                 continue;
             }
             let mut filtered = rule.clone();
-            filtered.binaries = filter_binaries_for_agent(&rule.binaries, agent);
+            filtered.binaries = filter_binaries_for_agent(&rule.binaries, &agent);
             cred_rules.insert(provider.clone(), filtered);
         }
         scoped.credentials = cred_rules;
@@ -1219,7 +1556,7 @@ impl PolicyManifest {
                 || rule
                     .agents
                     .iter()
-                    .any(|a| AgentKind::parse(a).ok() == Some(agent));
+                    .any(|a| AgentKind::parse(a).ok().as_ref() == Some(&agent));
             if allowed {
                 mcp_rules.insert(name.clone(), rule.clone());
             }
@@ -1265,9 +1602,9 @@ impl PolicyManifest {
         ];
         let mut filtered: BTreeMap<&str, Vec<String>> = BTreeMap::new();
         for (basename, paths) in aliases {
-            if let Some(active) = active_agent {
+            if let Some(ref active) = active_agent {
                 if let Ok(other) = AgentKind::parse(basename) {
-                    if other != active {
+                    if &other != active {
                         continue;
                     }
                 }
@@ -2231,7 +2568,40 @@ mcp_servers:
         assert!(errs.iter().any(|e| e.contains("https://")));
         assert!(errs.iter().any(|e| e.contains("Authorization")));
         assert!(errs.iter().any(|e| e.contains("secret_key is required")));
-        assert!(errs.iter().any(|e| e.contains("normalized absolute path")));
+        assert!(errs
+            .iter()
+            .any(|e| e.contains("normalized absolute or ~/ path")));
+
+        // Verify normalized ~/... command paths are accepted and traversal/bare ~ rejected.
+        assert!(is_normalized_mcp_command_path(
+            "~/.claude/mcp/phone-a-friend/.venv/bin/python3"
+        ));
+        assert!(is_normalized_mcp_command_path("/usr/local/bin/mcp"));
+        for bad_cmd in [
+            "~",
+            "~/",
+            "~/../escape",
+            "~/a/../b",
+            "~/a/",
+            "~/a//b",
+            "bin/relative",
+        ] {
+            assert!(
+                !is_normalized_mcp_command_path(bad_cmd),
+                "expected rejection for {bad_cmd}"
+            );
+        }
+        assert_eq!(
+            expand_mcp_tilde_path(
+                "~/.claude/mcp/paf/mcp-server.py",
+                Some(Path::new("/home/alice"))
+            ),
+            PathBuf::from("/home/alice/.claude/mcp/paf/mcp-server.py")
+        );
+        assert_eq!(
+            expand_mcp_tilde_path("/usr/bin/python3", Some(Path::new("/home/alice"))),
+            PathBuf::from("/usr/bin/python3")
+        );
 
         let repo_path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/gshell/agent-policy.yaml");
@@ -2258,5 +2628,125 @@ mcp_servers:
                 )
                 .allowed
         );
+    }
+
+    #[test]
+    fn test_mcp_isolation_mode_paths_and_tool_globs() {
+        assert_eq!(McpIsolationMode::parse("host"), Ok(McpIsolationMode::Host));
+        assert_eq!(McpIsolationMode::parse("os"), Ok(McpIsolationMode::Os));
+        assert!(McpIsolationMode::parse("gvisor")
+            .expect_err("must reject gvisor")
+            .contains("gVisor is not supported"));
+
+        for good in [
+            "~/.claude/mcp/ollama",
+            "~/.config/my-mcp",
+            "~/.local/share/coderag",
+            "~/code",
+            "~/Downloads/gemini-output",
+            "/opt/mcp/data",
+            "/mnt/c/Users/Alice/code",
+            "/mnt/c/Users/Alice/AppData/Local/MyMcp",
+        ] {
+            assert!(
+                validate_mcp_isolation_path(good, "test").is_ok(),
+                "expected allowed path: {good}"
+            );
+        }
+        for bad in [
+            "/",
+            "~",
+            "~/",
+            "/home",
+            "/Users",
+            "/root",
+            "/etc/shadow",
+            "~/.ssh",
+            "~/.ssh/id_ed25519",
+            "~/.config",
+            "~/.config/gshell",
+            "~/.local",
+            "~/.local/share",
+            "~/.local/share/keyrings",
+            "~/.docker",
+            "~/.docker/config.json",
+            "~/../escape",
+            "/mnt/c",
+            "/mnt/c/Users",
+            "/mnt/c/Users/Alice",
+            "/mnt/c/Users/Alice/AppData",
+            "/mnt/c/Users/Alice/AppData/Roaming",
+            "/mnt/c/Users/Alice/AppData/Local/Microsoft",
+            "/mnt/c/Users/Alice/AppData/Roaming/Microsoft/Protect",
+            "/mnt/c/Users/Alice/AppData/Local/Microsoft/Credentials",
+            "/mnt/c/Users/Alice/AppData/Roaming/Microsoft/Crypto",
+        ] {
+            assert!(
+                validate_mcp_isolation_path(bad, "test").is_err(),
+                "expected rejected path: {bad}"
+            );
+        }
+
+        assert!(validate_mcp_tool_glob("ollama_*", "test").is_ok());
+        assert!(validate_mcp_tool_glob("ns:read_item-1?", "test").is_ok());
+        assert!(validate_mcp_tool_glob("", "test").is_err());
+        assert!(validate_mcp_tool_glob("bad tool", "test").is_err());
+        assert!(validate_mcp_tool_glob(&"a".repeat(129), "test").is_err());
+
+        let yaml = r#"
+version: 1
+mcp_servers:
+  bad_iso:
+    transport: stdio
+    command: /usr/bin/python3
+    isolation:
+      mode: gvisor
+"#;
+        assert!(PolicyManifest::from_yaml_str(yaml)
+            .expect_err("must reject gvisor mode")
+            .contains("gVisor is not supported"));
+
+        let yaml_bad_compat = r#"
+version: 1
+mcp_servers:
+  srv:
+    transport: stdio
+    command: /usr/bin/python3
+    isolation:
+      mode: os
+      compatibility: disabled
+      fs_ro:
+        - ~/.config
+      allow_tcp_ports: [0]
+    allow_tools: ["bad space"]
+"#;
+        let errs = PolicyManifest::from_yaml_str(yaml_bad_compat)
+            .expect("parses before validate")
+            .validate()
+            .expect_err("must fail validate");
+        assert!(errs.iter().any(|e| e.contains("compatibility")));
+        assert!(errs.iter().any(|e| e.contains("fs_ro[0]")));
+        assert!(errs.iter().any(|e| e.contains("allow_tcp_ports[0]")));
+        assert!(errs.iter().any(|e| e.contains("allow_tools[0]")));
+
+        let yaml_omitted = r#"
+version: 1
+mcp_servers:
+  plain:
+    transport: stdio
+    command: /usr/bin/python3
+"#;
+        let parsed = PolicyManifest::from_yaml_str(yaml_omitted).expect("parse omitted");
+        assert_eq!(
+            parsed.mcp_servers["plain"].isolation.mode,
+            McpIsolationMode::Host
+        );
+        assert_eq!(
+            parsed.mcp_servers["plain"].isolation.compatibility,
+            "best_effort"
+        );
+        assert!(parsed.mcp_servers["plain"].isolation.allow_loopback);
+        assert!(!parsed.mcp_servers["plain"].isolation.allow_network);
+        assert!(parsed.validate().is_ok());
     }
 }

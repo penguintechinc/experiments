@@ -64,16 +64,22 @@ pub struct LandlockPathRule {
     pub read_only: bool,
 }
 
-/// Cross-platform summary of the host-side Landlock ruleset applied around `runsc`.
+/// Cross-platform summary of the host-side Landlock ruleset applied around `runsc` or an MCP server.
 ///
 /// Embedded inside `LinuxRunscPlan` so `--dry-run` inspects the exact host path
 /// allowlist on both Linux and macOS.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LandlockPlan {
-    /// Enforcement posture for this sandbox launch.
+    /// Enforcement posture for this sandbox or MCP server launch.
     pub mode: LandlockMode,
-    /// Deduplicated, sorted host path rules granted to `runsc`.
+    /// Deduplicated, sorted host path rules granted to the confined process.
     pub rules: Vec<LandlockPathRule>,
+    /// Optional Landlock ABI v4+ TCP `connect(2)` port allowlist.
+    ///
+    /// `None` leaves TCP unrestricted; `Some(vec![])` denies all TCP connect/bind;
+    /// `Some(ports)` restricts TCP connect strictly to `ports`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_tcp_connect_ports: Option<Vec<u16>>,
 }
 
 /// Inserts a path rule where read-write (`false`) overrides read-only (`true`).
@@ -154,7 +160,11 @@ impl LandlockPlan {
             .map(|(path, read_only)| LandlockPathRule { path, read_only })
             .collect();
 
-        Self { mode, rules }
+        Self {
+            mode,
+            rules,
+            net_tcp_connect_ports: None,
+        }
     }
 }
 
@@ -238,6 +248,7 @@ mod linux_impl {
 
     const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1 << 0;
     const LANDLOCK_RULE_PATH_BENEATH: libc::c_uint = 1;
+    const LANDLOCK_RULE_NET_PORT: libc::c_uint = 2;
 
     const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
     const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
@@ -246,6 +257,9 @@ mod linux_impl {
     const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
     const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
 
+    const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
+    const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
+
     const ABI_V1_FS_MASK: u64 = 0x1FFF;
 
     #[repr(C)]
@@ -253,10 +267,22 @@ mod linux_impl {
         handled_access_fs: u64,
     }
 
+    #[repr(C)]
+    struct LandlockRulesetAttrNet {
+        handled_access_fs: u64,
+        handled_access_net: u64,
+    }
+
     #[repr(C, packed)]
     struct LandlockPathBeneathAttr {
         allowed_access: u64,
         parent_fd: i32,
+    }
+
+    #[repr(C)]
+    struct LandlockNetPortAttr {
+        allowed_access: u64,
+        port: u64,
     }
 
     /// Computes the handled filesystem access mask for the detected Landlock ABI.
@@ -346,16 +372,47 @@ mod linux_impl {
             },
         };
 
-        let attr = LandlockRulesetAttr {
-            handled_access_fs: handled_access_fs(abi),
+        let enforce_net_ports = match plan.net_tcp_connect_ports.as_ref() {
+            Some(ports) if abi >= 4 => Some(ports),
+            Some(_) => {
+                tracing::warn!(
+                    abi,
+                    "kernel Landlock ABI < 4; enforcing filesystem rules without TCP port filtering"
+                );
+                None
+            }
+            None => None,
         };
-        let raw_fd = unsafe {
-            libc::syscall(
-                libc::SYS_landlock_create_ruleset,
-                (&attr as *const LandlockRulesetAttr).cast::<libc::c_void>(),
-                size_of::<LandlockRulesetAttr>(),
-                0 as libc::c_uint,
-            )
+        let raw_fd = if let Some(ports) = enforce_net_ports {
+            let handled_access_net = if ports.is_empty() {
+                LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP
+            } else {
+                LANDLOCK_ACCESS_NET_CONNECT_TCP
+            };
+            let attr = LandlockRulesetAttrNet {
+                handled_access_fs: handled_access_fs(abi),
+                handled_access_net,
+            };
+            unsafe {
+                libc::syscall(
+                    libc::SYS_landlock_create_ruleset,
+                    (&attr as *const LandlockRulesetAttrNet).cast::<libc::c_void>(),
+                    size_of::<LandlockRulesetAttrNet>(),
+                    0 as libc::c_uint,
+                )
+            }
+        } else {
+            let attr = LandlockRulesetAttr {
+                handled_access_fs: handled_access_fs(abi),
+            };
+            unsafe {
+                libc::syscall(
+                    libc::SYS_landlock_create_ruleset,
+                    (&attr as *const LandlockRulesetAttr).cast::<libc::c_void>(),
+                    size_of::<LandlockRulesetAttr>(),
+                    0 as libc::c_uint,
+                )
+            }
         };
         if raw_fd < 0 {
             let err = std::io::Error::last_os_error();
@@ -444,7 +501,42 @@ mod linux_impl {
             rules_applied += 1;
         }
 
-        tracing::info!(abi, rules_applied, "prepared Linux host Landlock ruleset");
+        let mut net_rules_applied = 0usize;
+        if let Some(ports) = enforce_net_ports {
+            let mut dedup_ports = ports.clone();
+            dedup_ports.sort_unstable();
+            dedup_ports.dedup();
+            for port in dedup_ports {
+                if port == 0 {
+                    continue;
+                }
+                let net_attr = LandlockNetPortAttr {
+                    allowed_access: LANDLOCK_ACCESS_NET_CONNECT_TCP,
+                    port: u64::from(port),
+                };
+                let add_rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_landlock_add_rule,
+                        ruleset.fd,
+                        LANDLOCK_RULE_NET_PORT,
+                        (&net_attr as *const LandlockNetPortAttr).cast::<libc::c_void>(),
+                        0 as libc::c_uint,
+                    )
+                };
+                if add_rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    return Err(format!("landlock_add_rule (net port {port}) failed: {err}"));
+                }
+                net_rules_applied += 1;
+            }
+        }
+
+        tracing::info!(
+            abi,
+            rules_applied,
+            net_rules_applied,
+            "prepared Linux host Landlock ruleset"
+        );
         Ok(PreparedLandlock::Ready(ruleset))
     }
 
@@ -632,6 +724,7 @@ mod tests {
         let disabled = LandlockPlan {
             mode: LandlockMode::Disabled,
             rules: Vec::new(),
+            net_tcp_connect_ports: None,
         };
         assert!(matches!(
             prepare_landlock_for_linux_runsc(&disabled).expect("disabled"),
@@ -641,6 +734,7 @@ mod tests {
         let best_effort = LandlockPlan {
             mode: LandlockMode::BestEffort,
             rules: Vec::new(),
+            net_tcp_connect_ports: None,
         };
         assert!(matches!(
             prepare_landlock_for_linux_runsc(&best_effort).expect("best_effort"),
@@ -650,6 +744,7 @@ mod tests {
         let hard = LandlockPlan {
             mode: LandlockMode::HardRequirement,
             rules: Vec::new(),
+            net_tcp_connect_ports: None,
         };
         let err =
             prepare_landlock_for_linux_runsc(&hard).expect_err("hard_requirement must fail closed");
@@ -684,6 +779,7 @@ mod tests {
             let best_effort = LandlockPlan {
                 mode: LandlockMode::BestEffort,
                 rules: Vec::new(),
+                net_tcp_connect_ports: None,
             };
             assert!(matches!(
                 prepare_landlock_ruleset(&best_effort).expect("best effort"),
@@ -692,6 +788,7 @@ mod tests {
             let hard = LandlockPlan {
                 mode: LandlockMode::HardRequirement,
                 rules: Vec::new(),
+                net_tcp_connect_ports: None,
             };
             assert!(prepare_landlock_ruleset(&hard).is_err());
             let _ = fs::remove_dir_all(&base);
@@ -700,6 +797,7 @@ mod tests {
 
         let plan = LandlockPlan {
             mode: LandlockMode::HardRequirement,
+            net_tcp_connect_ports: None,
             rules: vec![
                 LandlockPathRule {
                     path: PathBuf::from("/usr"),
@@ -880,6 +978,7 @@ mod tests {
 
         let plan = LandlockPlan {
             mode: LandlockMode::HardRequirement,
+            net_tcp_connect_ports: None,
             rules: vec![
                 LandlockPathRule {
                     path: PathBuf::from("/usr"),

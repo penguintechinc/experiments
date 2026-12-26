@@ -167,6 +167,24 @@ jobs:
           dpkg-deb --contents "$deb_file"
           ls -la dist
 
+      - name: Build multi-arch plugin bundles (linux/amd64, linux/arm64, windows/amd64, windows/arm64, macos/arm64)
+        if: matrix.arch == 'amd64'
+        run: |
+          set -euo pipefail
+          target_dir="$(cargo metadata --format-version=1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          GSHELL_BUILTIN_MARKETPLACE_DIR="$PWD" \
+            "${target_dir}/release/gshell" plugin build --all \
+            --out-dir dist-plugins \
+            --targets linux/amd64,linux/arm64,windows/amd64,windows/arm64,macos/arm64
+          ls -la dist-plugins
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: matrix.arch == 'amd64'
+        with:
+          name: gshell-plugin-bundles
+          path: gvisor-sandbox/dist-plugins/*
+          if-no-files-found: error
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: gshell-linux-${{ matrix.arch }}

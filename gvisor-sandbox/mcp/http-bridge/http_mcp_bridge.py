@@ -575,24 +575,88 @@ def _apply_github_env_overrides(server_name: str, spec: dict[str, Any]) -> dict[
     return out
 
 
+def _resolve_host_home() -> Path:
+    raw = os.environ.get("HOME", "").strip()
+    if raw:
+        return Path(raw)
+    try:
+        import pwd
+
+        pw_dir = pwd.getpwuid(os.geteuid()).pw_dir
+        if pw_dir:
+            return Path(pw_dir)
+    except (ImportError, KeyError, AttributeError):
+        pass
+    return Path.home()
+
+
+def _expand_mcp_tilde(raw: str) -> str:
+    if raw.startswith("~/"):
+        return str(_resolve_host_home() / raw[2:])
+    return raw
+
+
+def _org_config_dir() -> Path:
+    explicit = os.environ.get("GSHELL_ORG_CONFIG_DIR", "").strip()
+    if explicit:
+        return Path(explicit)
+    return Path("/etc/gshell")
+
+
+def _collect_policy_files() -> list[Path]:
+    cfg = _config_dir()
+    org = _org_config_dir()
+    files: list[Path] = []
+    base = cfg / "agent-policy.yaml"
+    if base.is_file():
+        files.append(base)
+    org_base = org / "agent-policy.yaml"
+    if org_base.is_file():
+        files.append(org_base)
+    for drop_dir in (org / "policy.d", cfg / "policy.d"):
+        if drop_dir.is_dir():
+            for child in sorted(drop_dir.iterdir(), key=lambda p: p.name):
+                if child.is_file() and child.suffix in {".yaml", ".yml"}:
+                    files.append(child)
+    local = cfg / "agent-policy.local.yaml"
+    if local.is_file():
+        files.append(local)
+    return files
+
+
 def _load_spec_from_policy(server_name: str) -> dict[str, Any] | None:
-    policy_path = _config_dir() / "agent-policy.yaml"
-    if not policy_path.is_file():
+    policy_files = _collect_policy_files()
+    if not policy_files:
         return None
     try:
         import yaml  # type: ignore[import-untyped]
     except ImportError:
         return None
-    try:
-        doc = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
-        return None
-    if not isinstance(doc, dict):
-        return None
-    servers = doc.get("mcp_servers")
-    if isinstance(servers, dict) and isinstance(servers.get(server_name), dict):
-        return dict(servers[server_name])
-    return None
+    merged: dict[str, Any] | None = None
+    for path in policy_files:
+        try:
+            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        servers = doc.get("mcp_servers")
+        if not isinstance(servers, dict):
+            continue
+        entry = servers.get(server_name)
+        if not isinstance(entry, dict):
+            continue
+        if merged is None:
+            merged = dict(entry)
+        else:
+            for k, v in entry.items():
+                if isinstance(v, dict) and isinstance(merged.get(k), dict):
+                    sub = dict(merged[k])
+                    sub.update(v)
+                    merged[k] = sub
+                else:
+                    merged[k] = v
+    return merged
 
 
 def resolve_server_spec(
@@ -1090,14 +1154,76 @@ def _cmd_login(server_name: str, spec: dict[str, Any]) -> int:
     return 1
 
 
+def _build_stdio_env(spec: dict[str, Any]) -> dict[str, str]:
+    home = _resolve_host_home()
+    env: dict[str, str] = {"GSHELL_SANDBOX": "0"}
+    path_parts: list[str] = []
+    for candidate in (
+        str(home / ".local" / "bin"),
+        "/usr/local/bin",
+        *(os.environ.get("PATH") or "/usr/bin:/bin").split(os.pathsep),
+    ):
+        if candidate and candidate not in path_parts:
+            path_parts.append(candidate)
+    env["PATH"] = os.pathsep.join(path_parts)
+    for key in ("LANG", "LC_ALL", "TZ", "TMPDIR"):
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    for key in spec.get("env_pass_through") or []:
+        if not isinstance(key, str) or not key:
+            continue
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+        elif key == "HOME":
+            env["HOME"] = str(home)
+    return env
+
+
+def _run_host_stdio(server_name: str, spec: dict[str, Any]) -> int:
+    raw_cmd = str(spec.get("command") or "").strip()
+    if not raw_cmd:
+        raise BridgeError(f"stdio MCP server {server_name!r} missing command")
+    cmd = _expand_mcp_tilde(raw_cmd)
+    if not Path(cmd).is_file():
+        raise BridgeError(f"stdio MCP server {server_name!r} command not found: {cmd}")
+    args = [
+        _expand_mcp_tilde(str(a)) if str(a).startswith("~/") else str(a)
+        for a in (spec.get("args") or [])
+    ]
+    res = subprocess.run([cmd, *args], env=_build_stdio_env(spec), check=False)
+    return int(res.returncode)
+
+
 def _cmd_status(server_name: str, spec: dict[str, Any], as_json: bool) -> int:
+    transport = str(spec.get("transport") or "http")
+    if transport == "stdio":
+        raw_cmd = str(spec.get("command") or "").strip()
+        cmd = _expand_mcp_tilde(raw_cmd) if raw_cmd else ""
+        exists = bool(cmd and Path(cmd).is_file())
+        info = {
+            "server": server_name,
+            "transport": "stdio",
+            "command": cmd,
+            "command_exists": exists,
+            "auth_mode": "stdio",
+            "authenticated": exists,
+            "source": "stdio",
+        }
+        if as_json:
+            sys.stdout.write(json.dumps(info) + "\n")
+        else:
+            state = "ok" if exists else "missing"
+            sys.stdout.write(f"{server_name}: {state} (transport=stdio, command={cmd})\n")
+        return 0
     auth = dict(spec.get("auth") or {"mode": "none"})
     mode = str(auth.get("mode") or "none")
     tok, source = resolve_auth_token(server_name, auth)
     authenticated = True if mode == "none" else bool(tok)
     info = {
         "server": server_name,
-        "transport": str(spec.get("transport") or "http"),
+        "transport": transport,
         "url": spec.get("url"),
         "auth_mode": mode,
         "authenticated": authenticated,
@@ -1150,8 +1276,13 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_logout(server_name, spec)
         if args.status:
             return _cmd_status(server_name, spec, args.json)
-        if str(spec.get("transport") or "http") != "http":
-            raise BridgeError(f"server {server_name!r} is not transport='http'")
+        if spec.get("enabled") is False:
+            raise BridgeError(f"MCP server {server_name!r} is disabled in policy")
+        transport = str(spec.get("transport") or "http")
+        if transport == "stdio":
+            return _run_host_stdio(server_name, spec)
+        if transport != "http":
+            raise BridgeError(f"unsupported transport {transport!r} for server {server_name!r}")
         relay = StreamableHttpMcpRelay(server_name, spec)
         try:
             for line in sys.stdin:

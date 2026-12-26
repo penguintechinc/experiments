@@ -459,9 +459,27 @@ install_default_config() {
   local helper_dst="${dest}/gshell-keychain-env"
 
   if [ "$dry_run" = "1" ]; then
-    info "[dry-run] Would ensure drop-in dirs ${config_dir}/tools.d and ${config_dir}/policy.d"
+    info "[dry-run] Would ensure drop-in dirs ${config_dir}/tools.d, ${config_dir}/policy.d, ${config_dir}/harnesses.d, and ${config_dir}/plugins"
   else
-    mkdir -p "${config_dir}/tools.d" "${config_dir}/policy.d"
+    mkdir -p "${config_dir}/tools.d" "${config_dir}/policy.d" "${config_dir}/harnesses.d" "${config_dir}/plugins"
+  fi
+
+  local mkt_src=""
+  if [ -d "${repo_root}/.gshell-plugin" ] && [ -d "${repo_root}/plugins" ]; then
+    mkt_src="${repo_root}"
+  elif [ -d "${repo_root}/marketplace/.gshell-plugin" ] && [ -d "${repo_root}/marketplace/plugins" ]; then
+    mkt_src="${repo_root}/marketplace"
+  fi
+  if [ -n "$mkt_src" ]; then
+    if [ "$dry_run" = "1" ]; then
+      info "[dry-run] Would install bundled marketplace ${mkt_src} -> ${config_dir}/marketplace"
+    else
+      mkdir -p "${config_dir}/marketplace"
+      rm -rf "${config_dir}/marketplace/.gshell-plugin" "${config_dir}/marketplace/plugins"
+      cp -R "${mkt_src}/.gshell-plugin" "${config_dir}/marketplace/.gshell-plugin"
+      cp -R "${mkt_src}/plugins" "${config_dir}/marketplace/plugins"
+      ok "Installed bundled plugin marketplace: ${config_dir}/marketplace"
+    fi
   fi
 
   for cfg_name in agent-policy.yaml tools.yaml daemon.toml; do
@@ -939,34 +957,164 @@ PY
   ok "Configured agy settings (trusted /workspace, colorScheme=solarized dark)"
 }
 
-# configure_agent_mcp_servers <dest_bin_dir> <dry_run> <force_cfg> [agents_csv]
-# Non-destructively registers penguintech-safe-fetch and github MCP bridges across selected agent configs.
+# configure_agent_mcp_servers <dest_bin_dir> <dry_run> <force_cfg> [agents_csv] [config_dir]
+# Non-destructively registers penguintech-safe-fetch and enabled policy mcp_servers across selected agent configs.
 configure_agent_mcp_servers() {
   local dest="$1" dry_run="$2" force_cfg="$3"
-  local agents_csv="${4:-claude,codex,agy,opencode}" agent_list mcp_cmd="gshell-safe-fetch-mcp" gw_cmd="gshell-mcp-bridge"
+  local agents_csv="${4:-claude,codex,agy,opencode}"
+  local config_dir="${5:-${GSHELL_CONFIG_DIR:-${HOME}/.config/gshell}}"
+  local agent_list mcp_cmd="gshell-safe-fetch-mcp" gw_cmd="gshell-mcp-bridge"
   agent_list="$(parse_agents_csv "$agents_csv")" || return 1
 
   if [ "$dry_run" = "1" ]; then
-    info "[dry-run] Would register penguintech-safe-fetch (${mcp_cmd}) and github (${gw_cmd} --server github) MCPs for agents: ${agent_list}"
+    info "[dry-run] Would register penguintech-safe-fetch (${mcp_cmd}) and enabled policy MCPs from ${config_dir} via ${gw_cmd} for agents: ${agent_list}"
     return 0
   fi
 
-  python3 - "$HOME" "$mcp_cmd" "$gw_cmd" "$force_cfg" "$agent_list" <<'PY'
+  python3 - "$HOME" "$mcp_cmd" "$gw_cmd" "$force_cfg" "$agent_list" "$config_dir" "${GSHELL_ORG_CONFIG_DIR:-/etc/gshell}" <<'PY'
 import json
 import os
 import re
 import sys
 
-home, mcp_cmd, gw_cmd, force_str, agent_list_str = sys.argv[1:6]
+home, mcp_cmd, gw_cmd, force_str, agent_list_str, config_dir, org_dir = sys.argv[1:8]
 force = force_str == "1"
 agents = set(agent_list_str.split())
-servers = [
-    ("penguintech-safe-fetch", mcp_cmd, []),
-    ("github", gw_cmd, ["--server", "github"]),
-]
+server_name_re = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
-def update_json_file(path: str, top_key: str, entries: list[tuple[str, dict]], chmod_0600_on_create: bool = False) -> None:
+def expand_tilde(raw: str) -> str:
+    if raw.startswith("~/"):
+        return os.path.join(home, raw[2:])
+    return raw
+
+
+def load_policy_mcp_servers() -> tuple[list[tuple[str, str, list[str], set[str] | None, set[str]]], set[str]]:
+    policy_files: list[str] = []
+    base = os.path.join(config_dir, "agent-policy.yaml")
+    if os.path.isfile(base):
+        policy_files.append(base)
+    org_base = os.path.join(org_dir, "agent-policy.yaml")
+    if os.path.isfile(org_base):
+        policy_files.append(org_base)
+    for drop_dir in (os.path.join(org_dir, "policy.d"), os.path.join(config_dir, "policy.d")):
+        if os.path.isdir(drop_dir):
+            for name in sorted(os.listdir(drop_dir)):
+                if name.endswith((".yaml", ".yml")):
+                    p = os.path.join(drop_dir, name)
+                    if os.path.isfile(p):
+                        policy_files.append(p)
+    local_ov = os.path.join(config_dir, "agent-policy.local.yaml")
+    if os.path.isfile(local_ov):
+        policy_files.append(local_ov)
+
+    # Always keep the baseline safe-fetch MCP registered.
+    enabled: list[tuple[str, str, list[str], set[str] | None, set[str]]] = [
+        ("penguintech-safe-fetch", mcp_cmd, [], None, set())
+    ]
+    disabled: set[str] = set()
+
+    if not policy_files:
+        enabled.append(("github", gw_cmd, ["--server", "github"], None, set()))
+        return enabled, disabled
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        sys.stderr.write("[WARN]  PyYAML unavailable; registering default github MCP only\n")
+        enabled.append(("github", gw_cmd, ["--server", "github"], None, set()))
+        return enabled, disabled
+
+    merged: dict[str, dict] = {}
+    for path in policy_files:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                doc = yaml.safe_load(fh)
+        except (OSError, yaml.YAMLError) as exc:
+            sys.stderr.write(f"[WARN]  Skipping unreadable policy {path}: {exc}\n")
+            continue
+        if not isinstance(doc, dict):
+            continue
+        mcp_map = doc.get("mcp_servers")
+        if not isinstance(mcp_map, dict):
+            continue
+        for srv_name, srv_val in mcp_map.items():
+            if not isinstance(srv_name, str) or not server_name_re.match(srv_name) or srv_name in {".", ".."}:
+                continue
+            if srv_val is None:
+                merged.pop(srv_name, None)
+                disabled.add(srv_name)
+                continue
+            if not isinstance(srv_val, dict):
+                continue
+            disabled.discard(srv_name)
+            if srv_val.get("replace") is True or srv_name not in merged:
+                merged[srv_name] = dict(srv_val)
+            else:
+                dst = merged[srv_name]
+                for k, v in srv_val.items():
+                    if k == "replace":
+                        continue
+                    if isinstance(v, dict) and isinstance(dst.get(k), dict):
+                        sub = dict(dst[k])
+                        sub.update(v)
+                        dst[k] = sub
+                    else:
+                        dst[k] = v
+
+    for srv_name in sorted(merged.keys()):
+        rule = merged[srv_name]
+        if rule.get("enabled", True) is False:
+            disabled.add(srv_name)
+            continue
+        transport = str(rule.get("transport") or "http")
+        direct_cmds: set[str] = set()
+        if transport == "stdio":
+            raw_cmd = str(rule.get("command") or "").strip()
+            if not raw_cmd:
+                continue
+            expanded = expand_tilde(raw_cmd)
+            if not os.path.isfile(expanded):
+                sys.stderr.write(f"[INFO]  Skipping {srv_name} MCP (stdio command not installed: {expanded})\n")
+                continue
+            direct_cmds.add(raw_cmd)
+            direct_cmds.add(expanded)
+        elif transport != "http":
+            continue
+        raw_agents = rule.get("agents")
+        allowed_agents: set[str] | None = None
+        if isinstance(raw_agents, list) and raw_agents:
+            norm = set()
+            for a in raw_agents:
+                if isinstance(a, str):
+                    al = a.strip().lower()
+                    norm.add("agy" if al == "antigravity" else al)
+            if norm:
+                allowed_agents = norm
+        enabled.append((srv_name, gw_cmd, ["--server", srv_name], allowed_agents, direct_cmds))
+    return enabled, disabled
+
+
+servers, disabled_servers = load_policy_mcp_servers()
+
+
+def is_bridged_entry(cmd: object, args: object, server_key: str) -> bool:
+    return (
+        isinstance(cmd, str)
+        and cmd == gw_cmd
+        and isinstance(args, list)
+        and args == ["--server", server_key]
+    )
+
+
+def update_json_file(
+    path: str,
+    top_key: str,
+    agent_name: str,
+    entry_builder,
+    cmd_extractor,
+    chmod_0600_on_create: bool = False,
+) -> None:
     existed = os.path.exists(path)
     data = {}
     if existed:
@@ -989,16 +1137,29 @@ def update_json_file(path: str, top_key: str, entries: list[tuple[str, dict]], c
         sys.stderr.write(f"[WARN]  Skipping {path}: '{top_key}' is not a JSON object\n")
         return
     changed = False
-    for server_key, entry in entries:
-        if server_key in section and not force:
-            sys.stderr.write(f"[OK]    Existing {server_key} MCP entry preserved in {path}\n")
+    for server_key, cmd, args, allowed_agents, direct_cmds in servers:
+        if allowed_agents is not None and agent_name not in allowed_agents:
             continue
+        entry = entry_builder(cmd, args)
+        if server_key in section:
+            existing_cmd, existing_args = cmd_extractor(section[server_key])
+            is_direct_upgrade = isinstance(existing_cmd, str) and existing_cmd in direct_cmds
+            if not force and not is_direct_upgrade:
+                sys.stderr.write(f"[OK]    Existing {server_key} MCP entry preserved in {path}\n")
+                continue
         if section.get(server_key) == entry:
             sys.stderr.write(f"[OK]    {server_key} MCP entry already up to date in {path}\n")
             continue
         section[server_key] = entry
         changed = True
         sys.stderr.write(f"[OK]    Registered {server_key} MCP in {path}\n")
+    for dis_key in sorted(disabled_servers):
+        if dis_key in section:
+            existing_cmd, existing_args = cmd_extractor(section[dis_key])
+            if is_bridged_entry(existing_cmd, existing_args, dis_key):
+                del section[dis_key]
+                changed = True
+                sys.stderr.write(f"[OK]    Removed disabled {dis_key} MCP from {path}\n")
     if changed:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
@@ -1015,7 +1176,9 @@ def update_codex_toml(path: str) -> None:
         with open(path, "r", encoding="utf-8") as fh:
             raw = fh.read()
     changed = False
-    for server_key, cmd, args in servers:
+    for server_key, cmd, args, allowed_agents, direct_cmds in servers:
+        if allowed_agents is not None and "codex" not in allowed_agents:
+            continue
         args_toml = ", ".join(f'"{a}"' for a in args)
         block = (
             f"[mcp_servers.{server_key}]\n"
@@ -1025,28 +1188,59 @@ def update_codex_toml(path: str) -> None:
         header_re = re.compile(rf"(?m)^\[mcp_servers\.{re.escape(server_key)}\][ \t]*\r?\n")
         match = header_re.search(raw)
         if match:
-            if not force:
-                sys.stderr.write(f"[OK]    Existing {server_key} MCP entry preserved in {path}\n")
-                continue
             next_header = re.search(r"(?m)^\[", raw[match.end():])
             end_pos = match.end() + next_header.start() if next_header else len(raw)
+            section_body = raw[match.end():end_pos]
+            cmd_match = re.search(r'(?m)^command\s*=\s*"([^"]*)"', section_body)
+            is_direct_upgrade = bool(cmd_match and cmd_match.group(1) in direct_cmds)
+            if not force and not is_direct_upgrade:
+                sys.stderr.write(f"[OK]    Existing {server_key} MCP entry preserved in {path}\n")
+                continue
             raw = raw[:match.start()] + block + "\n" + raw[end_pos:].lstrip("\n")
         else:
             sep = "" if (not raw or raw.endswith("\n\n")) else ("\n" if raw.endswith("\n") else "\n\n")
             raw = raw + sep + block
         changed = True
         sys.stderr.write(f"[OK]    Registered {server_key} MCP in {path}\n")
+    for dis_key in sorted(disabled_servers):
+        header_re = re.compile(rf"(?m)^\[mcp_servers\.{re.escape(dis_key)}\][ \t]*\r?\n")
+        match = header_re.search(raw)
+        if match:
+            next_header = re.search(r"(?m)^\[", raw[match.end():])
+            end_pos = match.end() + next_header.start() if next_header else len(raw)
+            body = raw[match.end():end_pos]
+            if f'command = "{gw_cmd}"' in body and f'"--server", "{dis_key}"' in body:
+                raw = raw[:match.start()] + raw[end_pos:].lstrip("\n")
+                changed = True
+                sys.stderr.write(f"[OK]    Removed disabled {dis_key} MCP from {path}\n")
     if changed:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(raw)
 
 
+def _std_extractor(entry: object) -> tuple[object, object]:
+    if not isinstance(entry, dict):
+        return None, None
+    return entry.get("command"), entry.get("args")
+
+
+def _opencode_extractor(entry: object) -> tuple[object, object]:
+    if not isinstance(entry, dict):
+        return None, None
+    cmdline = entry.get("command")
+    if isinstance(cmdline, list) and cmdline:
+        return cmdline[0], cmdline[1:]
+    return None, None
+
+
 if "claude" in agents:
     update_json_file(
         os.path.join(home, ".claude.json"),
         "mcpServers",
-        [(k, {"type": "stdio", "command": cmd, "args": args}) for k, cmd, args in servers],
+        "claude",
+        lambda cmd, args: {"type": "stdio", "command": cmd, "args": args},
+        _std_extractor,
         chmod_0600_on_create=True,
     )
 if "codex" in agents:
@@ -1055,13 +1249,17 @@ if "agy" in agents:
     update_json_file(
         os.path.join(home, ".gemini", "config", "mcp_config.json"),
         "mcpServers",
-        [(k, {"command": cmd, "args": args}) for k, cmd, args in servers],
+        "agy",
+        lambda cmd, args: {"command": cmd, "args": args},
+        _std_extractor,
     )
 if "opencode" in agents:
     update_json_file(
         os.path.join(home, ".config", "opencode", "opencode.json"),
         "mcp",
-        [(k, {"type": "local", "command": [cmd] + args, "enabled": True}) for k, cmd, args in servers],
+        "opencode",
+        lambda cmd, args: {"type": "local", "command": [cmd] + args, "enabled": True},
+        _opencode_extractor,
     )
 PY
 }
@@ -1235,6 +1433,7 @@ After=network-online.target
 [Service]
 Type=simple
 Environment="GSHELL_CONFIG_DIR=${config_dir}"
+Environment="PATH=${dest}:/usr/local/bin:/usr/bin:/bin"
 EOF
     if [ -n "${GSHELL_CONTROL_SOCK:-}" ]; then
       printf 'Environment="GSHELL_CONTROL_SOCK=%s"\n' "$GSHELL_CONTROL_SOCK"
@@ -1343,6 +1542,11 @@ setup_service_darwin() {
     <string>--config</string>
     <string>${config_dir}/daemon.toml</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>${dest}:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -1517,7 +1721,7 @@ main() {
   fi
 
   if [ "$skip_mcp" = "0" ]; then
-    configure_agent_mcp_servers "$dest" "$dry_run" "$force_cfg" "$agents_csv"
+    configure_agent_mcp_servers "$dest" "$dry_run" "$force_cfg" "$agents_csv" "$config_dir"
   else
     info "Skipping agent MCP registration (--skip-mcp)"
   fi

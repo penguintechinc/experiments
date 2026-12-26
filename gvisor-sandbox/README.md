@@ -112,6 +112,20 @@ mcp_servers:
 
 Static `Authorization` headers are rejected at policy lint time — credentials stay strictly on the host (`gh auth login --web`, `gshell-mcp-bridge --login [server]`, `secret-tool`/`security`, or `0600 keys.env`). Enclosing git/worktree discovery walks upward from subdirectories (stopping before `/` and `$HOME`) to mount the repo root at `/workspace`, protects existing `.git/hooks` / `.git-common/hooks` directories read-only so `pre-commit` hooks execute without allowing hook tampering (falling back to `0000` masks if missing or symlinked), and routes `git commit -S` / `git tag -s` through the encrypted host-side `gshelld` git-sign proxy (`ChannelPurpose::GitSign`, auto-detecting OpenPGP and SSH from host `~/.gitconfig`, validating commit/tag payloads, audit-logging every call, and keeping all signing keys/agent sockets outside the sandbox; kill-switch `gshell.disable-git-sign`). `agent-policy.yaml` also allows `git-remote-http` / `git-remote-https` for `github` HTTPS pushes.
 
+## Cross-Platform Plugin Marketplace (`gshell plugin` & `gshell harness`)
+
+`gshell` ships a Claude-compatible plugin marketplace (`.gshell-plugin/marketplace.json` + 21 bundled plugins under `plugins/`) covering **MCP servers**, **sandbox config fragments**, **profiles**, **meta-suites**, and **declarative agent harnesses** (`claude`, `codex`, `agy`, `opencode`, plus `aider` and `goose`).
+
+- Every plugin declares an explicit OS × architecture `targets` matrix and matching `<os>-<arch>` `tags`. Default build targets are **`linux/amd64`, `linux/arm64`, `windows/amd64`, `windows/arm64`, and `macos/arm64`**.
+- **Security gates:** remote marketplaces require immutable 40-char commit SHAs or semver tags (mutable `main`/`latest`/`HEAD` rejected), plugins cannot downgrade isolation (`directfs: true`, `enforce_tls_sni: false`, `protect_git_hooks: false`, `remove_deny`, etc.), binaries require 64-hex SHA-256 digests matching declared architectures, `.mcp.json` rejects hardcoded secrets, and `gshell.disable-plugins` acts as an opt-out kill-switch.
+
+```bash
+gshell plugin list --available --platform linux --arch amd64
+gshell plugin install harness-goose penguin-phone-a-friend
+gshell plugin build --all --out-dir dist-plugins
+gshell harness list
+```
+
 ## Optional Firecrawl Rendering (Opt-In)
 
 `safe_fetch` can render JavaScript-heavy pages through a self-hosted Firecrawl deployment when a request sets `render: true`. It is off by default.
@@ -212,3 +226,47 @@ gshell daemon stop
    - **Host-Proxied (Linux default) / Singular Bundled Rootfs (Image Mode) + Optional Staged Dir**: In host mode, the active agent is resolved from host `PATH`/safe user bin dirs (including `~/.gemini/bin/agy`, single-binary RO-proxied at `/opt/gshell-agent/bin/agy` without exposing `~/.gemini` secrets, with a synthetic `/etc/machine-id` + D-Bus session skeleton for keyring support) while unselected agents are masked across guest `PATH` (and non-shared canonical targets). In image mode, all 4 agents bundle into the singular rootfs (`/usr/local/bin/{claude,codex,agy,opencode}`) by default, and unselected agent paths and package directories are masked inside the guest (`0000` `tmpfs` for dirs, empty read-only `noexec` file bind for regular files, `linux.maskedPaths` for symlinks). Optional per-agent `agents:` staging overlays (`~/.local/share/gshell/agents/<agent>` mounted RO at `/opt/gshell-agent` with `/opt/gshell-agent/bin` prepended to `PATH`) remain supported when declared in custom overlays.
    - **Scoped Policy, Vault & Keychain**: `gshell` and `gshelld` narrow `network_policies`, `model_providers` hosts, `credentials`, and binary allowlists to the selected agent; `gshell-wrap-<agent>` passes minimal `--keys` to `gshell-keychain-env`; `setup-gshell.sh --agents <csv>` installs only the requested wrappers, aliases, and staged agent dirs.
 7. **Telemetry & Fail-Closed Controls**: `gshelld` emits OpenTelemetry logs, metrics (counters, gauges, latency histograms), and spans to `$OTEL_EXPORTER_OTLP_ENDPOINT` while scrubbing secret/PII fields, and kill-switch flags (`gshell.disable-*`) default to protections enabled.
+
+## MCP Isolation Tiers (`host` vs `os`)
+
+Per-MCP isolation is **optional**. Omitting `isolation:` (or setting `mode: host`) leaves the MCP server fully host-accessible with only `env_clear()` + allowlist scrubbing — keeping Option 1 lightweight for remote/centralized HTTP MCPs (such as `github-mcp` and future WaddleAI centralized MCP hosting) and sibling-CLI brokers (`penguin-phone-a-friend`). `gvisor` is intentionally **not** used for MCP servers.
+
+| Option | `isolation.mode` | Mechanism | Best for |
+|---|---|---|---|
+| **Option 1 (default)** | `host` | Unsandboxed host process with scrubbed env allowlist | Remote/centralized HTTP MCP bridges (`github-mcp`, future WaddleAI MCP hosting), sibling-CLI orchestrators (`phone-a-friend`) |
+| **Option 2 (optional)** | `os` | Linux Landlock (`ABI v1..v4` + optional TCP port filter), macOS Seatbelt (`sandbox-exec`), Windows WSL2 Landlock | Local `stdio` MCPs (`ollama`, `gemini`, `coderag`) needing narrow `fs_ro`/`fs_rw` and port controls without gVisor overhead |
+
+Inline JSON-RPC tool gating (`allow_tools` / `deny_tools`, where `deny_tools` takes precedence) works uniformly for both `host` and `os` MCPs across remote HTTP and local `stdio` transports, filtering `tools/list` responses and rejecting denied `tools/call` requests with JSON-RPC `-32003`.
+
+```yaml
+mcp_servers:
+  phone-a-friend:
+    transport: stdio
+    command: ~/.claude/mcp/phone-a-friend/.venv/bin/python3
+    args: [~/.claude/mcp/phone-a-friend/mcp-server.py]
+    isolation:
+      mode: host
+  coderag:
+    transport: stdio
+    command: ~/.claude/mcp/coderag/run-mcp.sh
+    isolation:
+      mode: os
+      fs_ro: [~/.claude/mcp/coderag, ~/code]
+      fs_rw: [~/.coderag, ~/.cache/coderag, ~/.local/share/coderag]
+      allow_loopback: true
+      allow_network: false
+      allow_tcp_ports: [11434]
+    allow_tools: ["search_*", "find_*"]
+    deny_tools: ["*_delete"]
+```
+
+Live-toggle per-MCP isolation or tool filters without restarting sandboxes:
+
+```bash
+gshell mcp list
+gshell mcp isolate ollama --mode host
+gshell mcp isolate ollama --mode os --fs-ro ~/code --allow-tool "ollama_*"
+gshell mcp isolate ollama --reset
+```
+
+Kill-switch: `gshell.disable-mcp-isolation` (defaults ON when unseen or offline).

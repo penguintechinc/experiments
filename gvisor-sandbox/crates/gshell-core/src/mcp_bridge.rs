@@ -6,26 +6,34 @@
 //! allowlist, `GSHELL_SAFE_FETCH_DISABLE_RUN=1`, `GSHELL_SANDBOX=0`), and
 //! relays JSON-RPC 2.0 traffic bidirectionally without exposing host secrets.
 
+use crate::mcp_isolation::{compile_mcp_os_isolation_plan, mcp_tool_allowed};
 use crate::peer_cred::{ensure_user_scoped_dir, verify_uds_peer_same_user};
-use crate::policy::{is_valid_mcp_server_name, McpServerRule};
+use crate::policy::{
+    expand_mcp_tilde_path, is_valid_mcp_server_name, resolve_host_home_dir, McpIsolationMode,
+    McpServerRule,
+};
 use crate::secure_channel::{server_handshake, ChannelPurpose};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::env;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const DEFAULT_MAX_CONCURRENT: usize = 8;
 const DEFAULT_GATEWAY_MAX_CONCURRENT: usize = 16;
 const MAX_SELECT_LINE_BYTES: usize = 256;
+const MAX_JSONRPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PENDING_LIST_IDS: usize = 256;
 const STREAM_BUF_SIZE: usize = 8192;
 
 /// Host environment variables forwarded to the generic HTTP/OAuth2 MCP bridge (`gshell-mcp-bridge`).
@@ -112,6 +120,7 @@ pub struct McpBridgeConfig {
 pub struct McpBridgeHandle {
     uds_path: Option<PathBuf>,
     tcp_addr: Option<SocketAddr>,
+    mcp_servers: Option<Arc<RwLock<BTreeMap<String, McpServerRule>>>>,
     stop: Arc<AtomicBool>,
     active_children: Arc<Mutex<Vec<u32>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -126,6 +135,18 @@ impl McpBridgeHandle {
     /// Returns the bound local TCP socket address when started via [`start_tcp_mcp_bridge`].
     pub fn local_tcp_addr(&self) -> Option<SocketAddr> {
         self.tcp_addr
+    }
+
+    /// Hot-swaps the declarative MCP server table served by this gateway handle.
+    ///
+    /// Existing in-flight MCP sessions finish uninterrupted; subsequent `MCP-SELECT`
+    /// connections immediately resolve against `next`.
+    pub fn update_mcp_servers(&self, next: BTreeMap<String, McpServerRule>) {
+        if let Some(ref servers) = self.mcp_servers {
+            if let Ok(mut guard) = servers.write() {
+                *guard = next;
+            }
+        }
     }
 
     /// Stops accepting connections, terminates tracked MCP child PIDs, and cleans up sockets.
@@ -377,12 +398,538 @@ fn relay_encrypted_stdio_child<S: McpRawStream>(
     tracing::debug!(sandbox_id = %sandbox_id, child_pid, server = %label, "closed host MCP session");
 }
 
+/// Builds a deduplicated `PATH` prepending `<home>/.local/bin` and `/usr/local/bin`.
+///
+/// Ensures `stdio` MCP children launched under `systemd --user` or `launchd`
+/// still find user-installed CLIs such as `~/.local/bin/codex` and `/usr/local/bin/agy`.
+fn resolve_stdio_path(home_dir: Option<&Path>) -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !dirs.iter().any(|existing| existing == &p) {
+            dirs.push(p);
+        }
+    };
+    if let Some(home) = home_dir {
+        push_unique(home.join(".local").join("bin"));
+    }
+    push_unique(PathBuf::from("/opt/homebrew/bin"));
+    push_unique(PathBuf::from("/usr/local/bin"));
+    let existing = env::var_os("PATH")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from("/usr/bin:/bin"));
+    for entry in env::split_paths(&existing) {
+        push_unique(entry);
+    }
+    env::join_paths(dirs).unwrap_or(existing)
+}
+
+/// Reads a single `\n`-terminated JSON-RPC line bounded by `max_bytes`.
+///
+/// Returns `Ok(None)` at clean EOF before any bytes are read.
+fn read_bounded_jsonl_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut out = Vec::new();
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return if out.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(out))
+            };
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if out.len() + pos + 1 > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "JSON-RPC line exceeded maximum allowed size",
+                ));
+            }
+            out.extend_from_slice(&buf[..=pos]);
+            reader.consume(pos + 1);
+            return Ok(Some(out));
+        }
+        let n = buf.len();
+        if out.len() + n > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "JSON-RPC line exceeded maximum allowed size",
+            ));
+        }
+        out.extend_from_slice(buf);
+        reader.consume(n);
+    }
+}
+
+/// Inserts a canonical JSON-RPC `tools/list` request ID into a bounded FIFO queue.
+fn record_pending_list_id(queue: &Arc<Mutex<VecDeque<String>>>, id: &serde_json::Value) {
+    if id.is_null() {
+        return;
+    }
+    let key = id.to_string();
+    if let Ok(mut guard) = queue.lock() {
+        if guard.len() >= MAX_PENDING_LIST_IDS {
+            guard.pop_front();
+        }
+        if !guard.iter().any(|existing| existing == &key) {
+            guard.push_back(key);
+        }
+    }
+}
+
+/// Removes and returns `true` when `id` matches an in-flight `tools/list` request.
+fn take_pending_list_id(queue: &Arc<Mutex<VecDeque<String>>>, id: &serde_json::Value) -> bool {
+    if id.is_null() {
+        return false;
+    }
+    let key = id.to_string();
+    if let Ok(mut guard) = queue.lock() {
+        if let Some(pos) = guard.iter().position(|existing| existing == &key) {
+            guard.remove(pos);
+            return true;
+        }
+    }
+    false
+}
+
+/// Builds a JSON-RPC `-32003` policy denial response for a blocked `tools/call`.
+fn denied_tool_call_response(id: serde_json::Value, tool_name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32003,
+            "message": format!("MCP tool '{tool_name}' denied by gshell policy"),
+        }
+    })
+}
+
+/// Filters a single client->server JSON-RPC object, returning an optional error reply if blocked.
+fn inspect_client_rpc_item(
+    sandbox_id: &str,
+    server: &str,
+    item: &serde_json::Value,
+    allow_tools: &[String],
+    deny_tools: &[String],
+    pending_list_ids: &Arc<Mutex<VecDeque<String>>>,
+) -> (bool, Option<serde_json::Value>) {
+    let Some(obj) = item.as_object() else {
+        return (true, None);
+    };
+    let method = obj.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    if method == "tools/list" {
+        if let Some(id) = obj.get("id") {
+            record_pending_list_id(pending_list_ids, id);
+        }
+        return (true, None);
+    }
+    if method == "tools/call" {
+        let tool_name = obj
+            .get("params")
+            .and_then(|p| p.as_object())
+            .and_then(|p| p.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !tool_name.is_empty() && !mcp_tool_allowed(tool_name, allow_tools, deny_tools) {
+            tracing::warn!(
+                sandbox_id = %sandbox_id,
+                server = %server,
+                tool = %tool_name,
+                "blocked MCP tool call by policy"
+            );
+            let err_reply = obj
+                .get("id")
+                .filter(|id| !id.is_null())
+                .map(|id| denied_tool_call_response(id.clone(), tool_name));
+            return (false, err_reply);
+        }
+    }
+    (true, None)
+}
+
+/// Filters a single server->client JSON-RPC response when matching a `tools/list` request ID.
+fn filter_server_rpc_item(
+    item: &mut serde_json::Value,
+    allow_tools: &[String],
+    deny_tools: &[String],
+    pending_list_ids: &Arc<Mutex<VecDeque<String>>>,
+) -> bool {
+    let Some(obj) = item.as_object_mut() else {
+        return false;
+    };
+    if obj.contains_key("method") {
+        return false;
+    }
+    let Some(id) = obj.get("id") else {
+        return false;
+    };
+    if !take_pending_list_id(pending_list_ids, id) {
+        return false;
+    }
+    let Some(tools) = obj
+        .get_mut("result")
+        .and_then(|r| r.as_object_mut())
+        .and_then(|r| r.get_mut("tools"))
+        .and_then(|t| t.as_array_mut())
+    else {
+        return false;
+    };
+    let before = tools.len();
+    tools.retain(|entry| {
+        entry
+            .as_object()
+            .and_then(|m| m.get("name"))
+            .and_then(|v| v.as_str())
+            .map(|name| mcp_tool_allowed(name, allow_tools, deny_tools))
+            .unwrap_or(true)
+    });
+    tools.len() != before
+}
+
+/// Relays encrypted JSON-RPC stdio traffic with inline `allow_tools` / `deny_tools` gating.
+#[allow(clippy::too_many_arguments)]
+fn relay_filtered_jsonrpc_child<S: McpRawStream>(
+    sandbox_id: &str,
+    client_rd: crate::secure_channel::SecureReader<S>,
+    client_wr: crate::secure_channel::SecureWriter<S>,
+    mut child: Child,
+    active_children: Arc<Mutex<Vec<u32>>>,
+    label: &str,
+    allow_tools: Vec<String>,
+    deny_tools: Vec<String>,
+) {
+    let child_pid = child.id();
+    if let Ok(mut guard) = active_children.lock() {
+        guard.push(child_pid);
+    }
+    let _pid_guard = ChildPidGuard {
+        pid: child_pid,
+        list: Arc::clone(&active_children),
+    };
+
+    let Some(mut child_stdin) = child.stdin.take() else {
+        reap_mcp_child(&mut child);
+        return;
+    };
+    let Some(child_stdout) = child.stdout.take() else {
+        drop(child_stdin);
+        reap_mcp_child(&mut child);
+        return;
+    };
+
+    tracing::debug!(
+        sandbox_id = %sandbox_id,
+        child_pid,
+        server = %label,
+        allow_count = allow_tools.len(),
+        deny_count = deny_tools.len(),
+        "started tool-filtered host MCP session"
+    );
+
+    let shared_wr = Arc::new(Mutex::new(client_wr));
+    let pending_list_ids: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+
+    let mut reader_rd = client_rd;
+    let reader_sock = reader_rd.inner_mut().try_clone_raw().ok();
+    let c2s_wr = Arc::clone(&shared_wr);
+    let c2s_pending = Arc::clone(&pending_list_ids);
+    let c2s_sandbox = sandbox_id.to_string();
+    let c2s_label = label.to_string();
+    let c2s_allow = allow_tools.clone();
+    let c2s_deny = deny_tools.clone();
+
+    let c2s = thread::spawn(move || {
+        let mut reader = BufReader::new(reader_rd);
+        loop {
+            let line = match read_bounded_jsonl_line(&mut reader, MAX_JSONRPC_LINE_BYTES) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::warn!(sandbox_id = %c2s_sandbox, server = %c2s_label, error = %err, "stopping MCP client reader");
+                    break;
+                }
+            };
+            let trimmed = String::from_utf8_lossy(&line);
+            let stripped = trimmed.trim();
+            if stripped.is_empty() {
+                if child_stdin.write_all(&line).is_err() || child_stdin.flush().is_err() {
+                    break;
+                }
+                continue;
+            }
+            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(stripped) else {
+                if child_stdin.write_all(&line).is_err() || child_stdin.flush().is_err() {
+                    break;
+                }
+                continue;
+            };
+            match parsed {
+                serde_json::Value::Array(items) => {
+                    let mut forward = Vec::with_capacity(items.len());
+                    let mut errors = Vec::new();
+                    for item in items {
+                        let (keep, err_opt) = inspect_client_rpc_item(
+                            &c2s_sandbox,
+                            &c2s_label,
+                            &item,
+                            &c2s_allow,
+                            &c2s_deny,
+                            &c2s_pending,
+                        );
+                        if keep {
+                            forward.push(item);
+                        } else if let Some(err_val) = err_opt {
+                            errors.push(err_val);
+                        }
+                    }
+                    if !errors.is_empty() {
+                        if let Ok(mut encoded) = serde_json::to_vec(&errors) {
+                            encoded.push(b'\n');
+                            if let Ok(mut wr) = c2s_wr.lock() {
+                                if wr.write_all(&encoded).is_err() || wr.flush().is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !forward.is_empty() {
+                        if let Ok(mut encoded) = serde_json::to_vec(&forward) {
+                            encoded.push(b'\n');
+                            if child_stdin.write_all(&encoded).is_err()
+                                || child_stdin.flush().is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                other => {
+                    let (keep, err_opt) = inspect_client_rpc_item(
+                        &c2s_sandbox,
+                        &c2s_label,
+                        &other,
+                        &c2s_allow,
+                        &c2s_deny,
+                        &c2s_pending,
+                    );
+                    if keep {
+                        if child_stdin.write_all(&line).is_err() || child_stdin.flush().is_err() {
+                            break;
+                        }
+                    } else if let Some(err_val) = err_opt {
+                        if let Ok(mut encoded) = serde_json::to_vec(&err_val) {
+                            encoded.push(b'\n');
+                            if let Ok(mut wr) = c2s_wr.lock() {
+                                if wr.write_all(&encoded).is_err() || wr.flush().is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        drop(child_stdin);
+    });
+
+    let mut srv_reader = BufReader::new(child_stdout);
+    loop {
+        let line = match read_bounded_jsonl_line(&mut srv_reader, MAX_JSONRPC_LINE_BYTES) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => break,
+            Err(err) => {
+                tracing::warn!(sandbox_id = %sandbox_id, server = %label, error = %err, "stopping MCP server reader");
+                break;
+            }
+        };
+        let mut out_bytes = line;
+        if let Ok(stripped) = std::str::from_utf8(&out_bytes).map(str::trim) {
+            if !stripped.is_empty() {
+                if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(stripped) {
+                    let changed = match &mut parsed {
+                        serde_json::Value::Array(items) => {
+                            let mut any = false;
+                            for item in items {
+                                if filter_server_rpc_item(
+                                    item,
+                                    &allow_tools,
+                                    &deny_tools,
+                                    &pending_list_ids,
+                                ) {
+                                    any = true;
+                                }
+                            }
+                            any
+                        }
+                        other => filter_server_rpc_item(
+                            other,
+                            &allow_tools,
+                            &deny_tools,
+                            &pending_list_ids,
+                        ),
+                    };
+                    if changed {
+                        if let Ok(mut encoded) = serde_json::to_vec(&parsed) {
+                            encoded.push(b'\n');
+                            out_bytes = encoded;
+                        }
+                    }
+                }
+            }
+        }
+        let write_ok = if let Ok(mut wr) = shared_wr.lock() {
+            wr.write_all(&out_bytes).is_ok() && wr.flush().is_ok()
+        } else {
+            false
+        };
+        if !write_ok {
+            break;
+        }
+    }
+
+    if let Ok(mut wr) = shared_wr.lock() {
+        let _ = wr.finish();
+        let _ = wr.inner_mut().shutdown_raw(Shutdown::Write);
+    }
+    if let Some(sock) = reader_sock {
+        let _ = sock.shutdown_raw(Shutdown::Read);
+    }
+    let _ = c2s.join();
+    reap_mcp_child(&mut child);
+    tracing::debug!(sandbox_id = %sandbox_id, child_pid, server = %label, "closed tool-filtered host MCP session");
+}
+
+/// Applies optional OS-native Landlock (Linux) or Seatbelt (macOS) confinement to an MCP command.
+fn spawn_with_optional_os_isolation(
+    server_name: &str,
+    rule: &McpServerRule,
+    target_exe: &Path,
+    target_args: &[String],
+    home_dir: Option<&Path>,
+    mut cmd: Command,
+) -> Result<Child, &'static str> {
+    let flags = crate::flags::FeatureFlags::load();
+    let plan = if rule.isolation.mode == McpIsolationMode::Os {
+        Some(
+            compile_mcp_os_isolation_plan(
+                rule,
+                target_exe,
+                home_dir,
+                &env::temp_dir(),
+                &flags,
+            )
+            .map_err(|err| {
+                tracing::warn!(server = %server_name, error = %err, "failed compiling MCP OS isolation plan");
+                "mcp_isolation_failed"
+            })?,
+        )
+    } else {
+        None
+    };
+
+    #[cfg(target_os = "linux")]
+    let mut _ll_guard: Option<crate::landlock::OwnedLandlockRuleset> = None;
+
+    #[cfg(target_os = "linux")]
+    if let Some(ref iso_plan) = plan {
+        if iso_plan.effective_enforced {
+            if let Some(ref ll_plan) = iso_plan.linux_landlock {
+                match crate::landlock::prepare_landlock_ruleset(ll_plan) {
+                    Ok(crate::landlock::PreparedLandlock::Ready(ruleset)) => {
+                        let fd = ruleset.raw_fd();
+                        unsafe {
+                            cmd.pre_exec(move || crate::landlock::enforce_ruleset_fd_pre_exec(fd));
+                        }
+                        _ll_guard = Some(ruleset);
+                    }
+                    Ok(crate::landlock::PreparedLandlock::Disabled)
+                    | Ok(crate::landlock::PreparedLandlock::Skipped) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            server = %server_name,
+                            compatibility = %rule.isolation.compatibility,
+                            error = %err,
+                            "MCP Linux Landlock setup failed"
+                        );
+                        if ll_plan.mode == crate::landlock::LandlockMode::HardRequirement {
+                            return Err("mcp_isolation_failed");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    let mut mac_wrapped_cmd: Option<Command> = None;
+    #[cfg(target_os = "macos")]
+    if let Some(ref iso_plan) = plan {
+        if iso_plan.effective_enforced {
+            if let Some(ref sbpl) = iso_plan.macos_seatbelt_profile {
+                let sandbox_exec = Path::new("/usr/bin/sandbox-exec");
+                if sandbox_exec.is_file() {
+                    let mut wrapped = Command::new(sandbox_exec);
+                    wrapped.arg("-p").arg(sbpl).arg("--").arg(target_exe);
+                    wrapped.args(target_args);
+                    wrapped.env_clear();
+                    for (k, v) in cmd.get_envs() {
+                        if let Some(val) = v {
+                            wrapped.env(k, val);
+                        }
+                    }
+                    wrapped
+                        .current_dir(env::temp_dir())
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null());
+                    mac_wrapped_cmd = Some(wrapped);
+                } else {
+                    tracing::warn!(
+                        server = %server_name,
+                        compatibility = %rule.isolation.compatibility,
+                        "macOS /usr/bin/sandbox-exec unavailable for MCP OS isolation"
+                    );
+                    if rule.isolation.compatibility == "hard_requirement" {
+                        return Err("mcp_isolation_unavailable");
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = target_args;
+
+    let enforced = plan.as_ref().map(|p| p.effective_enforced).unwrap_or(false);
+    tracing::debug!(
+        server = %server_name,
+        isolation = %rule.isolation.mode.as_str(),
+        enforced,
+        "spawning host MCP target"
+    );
+
+    #[cfg(target_os = "macos")]
+    let spawn_res = match mac_wrapped_cmd {
+        Some(mut wrapped) => wrapped.spawn(),
+        None => cmd.spawn(),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let spawn_res = cmd.spawn();
+
+    spawn_res.map_err(|err| {
+        tracing::warn!(server = %server_name, error = %err, "failed spawning MCP server");
+        "spawn_failed"
+    })
+}
+
 /// Spawns either the host HTTP MCP bridge or a host `stdio` MCP child for `rule`.
 fn spawn_gateway_target(
     server_name: &str,
     rule: &McpServerRule,
     http_bridge_binary: Option<&Path>,
 ) -> Result<Child, &'static str> {
+    let home_dir = resolve_host_home_dir();
     match rule.transport.as_str() {
         "http" => {
             let Some(bridge_bin) = http_bridge_binary else {
@@ -391,12 +938,14 @@ fn spawn_gateway_target(
             let Ok(spec_json) = serde_json::to_string(rule) else {
                 return Err("invalid_server_spec");
             };
+            let target_args = vec![
+                "--server".to_string(),
+                server_name.to_string(),
+                "--spec-env".to_string(),
+                "GSHELL_MCP_SERVER_SPEC".to_string(),
+            ];
             let mut cmd = Command::new(bridge_bin);
-            cmd.arg("--server")
-                .arg(server_name)
-                .arg("--spec-env")
-                .arg("GSHELL_MCP_SERVER_SPEC")
-                .env_clear();
+            cmd.args(&target_args).env_clear();
             for &key in ALLOWED_GATEWAY_HTTP_ENV_KEYS {
                 if let Some(val) = env::var_os(key) {
                     cmd.env(key, val);
@@ -426,25 +975,50 @@ fn spawn_gateway_target(
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
-            cmd.spawn().map_err(|err| {
-                tracing::warn!(server = %server_name, error = %err, "failed spawning HTTP MCP bridge");
-                "spawn_failed"
-            })
+            spawn_with_optional_os_isolation(
+                server_name,
+                rule,
+                bridge_bin,
+                &target_args,
+                home_dir.as_deref(),
+                cmd,
+            )
         }
         "stdio" => {
             let Some(ref command) = rule.command else {
                 return Err("invalid_server_spec");
             };
-            let mut cmd = Command::new(command);
-            cmd.args(&rule.args).env_clear();
+            let expanded_cmd = expand_mcp_tilde_path(command, home_dir.as_deref());
+            let mut target_args = Vec::with_capacity(rule.args.len());
+            for arg in &rule.args {
+                if arg.starts_with("~/") {
+                    target_args.push(
+                        expand_mcp_tilde_path(arg, home_dir.as_deref())
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                } else {
+                    target_args.push(arg.clone());
+                }
+            }
+            let mut cmd = Command::new(&expanded_cmd);
+            cmd.args(&target_args).env_clear();
             for &key in ALLOWED_GATEWAY_STDIO_BASE_KEYS {
+                if key == "PATH" {
+                    continue;
+                }
                 if let Some(val) = env::var_os(key) {
                     cmd.env(key, val);
                 }
             }
+            cmd.env("PATH", resolve_stdio_path(home_dir.as_deref()));
             for key in &rule.env_pass_through {
                 if let Some(val) = env::var_os(key) {
                     cmd.env(key, val);
+                } else if key == "HOME" {
+                    if let Some(ref h) = home_dir {
+                        cmd.env("HOME", h);
+                    }
                 }
             }
             cmd.env("GSHELL_SANDBOX", "0")
@@ -452,10 +1026,14 @@ fn spawn_gateway_target(
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
-            cmd.spawn().map_err(|err| {
-                tracing::warn!(server = %server_name, error = %err, "failed spawning stdio MCP server");
-                "spawn_failed"
-            })
+            spawn_with_optional_os_isolation(
+                server_name,
+                rule,
+                &expanded_cmd,
+                &target_args,
+                home_dir.as_deref(),
+                cmd,
+            )
         }
         _ => Err("unsupported_transport"),
     }
@@ -465,6 +1043,7 @@ fn spawn_gateway_target(
 fn handle_gateway_connection<S: McpRawStream>(
     stream: S,
     cfg: &McpGatewayConfig,
+    servers: &Arc<RwLock<BTreeMap<String, McpServerRule>>>,
     active_children: Arc<Mutex<Vec<u32>>>,
     in_flight: Arc<AtomicUsize>,
 ) {
@@ -528,7 +1107,16 @@ fn handle_gateway_connection<S: McpRawStream>(
         let _ = client_wr.inner_mut().shutdown_raw(Shutdown::Both);
         return;
     }
-    let Some(rule) = cfg.servers.get(server_name).filter(|r| r.enabled) else {
+    let rule = match servers.read() {
+        Ok(guard) => guard.get(server_name).filter(|r| r.enabled).cloned(),
+        Err(_) => {
+            let _ = client_wr.write_all(b"ERR gateway_lock_poisoned\n");
+            let _ = client_wr.finish();
+            let _ = client_wr.inner_mut().shutdown_raw(Shutdown::Both);
+            return;
+        }
+    };
+    let Some(rule) = rule else {
         let _ = client_wr.write_all(b"ERR unknown_mcp_server\n");
         let _ = client_wr.finish();
         let _ = client_wr.inner_mut().shutdown_raw(Shutdown::Both);
@@ -538,7 +1126,7 @@ fn handle_gateway_connection<S: McpRawStream>(
     let _ = client_rd.inner_mut().set_read_timeout_raw(None);
     let _ = client_wr.inner_mut().set_write_timeout_raw(None);
 
-    let child = match spawn_gateway_target(server_name, rule, cfg.http_bridge_binary.as_deref()) {
+    let child = match spawn_gateway_target(server_name, &rule, cfg.http_bridge_binary.as_deref()) {
         Ok(c) => c,
         Err(code) => {
             let msg = format!("ERR {code}\n");
@@ -555,14 +1143,27 @@ fn handle_gateway_connection<S: McpRawStream>(
         return;
     }
 
-    relay_encrypted_stdio_child(
-        &cfg.sandbox_id,
-        client_rd,
-        client_wr,
-        child,
-        active_children,
-        server_name,
-    );
+    if rule.allow_tools.is_empty() && rule.deny_tools.is_empty() {
+        relay_encrypted_stdio_child(
+            &cfg.sandbox_id,
+            client_rd,
+            client_wr,
+            child,
+            active_children,
+            server_name,
+        );
+    } else {
+        relay_filtered_jsonrpc_child(
+            &cfg.sandbox_id,
+            client_rd,
+            client_wr,
+            child,
+            active_children,
+            server_name,
+            rule.allow_tools,
+            rule.deny_tools,
+        );
+    }
 }
 
 /// Starts a user-scoped Unix domain socket multiplexed MCP gateway at `uds_path`.
@@ -590,6 +1191,8 @@ pub fn start_uds_mcp_gateway(
         )
     })?;
 
+    let servers_lock = Arc::new(RwLock::new(cfg.servers.clone()));
+    let servers_loop = Arc::clone(&servers_lock);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_loop = Arc::clone(&stop);
     let active_children = Arc::new(Mutex::new(Vec::new()));
@@ -613,10 +1216,17 @@ pub fn start_uds_mcp_gateway(
                         continue;
                     }
                     let cfg_conn = cfg.clone();
+                    let servers_conn = Arc::clone(&servers_loop);
                     let children_conn = Arc::clone(&children_loop);
                     let flight_conn = Arc::clone(&in_flight);
                     thread::spawn(move || {
-                        handle_gateway_connection(stream, &cfg_conn, children_conn, flight_conn);
+                        handle_gateway_connection(
+                            stream,
+                            &cfg_conn,
+                            &servers_conn,
+                            children_conn,
+                            flight_conn,
+                        );
                     });
                 }
                 Err(err) => {
@@ -631,6 +1241,7 @@ pub fn start_uds_mcp_gateway(
     Ok(McpBridgeHandle {
         uds_path: Some(path_owned),
         tcp_addr: None,
+        mcp_servers: Some(servers_lock),
         stop,
         active_children,
         thread: Mutex::new(Some(handle)),
@@ -648,6 +1259,8 @@ pub fn start_tcp_mcp_gateway(
         .local_addr()
         .map_err(|e| format!("failed to inspect local TCP MCP gateway address: {e}"))?;
 
+    let servers_lock = Arc::new(RwLock::new(cfg.servers.clone()));
+    let servers_loop = Arc::clone(&servers_lock);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_loop = Arc::clone(&stop);
     let active_children = Arc::new(Mutex::new(Vec::new()));
@@ -663,10 +1276,17 @@ pub fn start_tcp_mcp_gateway(
                 Ok(stream) => {
                     let _ = stream.set_nodelay(true);
                     let cfg_conn = cfg.clone();
+                    let servers_conn = Arc::clone(&servers_loop);
                     let children_conn = Arc::clone(&children_loop);
                     let flight_conn = Arc::clone(&in_flight);
                     thread::spawn(move || {
-                        handle_gateway_connection(stream, &cfg_conn, children_conn, flight_conn);
+                        handle_gateway_connection(
+                            stream,
+                            &cfg_conn,
+                            &servers_conn,
+                            children_conn,
+                            flight_conn,
+                        );
                     });
                 }
                 Err(err) => {
@@ -681,6 +1301,7 @@ pub fn start_tcp_mcp_gateway(
     Ok(McpBridgeHandle {
         uds_path: None,
         tcp_addr: Some(local_addr),
+        mcp_servers: Some(servers_lock),
         stop,
         active_children,
         thread: Mutex::new(Some(handle)),
@@ -895,6 +1516,7 @@ pub fn start_uds_mcp_bridge(
     Ok(McpBridgeHandle {
         uds_path: Some(path_owned),
         tcp_addr: None,
+        mcp_servers: None,
         stop,
         active_children,
         thread: Mutex::new(Some(handle)),
@@ -945,6 +1567,7 @@ pub fn start_tcp_mcp_bridge(
     Ok(McpBridgeHandle {
         uds_path: None,
         tcp_addr: Some(local_addr),
+        mcp_servers: None,
         stop,
         active_children,
         thread: Mutex::new(Some(handle)),
@@ -1375,6 +1998,9 @@ for line in sys.stdin:
                 readonly: false,
                 agents: Vec::new(),
                 env_pass_through: vec!["CORP_REGION".to_string()],
+                isolation: crate::policy::McpIsolationConfig::default(),
+                allow_tools: Vec::new(),
+                deny_tools: Vec::new(),
             },
         );
 
@@ -1445,6 +2071,249 @@ for line in sys.stdin:
             Some(v) => env::set_var("CORP_REGION", v),
             None => env::remove_var("CORP_REGION"),
         }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_mcp_gateway_live_reload_and_tilde_stdio() {
+        let tmp = env::temp_dir().join(format!(
+            "gshell-mcp-gw-reload-{}",
+            generate_capability_token().expect("rand")
+        ));
+        ensure_user_scoped_dir(&tmp).expect("mkdir");
+        let fake_home = tmp.join("home");
+        let bin_dir = fake_home.join(".local").join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir home bin");
+        let script = bin_dir.join("mock-paf.py");
+        fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, os, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    out = {
+        "echo": msg,
+        "home": os.environ.get("HOME"),
+        "path_has_local_bin": ".local/bin" in os.environ.get("PATH", ""),
+    }
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .expect("write mock paf");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod mock paf");
+
+        let saved_home = env::var_os("HOME");
+        env::set_var("HOME", &fake_home);
+
+        let uds = tmp.join("mcp-gateway.sock");
+        let secret = generate_capability_token().expect("secret");
+        let handle = start_uds_mcp_gateway(
+            &uds,
+            McpGatewayConfig {
+                sandbox_id: "gs-gw-reload".to_string(),
+                hmac_secret: secret.clone(),
+                servers: BTreeMap::new(),
+                http_bridge_binary: None,
+                max_concurrent: 4,
+            },
+        )
+        .expect("start empty gateway");
+
+        // 1. Before reload, test-paf is unknown.
+        let s1 = UnixStream::connect(&uds).expect("connect s1");
+        let s1_wr = s1.try_clone().expect("clone s1");
+        let (mut rd1, mut wr1) =
+            client_handshake(s1, s1_wr, &secret, ChannelPurpose::McpGateway).expect("s1 handshake");
+        wr1.write_all(b"MCP-SELECT test-paf\n").expect("write s1");
+        wr1.finish().expect("finish s1");
+        let mut r1 = String::new();
+        rd1.read_to_string(&mut r1).expect("read s1");
+        assert_eq!(r1.trim(), "ERR unknown_mcp_server");
+
+        // 2. Live-update with a ~/... stdio server and HOME pass-through.
+        let mut next = BTreeMap::new();
+        next.insert(
+            "test-paf".to_string(),
+            McpServerRule {
+                transport: "stdio".to_string(),
+                enabled: true,
+                url: None,
+                command: Some("~/.local/bin/mock-paf.py".to_string()),
+                args: Vec::new(),
+                headers: BTreeMap::new(),
+                auth: crate::policy::McpAuthConfig::default(),
+                allow_private: false,
+                readonly: false,
+                agents: Vec::new(),
+                env_pass_through: vec!["HOME".to_string()],
+                isolation: crate::policy::McpIsolationConfig::default(),
+                allow_tools: Vec::new(),
+                deny_tools: Vec::new(),
+            },
+        );
+        handle.update_mcp_servers(next);
+
+        let s2 = UnixStream::connect(&uds).expect("connect s2");
+        let s2_wr = s2.try_clone().expect("clone s2");
+        let (mut rd2, mut wr2) =
+            client_handshake(s2, s2_wr, &secret, ChannelPurpose::McpGateway).expect("s2 handshake");
+        wr2.write_all(b"MCP-SELECT test-paf\n{\"ping\":true}\n")
+            .expect("write s2");
+        wr2.flush().expect("flush s2");
+        wr2.finish().expect("finish s2");
+        let _ = wr2.inner_mut().shutdown(Shutdown::Write);
+        let mut r2 = String::new();
+        rd2.read_to_string(&mut r2).expect("read s2");
+        let mut lines = r2.lines();
+        assert_eq!(lines.next(), Some("OK"));
+        let parsed: serde_json::Value =
+            serde_json::from_str(lines.next().expect("json reply")).expect("parse reply");
+        assert_eq!(parsed["echo"]["ping"], true);
+        assert_eq!(
+            parsed["home"].as_str(),
+            Some(fake_home.to_string_lossy().as_ref())
+        );
+        assert_eq!(parsed["path_has_local_bin"], true);
+
+        handle.shutdown();
+        match saved_home {
+            Some(v) => env::set_var("HOME", v),
+            None => env::remove_var("HOME"),
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_mcp_gateway_os_isolation_and_inline_tool_filtering() {
+        let tmp = env::temp_dir().join(format!(
+            "gshell-mcp-gw-iso-{}",
+            generate_capability_token().expect("rand")
+        ));
+        ensure_user_scoped_dir(&tmp).expect("mkdir");
+        let uds = tmp.join("mcp-gateway.sock");
+        let script = tmp.join("mock-tools.py");
+        fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("method") == "tools/list":
+        reply = {
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": {
+                "tools": [
+                    {"name": "ollama_chat"},
+                    {"name": "ollama_delete_model"},
+                    {"name": "shell_exec"},
+                ]
+            },
+        }
+    elif msg.get("method") == "tools/call":
+        reply = {
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": {"called": msg["params"]["name"]},
+        }
+    else:
+        reply = {"jsonrpc": "2.0", "id": msg.get("id"), "result": {"ok": True}}
+    sys.stdout.write(json.dumps(reply) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .expect("write mock tools");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod mock tools");
+
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "iso_stdio".to_string(),
+            McpServerRule {
+                transport: "stdio".to_string(),
+                enabled: true,
+                url: None,
+                command: Some(script.to_string_lossy().into_owned()),
+                args: Vec::new(),
+                headers: BTreeMap::new(),
+                auth: crate::policy::McpAuthConfig::default(),
+                allow_private: false,
+                readonly: false,
+                agents: Vec::new(),
+                env_pass_through: Vec::new(),
+                isolation: crate::policy::McpIsolationConfig {
+                    mode: McpIsolationMode::Os,
+                    compatibility: "best_effort".to_string(),
+                    fs_ro: Vec::new(),
+                    fs_rw: Vec::new(),
+                    allow_loopback: true,
+                    allow_network: false,
+                    allow_tcp_ports: Vec::new(),
+                },
+                allow_tools: vec!["ollama_*".to_string()],
+                deny_tools: vec!["ollama_delete*".to_string()],
+            },
+        );
+
+        let secret = generate_capability_token().expect("secret");
+        let handle = start_uds_mcp_gateway(
+            &uds,
+            McpGatewayConfig {
+                sandbox_id: "gs-gw-iso".to_string(),
+                hmac_secret: secret.clone(),
+                servers,
+                http_bridge_binary: None,
+                max_concurrent: 4,
+            },
+        )
+        .expect("start iso gateway");
+
+        let sock = UnixStream::connect(&uds).expect("connect iso");
+        let wr_sock = sock.try_clone().expect("clone iso");
+        let (mut rd, mut wr) =
+            client_handshake(sock, wr_sock, &secret, ChannelPurpose::McpGateway).expect("hs");
+        let reqs = concat!(
+            "MCP-SELECT iso_stdio\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"ollama_delete_model\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"ollama_chat\"}}\n",
+        );
+        wr.write_all(reqs.as_bytes()).expect("write reqs");
+        wr.flush().expect("flush reqs");
+        wr.finish().expect("finish reqs");
+        let _ = wr.inner_mut().shutdown(Shutdown::Write);
+
+        let mut resp = String::new();
+        rd.read_to_string(&mut resp).expect("read resp");
+        let mut lines = resp.lines();
+        assert_eq!(lines.next(), Some("OK"));
+        let replies: Vec<serde_json::Value> = lines
+            .map(|l| serde_json::from_str(l).expect("parse reply"))
+            .collect();
+        let list_reply = replies.iter().find(|r| r["id"] == 1).expect("list reply");
+        assert_eq!(
+            list_reply["result"]["tools"],
+            serde_json::json!([{"name": "ollama_chat"}])
+        );
+        let denied_reply = replies.iter().find(|r| r["id"] == 2).expect("denied reply");
+        assert_eq!(denied_reply["error"]["code"], -32003);
+        assert!(denied_reply["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ollama_delete_model"));
+        let allowed_reply = replies
+            .iter()
+            .find(|r| r["id"] == 3)
+            .expect("allowed reply");
+        assert_eq!(allowed_reply["result"]["called"], "ollama_chat");
+
+        handle.shutdown();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

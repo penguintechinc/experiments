@@ -1470,10 +1470,8 @@ mod tests {
 
     #[test]
     fn test_connect_uds_with_retry_succeeds_after_delayed_bind() {
-        let sock_path = std::env::temp_dir().join(format!(
-            "gshell-guest-retry-ok-{}.sock",
-            std::process::id()
-        ));
+        let sock_path =
+            std::env::temp_dir().join(format!("gshell-guest-retry-ok-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&sock_path);
 
         let bind_path = sock_path.clone();
@@ -1512,12 +1510,9 @@ mod tests {
     fn test_connect_uds_with_retry_fails_immediately_on_non_transient_error() {
         let bad_path = Path::new("/dev/null/gshell-guest-non-transient.sock");
         let start = Instant::now();
-        let err = connect_uds_with_retry_for(
-            bad_path,
-            Duration::from_secs(5),
-            Duration::from_millis(50),
-        )
-        .expect_err("non-transient error should fail immediately");
+        let err =
+            connect_uds_with_retry_for(bad_path, Duration::from_secs(5), Duration::from_millis(50))
+                .expect_err("non-transient error should fail immediately");
         assert!(!matches!(
             err.kind(),
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused

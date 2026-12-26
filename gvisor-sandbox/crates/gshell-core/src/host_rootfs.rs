@@ -541,36 +541,36 @@ pub(crate) fn discover_codex_vendor_binaries(canon: &Path) -> Vec<PathBuf> {
 }
 
 /// Returns extra agent-specific host binary directories outside `PATH`.
-fn agent_extra_search_dirs(agent: AgentKind, home_dir: Option<&Path>) -> Vec<PathBuf> {
-    if agent == AgentKind::Agy {
-        if let Some(home) = home_dir {
-            return vec![home.join(".gemini/bin")];
-        }
-    }
-    Vec::new()
+fn agent_extra_search_dirs(agent: &AgentKind, home_dir: Option<&Path>) -> Vec<PathBuf> {
+    let Some(home) = home_dir else {
+        return Vec::new();
+    };
+    let spec = agent.resolve_spec();
+    spec.host_search_dirs
+        .into_iter()
+        .filter(|rel| rel != ".codex/packages/standalone/releases")
+        .map(|rel| home.join(rel))
+        .collect()
 }
 
 /// Returns `true` when `canon` is a regular file strictly inside an agent's
 /// safe binary-only subdirectory under a protected home dotdir.
-///
-/// Permits single-binary RO proxying (e.g. `~/.gemini/bin/agy` or
-/// `~/.codex/packages/standalone/releases/<ver>/bin/codex`) without exposing
-/// any sibling secrets or auth state under `~/.gemini` or `~/.codex`.
-fn is_allowed_agent_home_bin(agent: AgentKind, canon: &Path, home_dir: Option<&Path>) -> bool {
+fn is_allowed_agent_home_bin(agent: &AgentKind, canon: &Path, home_dir: Option<&Path>) -> bool {
     let Some(home) = home_dir else {
         return false;
     };
     if !canon.is_file() {
         return false;
     }
-    let rel = match agent {
-        AgentKind::Agy => ".gemini/bin",
-        AgentKind::Codex => ".codex/packages/standalone/releases",
-        _ => return false,
-    };
-    let raw_dir = home.join(rel);
-    let canon_dir = fs::canonicalize(&raw_dir).unwrap_or(raw_dir);
-    canon != canon_dir && canon.starts_with(&canon_dir)
+    let spec = agent.resolve_spec();
+    for rel in spec.host_search_dirs {
+        let raw_dir = home.join(rel);
+        let canon_dir = fs::canonicalize(&raw_dir).unwrap_or(raw_dir);
+        if canon != canon_dir && canon.starts_with(&canon_dir) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Discovers coding agents installed on the host across `PATH` and safe user bin directories.
@@ -581,11 +581,11 @@ pub fn discover_host_agents(
     home_dir: Option<&Path>,
 ) -> Vec<AgentKind> {
     let mut found = Vec::new();
-    for agent in AgentKind::ALL {
+    for agent in AgentKind::all_registered() {
         let name = agent.binary_name();
-        let extra_dirs = agent_extra_search_dirs(agent, home_dir);
+        let extra_dirs = agent_extra_search_dirs(&agent, home_dir);
         let dirs = agent_search_dirs(host_path_env, home_dir, &extra_dirs);
-        if dirs.iter().any(|d| is_executable_file(&d.join(name))) {
+        if dirs.iter().any(|d| is_executable_file(&d.join(&name))) {
             found.push(agent);
         }
     }
@@ -721,7 +721,7 @@ pub fn plan_host_rootfs(
     let mut active_agent_found: Option<PathBuf> = None;
     let mut active_agent_canon: Option<PathBuf> = None;
     let mut active_agent_guest_exec: Option<PathBuf> = None;
-    if let Some(agent) = active_agent {
+    if let Some(ref agent) = active_agent {
         let extra_dirs = agent_extra_search_dirs(agent, home_dir);
         let search_dirs = agent_search_dirs(host_path_env, home_dir, &extra_dirs);
         let found = search_dirs
@@ -757,7 +757,7 @@ pub fn plan_host_rootfs(
         } else {
             if !is_covered_by_binds(&canon, &binds, &symlinks) {
                 let mut mounted_pkg_dir = false;
-                if agent == AgentKind::Codex {
+                if *agent == AgentKind::Codex {
                     if let Some(openai_dir) = find_enclosing_openai_scope_dir(&canon) {
                         if openai_dir.is_dir()
                             && !is_forbidden_host_secret_path(&openai_dir, home_dir)
@@ -840,9 +840,9 @@ pub fn plan_host_rootfs(
 
     // 7. Unselected agent isolation across all guest PATH directories.
     let mut extra_deny_paths: BTreeSet<String> = BTreeSet::new();
-    if let Some(active) = active_agent {
-        for other in AgentKind::ALL {
-            if other == active {
+    if let Some(ref active) = active_agent {
+        for other in AgentKind::all_registered() {
+            if &other == active {
                 continue;
             }
             for dir_str in &guest_path_dirs {
@@ -896,9 +896,9 @@ pub fn plan_host_rootfs(
         }
     };
     for bin_name in policy_binary_names {
-        if let Some(active) = active_agent {
+        if let Some(ref active) = active_agent {
             if let Ok(owner) = AgentKind::parse(bin_name) {
-                if owner != active {
+                if &owner != active {
                     continue;
                 }
             }
@@ -920,24 +920,24 @@ pub fn plan_host_rootfs(
             }
         }
     }
-    if let Some(active) = active_agent {
+    if let Some(ref active) = active_agent {
         let bin_name = active.binary_name();
         if let Some(ref guest_exec) = active_agent_guest_exec {
-            record_alias(&mut binary_aliases, bin_name, guest_exec);
+            record_alias(&mut binary_aliases, &bin_name, guest_exec);
         }
         if let Some(ref found) = active_agent_found {
-            record_alias(&mut binary_aliases, bin_name, found);
+            record_alias(&mut binary_aliases, &bin_name, found);
         }
         if let Some(ref canon) = active_agent_canon {
-            record_alias(&mut binary_aliases, bin_name, canon);
+            record_alias(&mut binary_aliases, &bin_name, canon);
             if let Some(guest_mapped) = map_host_path_to_guest_path(canon, &binds) {
-                record_alias(&mut binary_aliases, bin_name, &guest_mapped);
+                record_alias(&mut binary_aliases, &bin_name, &guest_mapped);
             }
-            if active == AgentKind::Codex {
+            if *active == AgentKind::Codex {
                 for vendor_bin in discover_codex_vendor_binaries(canon) {
-                    record_alias(&mut binary_aliases, bin_name, &vendor_bin);
+                    record_alias(&mut binary_aliases, &bin_name, &vendor_bin);
                     if let Some(guest_mapped) = map_host_path_to_guest_path(&vendor_bin, &binds) {
-                        record_alias(&mut binary_aliases, bin_name, &guest_mapped);
+                        record_alias(&mut binary_aliases, &bin_name, &guest_mapped);
                     }
                 }
             }

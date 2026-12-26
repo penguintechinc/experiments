@@ -128,10 +128,17 @@ pub fn discover_overlay_files(
         seen.insert(canon_base);
     }
 
+    let plugins_on = crate::flags::FeatureFlags::load().plugins_enabled();
     let mut out = Vec::new();
     let mut push_if_new = |candidate: PathBuf| {
         if !candidate.is_file() {
             return;
+        }
+        if !plugins_on {
+            let fname = candidate.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if fname.starts_with("15-profile-") || fname.starts_with("30-plugin-") {
+                return;
+            }
         }
         let key = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
         if seen.insert(key) {
@@ -885,6 +892,7 @@ pub fn merge_policy_values(mut base: Value, mut overlay: Value) -> Result<Value,
             }
             let add_headers = srv_ov.remove("headers");
             let add_auth = srv_ov.remove("auth");
+            let add_isolation = srv_ov.remove("isolation");
             let dst_entry = mcp_base
                 .entry(srv_key.clone())
                 .or_insert_with(|| Value::Object(Map::new()));
@@ -907,6 +915,26 @@ pub fn merge_policy_values(mut base: Value, mut overlay: Value) -> Result<Value,
             }
             if let Some(auth_val) = add_auth {
                 merge_shallow_object_field(dst_srv, "auth", auth_val, &ctx)?;
+            }
+            if let Some(iso_val) = add_isolation {
+                if iso_val.is_null() {
+                    dst_srv.remove("isolation");
+                } else {
+                    let iso_ov = iso_val
+                        .as_object()
+                        .ok_or_else(|| format!("{ctx}.isolation overlay must be a mapping"))?;
+                    let dst_iso_entry = dst_srv
+                        .entry("isolation".to_string())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    let dst_iso = as_object_mut(dst_iso_entry, &format!("{ctx}.isolation"))?;
+                    for (k, v) in iso_ov {
+                        if v.is_null() {
+                            dst_iso.remove(k);
+                        } else {
+                            dst_iso.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
             }
             for (k, v) in srv_ov.iter() {
                 dst_srv.insert(k.clone(), v.clone());
@@ -1194,5 +1222,129 @@ mcp_servers:
         );
         assert_eq!(merged["mcp_servers"]["local_api"]["allow_private"], true);
         assert!(merged["mcp_servers"].get("obsolete").is_none());
+    }
+
+    #[test]
+    fn test_merge_policy_mcp_isolation_partial_and_reset() {
+        let base = parse_yaml(
+            r#"
+version: 1
+mcp_servers:
+  ollama:
+    transport: stdio
+    command: ~/.claude/mcp/ollama/.venv/bin/python3
+    args: [~/.claude/mcp/ollama/mcp-server.py]
+    isolation:
+      mode: os
+      fs_ro: [~/.claude/mcp/ollama]
+      allow_loopback: true
+      allow_tcp_ports: [11434]
+"#,
+        )
+        .expect("parse base");
+        let ov_partial = parse_yaml(
+            r#"
+mcp_servers:
+  ollama:
+    isolation:
+      mode: host
+      allow_tcp_ports: null
+"#,
+        )
+        .expect("parse partial");
+        let merged = merge_policy_values(base.clone(), ov_partial).expect("merge partial");
+        assert_eq!(
+            merged["mcp_servers"]["ollama"]["command"],
+            "~/.claude/mcp/ollama/.venv/bin/python3"
+        );
+        assert_eq!(merged["mcp_servers"]["ollama"]["isolation"]["mode"], "host");
+        assert_eq!(
+            merged["mcp_servers"]["ollama"]["isolation"]["fs_ro"],
+            serde_json::json!(["~/.claude/mcp/ollama"])
+        );
+        assert!(merged["mcp_servers"]["ollama"]["isolation"]
+            .get("allow_tcp_ports")
+            .is_none());
+
+        let ov_reset = parse_yaml(
+            r#"
+mcp_servers:
+  ollama:
+    isolation: null
+"#,
+        )
+        .expect("parse reset");
+        let reset = merge_policy_values(base, ov_reset).expect("merge reset");
+        assert!(reset["mcp_servers"]["ollama"].get("isolation").is_none());
+    }
+
+    #[test]
+    fn test_discover_overlay_files_respects_disable_plugins_flag() {
+        let root = temp_dir("plugins-flag");
+        let cache = root.join("cache");
+        let gshell_cache = cache.join("gshell");
+        fs::create_dir_all(&gshell_cache).expect("mkdir cache");
+        fs::write(
+            gshell_cache.join("flags.json"),
+            r#"{"flags":{"gshell.disable-plugins":true}}"#,
+        )
+        .expect("write flags");
+
+        let org_dir = root.join("org");
+        let user_dir = root.join("user");
+        fs::create_dir_all(org_dir.join("policy.d")).expect("mkdir org");
+        fs::create_dir_all(user_dir.join("policy.d")).expect("mkdir user");
+        let base = user_dir.join("agent-policy.yaml");
+        fs::write(&base, "version: 1\n").expect("write base");
+        fs::write(
+            user_dir.join("policy.d/10-profile-keep.yaml"),
+            "version: 1\n",
+        )
+        .expect("write 10-profile");
+        fs::write(
+            user_dir.join("policy.d/15-profile-skip.yaml"),
+            "version: 1\n",
+        )
+        .expect("write 15-profile");
+        fs::write(
+            user_dir.join("policy.d/30-plugin-skip.yaml"),
+            "version: 1\n",
+        )
+        .expect("write 30-plugin");
+        fs::write(
+            user_dir.join("policy.d/50-windows-host.yaml"),
+            "version: 1\n",
+        )
+        .expect("write 50-windows");
+        fs::write(
+            user_dir.join("policy.d/90-mcp-overrides.yaml"),
+            "version: 1\n",
+        )
+        .expect("write 90-mcp");
+
+        let prev = env::var_os("XDG_CACHE_HOME");
+        unsafe {
+            env::set_var("XDG_CACHE_HOME", &cache);
+        }
+        let found =
+            discover_overlay_files(&base, LayerKind::Policy, Some(&org_dir)).expect("discover");
+        match prev {
+            Some(v) => unsafe { env::set_var("XDG_CACHE_HOME", v) },
+            None => unsafe { env::remove_var("XDG_CACHE_HOME") },
+        }
+
+        let names: Vec<String> = found
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(String::from))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "10-profile-keep.yaml",
+                "50-windows-host.yaml",
+                "90-mcp-overrides.yaml"
+            ]
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
