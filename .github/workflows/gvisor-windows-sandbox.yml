@@ -1,0 +1,105 @@
+# Scoped CI for gvisor-windows-sandbox (gwshell).
+# - Linux tests run on the dal2alpha self-hosted runner group (no GitHub-hosted fallback).
+# - Windows native x86_64 and arm64 builds/tests run on manual workflow_dispatch (build_windows: true).
+# - Fork PRs are skipped on self-hosted runners. Every action is pinned by full 40-char commit SHA.
+name: gvisor-windows-sandbox
+
+on:
+  pull_request:
+    paths:
+      - 'gvisor-windows-sandbox/**'
+      - '.github/workflows/gvisor-windows-sandbox.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'gvisor-windows-sandbox/**'
+      - '.github/workflows/gvisor-windows-sandbox.yml'
+  workflow_dispatch:
+    inputs:
+      build_windows:
+        description: Build and test native Windows x86_64 and arm64 binaries (manual only)
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gvisor-windows-sandbox-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test-linux-dal2alpha:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on:
+      group: dal2alpha
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: gvisor-windows-sandbox
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Run static checks, unit tests, script tests, and smoke test
+        run: |
+          set -euo pipefail
+          bash scripts/check-no-stubs.sh
+          cargo test --workspace --locked
+          bash test/test-gwshell-scripts.sh
+          bash test/smoke-test.sh
+
+  build-windows-native:
+    if: github.event_name == 'workflow_dispatch' && inputs.build_windows == true
+    name: build windows-${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    defaults:
+      run:
+        working-directory: gvisor-windows-sandbox
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Build and test native Windows target
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          rustup target add "${{ matrix.target }}"
+          cargo build --release --workspace --locked --target "${{ matrix.target }}"
+          cargo test --workspace --locked --target "${{ matrix.target }}"
+
+      - name: Validate PowerShell helper syntax
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($f in @("scripts/setup-windows.ps1", "scripts/gwshell-wincred.ps1")) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f).Path, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              throw "PowerShell syntax errors in ${f}: $($errors | Out-String)"
+            }
+          }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gwshell-${{ matrix.target }}
+          path: |
+            gvisor-windows-sandbox/target/${{ matrix.target }}/release/gwshell.exe
+            gvisor-windows-sandbox/scripts/gwshell-wincred.ps1
+            gvisor-windows-sandbox/scripts/setup-windows.ps1
+            gvisor-windows-sandbox/scripts/setup-orca-windows.py
+          if-no-files-found: error
+          retention-days: 14

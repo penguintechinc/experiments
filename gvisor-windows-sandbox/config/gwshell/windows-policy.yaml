@@ -1,0 +1,29 @@
+# Windows-host overlay fragment for gshell / runsc running inside WSL2 or WSL3.
+# Installed to ~/.config/gshell/policy.d/50-windows-host.yaml by scripts/setup-wsl-backend.sh.
+#
+# Adds Wine / Wine64 / Box64 binary identity entries for x86, x86_64, and arm64
+# Windows PE execution inside gVisor, and declares the read-only mount target
+# used for Windows-installed applications.
+
+filesystem_policy:
+  read_only:
+    - /run/gwshell/winapp
+
+network_policies:
+  github:
+    binaries:
+      - path: /usr/bin/wine64
+      - path: /usr/lib/wine/wine64
+      - path: /usr/bin/wine
+      - path: /usr/lib/wine/wine
+      - path: /usr/bin/box64
+      - path: /usr/local/bin/box64
+
+  package_registries:
+    binaries:
+      - path: /usr/bin/wine64
+      - path: /usr/lib/wine/wine64
+      - path: /usr/bin/wine
+      - path: /usr/lib/wine/wine
+      - path: /usr/bin/box64
+      - path: /usr/local/bin/box64
