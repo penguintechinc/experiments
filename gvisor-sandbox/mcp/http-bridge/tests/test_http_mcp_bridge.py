@@ -523,6 +523,100 @@ class HttpMcpBridgeTestCase(unittest.TestCase):
         self.assertNotIn("Authorization", redirected.headers)
         self.assertNotIn("Authorization", redirected.unredirected_hdrs)
 
+    def test_policy_overlay_merge_disabled_and_host_stdio(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            cfg = root / "cfg"
+            org = root / "org"
+            (cfg / "policy.d").mkdir(parents=True)
+            (org / "policy.d").mkdir(parents=True)
+            bin_dir = home / ".local" / "bin"
+            bin_dir.mkdir(parents=True)
+
+            mock_srv = bin_dir / "mock-paf.py"
+            mock_srv.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "line = sys.stdin.readline().strip()\n"
+                "print(json.dumps({'echo': json.loads(line), 'home': os.environ.get('HOME'), "
+                "'sandbox': os.environ.get('GSHELL_SANDBOX'), "
+                "'secret_present': 'ANTHROPIC_API_KEY' in os.environ, "
+                "'path_has_local_bin': '.local/bin' in os.environ.get('PATH', '')}), flush=True)\n",
+                encoding="utf-8",
+            )
+            mock_srv.chmod(stat.S_IRWXU)
+
+            (cfg / "agent-policy.yaml").write_text("version: 1\n", encoding="utf-8")
+            (org / "policy.d" / "10-paf.yaml").write_text(
+                "mcp_servers:\n"
+                "  phone-a-friend:\n"
+                "    transport: stdio\n"
+                "    command: ~/.local/bin/mock-paf.py\n"
+                "    env_pass_through:\n"
+                "      - HOME\n",
+                encoding="utf-8",
+            )
+            (cfg / "policy.d" / "90-toggle.yaml").write_text(
+                "mcp_servers:\n"
+                "  disabled-srv:\n"
+                "    transport: stdio\n"
+                "    command: ~/.local/bin/mock-paf.py\n"
+                "    enabled: false\n",
+                encoding="utf-8",
+            )
+
+            env = {
+                **os.environ,
+                "HOME": str(home),
+                "GSHELL_CONFIG_DIR": str(cfg),
+                "GSHELL_ORG_CONFIG_DIR": str(org),
+                "GSHELL_SANDBOX": "0",
+                "ANTHROPIC_API_KEY": "sk-must-not-leak",
+            }
+            st = subprocess.run(
+                [sys.executable, str(BRIDGE_PATH), "--server", "phone-a-friend", "--status", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=5.0,
+                check=False,
+            )
+            self.assertEqual(st.returncode, 0, st.stderr)
+            st_json = json.loads(st.stdout)
+            self.assertEqual(st_json["transport"], "stdio")
+            self.assertTrue(st_json["command_exists"])
+            self.assertEqual(st_json["command"], str(mock_srv))
+
+            run_ok = subprocess.run(
+                [sys.executable, str(BRIDGE_PATH), "--server", "phone-a-friend"],
+                input='{"ping": 42}\n',
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=5.0,
+                check=False,
+            )
+            self.assertEqual(run_ok.returncode, 0, run_ok.stderr)
+            out = json.loads(run_ok.stdout.strip())
+            self.assertEqual(out["echo"], {"ping": 42})
+            self.assertEqual(out["home"], str(home))
+            self.assertEqual(out["sandbox"], "0")
+            self.assertFalse(out["secret_present"])
+            self.assertTrue(out["path_has_local_bin"])
+
+            run_dis = subprocess.run(
+                [sys.executable, str(BRIDGE_PATH), "--server", "disabled-srv"],
+                input="",
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=5.0,
+                check=False,
+            )
+            self.assertNotEqual(run_dis.returncode, 0)
+            self.assertIn("disabled in policy", run_dis.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

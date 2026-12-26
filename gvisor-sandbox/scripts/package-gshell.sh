@@ -132,6 +132,14 @@ copy_common_assets() {
     install -m 0644 "$b" "${target_cfg}/examples/$(basename "$b")"
   done
 
+  if [ -d "${repo_root}/.gshell-plugin" ] && [ -d "${repo_root}/plugins" ]; then
+    local target_mkt
+    target_mkt="$(dirname "$target_cfg")/marketplace"
+    mkdir -p "$target_mkt"
+    cp -R "${repo_root}/.gshell-plugin" "${target_mkt}/.gshell-plugin"
+    cp -R "${repo_root}/plugins" "${target_mkt}/plugins"
+  fi
+
   install -m 0644 "${repo_root}/README.md" "${target_doc}/README.md"
   if [ -f "${repo_root}/../LICENSE" ]; then
     install -m 0644 "${repo_root}/../LICENSE" "${target_doc}/LICENSE"
@@ -168,8 +176,8 @@ stage_linux_root() {
     "${stage_root}/usr/share/doc/gshell"
   write_apparmor_profile "${stage_root}/etc/apparmor.d/gshell"
   write_systemd_unit "${stage_root}/usr/lib/systemd/user/penguintech-gshelld.service"
-  mkdir -p "${stage_root}/etc/gshell/tools.d" "${stage_root}/etc/gshell/policy.d"
-  chmod 0755 "${stage_root}/etc/gshell/tools.d" "${stage_root}/etc/gshell/policy.d"
+  mkdir -p "${stage_root}/etc/gshell/tools.d" "${stage_root}/etc/gshell/policy.d" "${stage_root}/etc/gshell/harnesses.d"
+  chmod 0755 "${stage_root}/etc/gshell/tools.d" "${stage_root}/etc/gshell/policy.d" "${stage_root}/etc/gshell/harnesses.d"
 }
 
 write_linux_postinst() {
@@ -177,7 +185,7 @@ write_linux_postinst() {
   cat > "$dst" <<'EOF'
 #!/bin/sh
 set -eu
-mkdir -p /etc/gshell/tools.d /etc/gshell/policy.d
+mkdir -p /etc/gshell/tools.d /etc/gshell/policy.d /etc/gshell/harnesses.d
 if [ -f /etc/apparmor.d/gshell ] && [ -d /sys/kernel/security/apparmor ] && command -v apparmor_parser >/dev/null 2>&1; then
   apparmor_parser -Q -T -K /etc/apparmor.d/gshell
   apparmor_parser -r /etc/apparmor.d/gshell
@@ -287,6 +295,10 @@ lines = [
     '    type: "dir"',
     '    file_info:',
     '      mode: 0o755',
+    '  - dst: "/etc/gshell/harnesses.d"',
+    '    type: "dir"',
+    '    file_info:',
+    '      mode: 0o755',
 ]
 for dirpath, _dirnames, filenames in os.walk(stage_root):
     for fn in sorted(filenames):
@@ -333,7 +345,7 @@ mkdir -p %{buildroot}
 cp -a ${stage_root}/. %{buildroot}/
 
 %post
-mkdir -p /etc/gshell/tools.d /etc/gshell/policy.d
+mkdir -p /etc/gshell/tools.d /etc/gshell/policy.d /etc/gshell/harnesses.d
 if [ -f /etc/apparmor.d/gshell ] && [ -d /sys/kernel/security/apparmor ] && command -v apparmor_parser >/dev/null 2>&1; then
   apparmor_parser -Q -T -K /etc/apparmor.d/gshell
   apparmor_parser -r /etc/apparmor.d/gshell
@@ -347,6 +359,7 @@ fi
 %files
 %dir /etc/gshell/tools.d
 %dir /etc/gshell/policy.d
+%dir /etc/gshell/harnesses.d
 %config(noreplace) /etc/apparmor.d/gshell
 /usr/bin/*
 /usr/share/gshell/*
@@ -400,7 +413,7 @@ PY
   cat > "${pkg_scripts}/postinstall" <<'EOF'
 #!/bin/sh
 set -eu
-mkdir -p /etc/gshell/tools.d /etc/gshell/policy.d
+mkdir -p /etc/gshell/tools.d /etc/gshell/policy.d /etc/gshell/harnesses.d
 EOF
   chmod 0755 "${pkg_scripts}/postinstall"
 

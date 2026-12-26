@@ -128,6 +128,12 @@ pub struct MacosSentryPlan {
     pub sentrydarwin_args: Vec<String>,
     /// Rendered Apple Seatbelt (`.sb`) profile string (empty if disabled by flag).
     pub seatbelt_profile: String,
+    /// Sanitized guest environment variables (`KEY=VAL`) using TCP upstream endpoints.
+    #[serde(default)]
+    pub guest_env: Vec<String>,
+    /// Command argv passed after `--` (wrapped in `gshell-guest` when present in rootfs).
+    #[serde(default)]
+    pub guest_args: Vec<String>,
 }
 
 /// Filename of the empty read-only regular file created in `bundle_dir` to mask files on Linux.
@@ -271,10 +277,14 @@ fn sbpl_path_variants(path: &Path) -> Vec<PathBuf> {
 }
 
 /// Builds the sanitized guest environment vector from policy, compile input, and flags.
+///
+/// Emits UDS upstream vars on Linux (`use_tcp_transport == false`) and TCP upstream
+/// vars on macOS (`use_tcp_transport == true`) so `gshell-guest` never sees both.
 fn build_sanitized_env(
     policy: &PolicyManifest,
     input: &SandboxCompileInput,
     flags: &FeatureFlags,
+    use_tcp_transport: bool,
 ) -> Vec<String> {
     let mut env_map = BTreeMap::new();
 
@@ -302,7 +312,7 @@ fn build_sanitized_env(
     if has_agent_mount && !path_val.starts_with(&agent_prefix) {
         *path_val = format!("{agent_prefix}{path_val}");
     }
-    if let Some(agent) = input.active_agent {
+    if let Some(ref agent) = input.active_agent {
         env_map.insert("GSHELL_AGENT".to_string(), agent.as_str().to_string());
     }
     if input.terminal && !env_map.contains_key("TERM") {
@@ -333,42 +343,48 @@ fn build_sanitized_env(
         format!("/run/gshell/{fallback_name}")
     };
 
-    env_map.insert(
-        "GSHELL_UPSTREAM_UDS".to_string(),
-        resolve_guest_uds(&input.egress_uds_host, "egress.sock"),
-    );
-    if input.mcp_uds_host.is_some() {
+    if use_tcp_transport {
+        if let Some(proxy_addr) = input.macos_proxy_addr {
+            env_map.insert("GSHELL_UPSTREAM_TCP".to_string(), proxy_addr.to_string());
+        }
+        if let Some(mcp_addr) = input.macos_mcp_addr {
+            env_map.insert("GSHELL_MCP_UPSTREAM_TCP".to_string(), mcp_addr.to_string());
+        }
+        if let Some(gw_addr) = input.macos_mcp_gateway_addr {
+            env_map.insert(
+                "GSHELL_MCP_GATEWAY_UPSTREAM_TCP".to_string(),
+                gw_addr.to_string(),
+            );
+        }
+        if let Some(gs_addr) = input.macos_git_sign_addr {
+            env_map.insert(
+                "GSHELL_GIT_SIGN_UPSTREAM_TCP".to_string(),
+                gs_addr.to_string(),
+            );
+        }
+    } else {
         env_map.insert(
-            "GSHELL_MCP_UPSTREAM_UDS".to_string(),
-            resolve_guest_uds(&input.mcp_uds_host, "mcp.sock"),
+            "GSHELL_UPSTREAM_UDS".to_string(),
+            resolve_guest_uds(&input.egress_uds_host, "egress.sock"),
         );
-    }
-    if let Some(mcp_addr) = input.macos_mcp_addr {
-        env_map.insert("GSHELL_MCP_UPSTREAM_TCP".to_string(), mcp_addr.to_string());
-    }
-    if input.mcp_gateway_uds_host.is_some() {
-        env_map.insert(
-            "GSHELL_MCP_GATEWAY_UPSTREAM_UDS".to_string(),
-            resolve_guest_uds(&input.mcp_gateway_uds_host, "mcp-gateway.sock"),
-        );
-    }
-    if let Some(gw_addr) = input.macos_mcp_gateway_addr {
-        env_map.insert(
-            "GSHELL_MCP_GATEWAY_UPSTREAM_TCP".to_string(),
-            gw_addr.to_string(),
-        );
-    }
-    if input.git_sign_uds_host.is_some() {
-        env_map.insert(
-            "GSHELL_GIT_SIGN_UPSTREAM_UDS".to_string(),
-            resolve_guest_uds(&input.git_sign_uds_host, "git-sign.sock"),
-        );
-    }
-    if let Some(gs_addr) = input.macos_git_sign_addr {
-        env_map.insert(
-            "GSHELL_GIT_SIGN_UPSTREAM_TCP".to_string(),
-            gs_addr.to_string(),
-        );
+        if input.mcp_uds_host.is_some() {
+            env_map.insert(
+                "GSHELL_MCP_UPSTREAM_UDS".to_string(),
+                resolve_guest_uds(&input.mcp_uds_host, "mcp.sock"),
+            );
+        }
+        if input.mcp_gateway_uds_host.is_some() {
+            env_map.insert(
+                "GSHELL_MCP_GATEWAY_UPSTREAM_UDS".to_string(),
+                resolve_guest_uds(&input.mcp_gateway_uds_host, "mcp-gateway.sock"),
+            );
+        }
+        if input.git_sign_uds_host.is_some() {
+            env_map.insert(
+                "GSHELL_GIT_SIGN_UPSTREAM_UDS".to_string(),
+                resolve_guest_uds(&input.git_sign_uds_host, "git-sign.sock"),
+            );
+        }
     }
     env_map.insert("HTTP_PROXY".to_string(), proxy_url.clone());
     env_map.insert("HTTPS_PROXY".to_string(), proxy_url.clone());
@@ -584,7 +600,11 @@ pub fn compile_linux_runsc(
             }
         };
 
-    push_fallback_uds_mount(&mut mounts, &input.egress_uds_host, "/run/gshell/egress.sock");
+    push_fallback_uds_mount(
+        &mut mounts,
+        &input.egress_uds_host,
+        "/run/gshell/egress.sock",
+    );
     push_fallback_uds_mount(&mut mounts, &input.mcp_uds_host, "/run/gshell/mcp.sock");
     push_fallback_uds_mount(
         &mut mounts,
@@ -684,7 +704,7 @@ pub fn compile_linux_runsc(
     }
 
     let allow_userns = policy.gvisor.allow_userns && flags.guest_userns_enabled();
-    let env = build_sanitized_env(policy, input, flags);
+    let env = build_sanitized_env(policy, input, flags, false);
     let empty_caps: Vec<String> = Vec::new();
     // gVisor's verifyRootUserMapping (matching Linux verify_root_map) requires
     // CAP_SETFCAP on PID-1 gshell-guest to map parent UID 0 -> child UID 1000
@@ -955,9 +975,25 @@ pub fn compile_macos_sentrydarwin(
         String::new()
     };
 
+    let guest_env = build_sanitized_env(policy, input, flags, true);
+    let guest_args = if input.rootfs_dir.join("usr/local/bin/gshell-guest").exists() {
+        let mut wrapped = vec![
+            "/usr/local/bin/gshell-guest".to_string(),
+            "--workdir".to_string(),
+            input.workdir_guest.clone(),
+            "--".to_string(),
+        ];
+        wrapped.extend(input.command.iter().cloned());
+        wrapped
+    } else {
+        input.command.clone()
+    };
+
     Ok(MacosSentryPlan {
         sentrydarwin_args: args,
         seatbelt_profile,
+        guest_env,
+        guest_args,
     })
 }
 
@@ -1443,6 +1479,44 @@ mod tests {
             .expect("deny hooks");
         assert!(allow_rw < deny_ro, "RO deny must follow RW allow");
         assert!(allow_rw < deny_hooks, "hooks deny must follow RW allow");
+
+        assert!(plan_on
+            .guest_env
+            .iter()
+            .any(|v| v == "GSHELL_UPSTREAM_TCP=127.0.0.1:3128"));
+        assert!(!plan_on
+            .guest_env
+            .iter()
+            .any(|v| v.starts_with("GSHELL_UPSTREAM_UDS=")));
+        assert_eq!(plan_on.guest_args, vec!["/bin/sh", "-c", "echo hi"]);
+
+        let mut gw_input = input.clone();
+        gw_input.macos_mcp_gateway_addr =
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 44123));
+        fs::create_dir_all(rootfs.join("usr/local/bin")).expect("mkdir bin");
+        fs::write(rootfs.join("usr/local/bin/gshell-guest"), b"elf").expect("write shim");
+        let plan_gw =
+            compile_macos_sentrydarwin(&policy, &gw_input, &flags_on).expect("compile macos gw");
+        assert!(plan_gw
+            .guest_env
+            .iter()
+            .any(|v| v == "GSHELL_MCP_GATEWAY_UPSTREAM_TCP=127.0.0.1:44123"));
+        assert!(!plan_gw
+            .guest_env
+            .iter()
+            .any(|v| v.starts_with("GSHELL_MCP_GATEWAY_UPSTREAM_UDS=")));
+        assert_eq!(
+            plan_gw.guest_args,
+            vec![
+                "/usr/local/bin/gshell-guest",
+                "--workdir",
+                "/workspace",
+                "--",
+                "/bin/sh",
+                "-c",
+                "echo hi"
+            ]
+        );
 
         let mut flags_off = FeatureFlags::default();
         flags_off

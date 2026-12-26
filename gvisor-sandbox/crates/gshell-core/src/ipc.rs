@@ -244,6 +244,9 @@ pub enum DaemonRequest {
         /// Resolved policy overlay YAML paths merged on top of `policy_path`.
         #[serde(default)]
         policy_overlays: Vec<String>,
+        /// Whether automatic org/user policy overlay discovery was disabled (`--no-overlays`).
+        #[serde(default)]
+        no_overlays: bool,
         /// Verified host binary aliases keyed by basename for zero-overlay host mode.
         #[serde(default)]
         extra_binary_aliases: BTreeMap<String, Vec<String>>,
@@ -593,6 +596,7 @@ mod tests {
             require_hmac: true,
             agent: Some(AgentKind::Claude),
             policy_overlays: vec!["/tmp/ov.yaml".to_string()],
+            no_overlays: false,
             extra_binary_aliases: aliases,
             orca: None,
         };
@@ -722,6 +726,7 @@ mod tests {
             require_hmac: true,
             agent: None,
             policy_overlays: Vec::new(),
+            no_overlays: false,
             extra_binary_aliases: BTreeMap::new(),
             orca: Some(labels.clone()),
         };

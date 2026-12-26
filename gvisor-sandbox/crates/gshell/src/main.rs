@@ -11,7 +11,8 @@ mod userns;
 use cli::{
     default_agents_dir, default_oci_cache_dir, default_policy_path, default_rootfs_dir,
     default_tools_manifest_path, find_companion_binary, find_executable_on_path, parse_cli,
-    resolve_effective_overlays, CliCommand, DaemonAction, RootfsCommand, ToolsCommand,
+    resolve_effective_overlays, CliCommand, DaemonAction, HarnessCommand, MarketplaceCommand,
+    McpCommand, PluginCommand, RootfsCommand, ToolsCommand,
 };
 use gshell_core::agent::{AgentKind, GUEST_AGENT_MOUNT_DIR};
 use gshell_core::flags::FeatureFlags;
@@ -19,10 +20,19 @@ use gshell_core::host_rootfs::{discover_host_agents, resolve_rootfs_mode, Effect
 use gshell_core::ipc::{
     default_control_socket_path, send_daemon_request, DaemonRequest, DaemonResponse, OrcaLabels,
 };
-use gshell_core::layering::LayerKind;
+use gshell_core::layering::{merge_policy_values, LayerKind};
 use gshell_core::oci_pull::pull_and_extract_oci_base;
 use gshell_core::peer_cred::write_secret_file_0600;
-use gshell_core::policy::PolicyManifest;
+use gshell_core::plugin::{
+    add_marketplace, build_plugin_packages, install_plugins, list_available_plugins,
+    list_installed_plugins, list_marketplaces, remove_marketplace, resolve_plugin_spec,
+    set_plugin_enabled, uninstall_plugins, update_marketplaces, validate_plugin_dir,
+    validate_plugin_dir_for_target, HostPlatform, PluginArch, PluginTarget,
+};
+use gshell_core::policy::{
+    expand_mcp_tilde_path, is_valid_mcp_server_name, resolve_host_home_dir, McpIsolationMode,
+    PolicyManifest,
+};
 use gshell_core::telemetry::TelemetryHandle;
 use gshell_core::tools::{
     normalize_guest_arch, stage_agent_host_overlays, stage_host_overlays, verify_linux_elf_arch,
@@ -84,6 +94,9 @@ fn dispatch(telemetry: &TelemetryHandle, raw_args: Vec<String>) -> Result<i32, S
         CliCommand::Tools(sub) => cmd_tools(sub),
         CliCommand::Rootfs(sub) => cmd_rootfs(sub),
         CliCommand::Daemon(action) => cmd_daemon(action),
+        CliCommand::Mcp(sub) => cmd_mcp(sub),
+        CliCommand::Plugin(sub) => cmd_plugin(sub),
+        CliCommand::Harness(sub) => cmd_harness(sub),
         CliCommand::Doctor { json } => cmd_doctor(json),
         CliCommand::Healthcheck => cmd_healthcheck(),
         CliCommand::SandboxRegister {
@@ -436,7 +449,7 @@ fn cmd_tools(sub: ToolsCommand) -> Result<i32, String> {
             let _ = tm.render_provision_script(norm_arch, None)?;
             let selected_agents = select_manifest_agents(&tm, &agents);
             for agent in &selected_agents {
-                let _ = tm.render_agent_provision_script(*agent, norm_arch)?;
+                let _ = tm.render_agent_provision_script(agent, norm_arch)?;
             }
             let Some(rootfs) = rootfs else {
                 println!(
@@ -565,7 +578,7 @@ fn cmd_tools(sub: ToolsCommand) -> Result<i32, String> {
             for agent in select_manifest_agents(&tm, &agents) {
                 let stage_dir = agents_dir.join(agent.as_str());
                 let agent_staged =
-                    stage_agent_host_overlays(&tm, agent, &stage_dir, norm_arch, &search_dirs)?;
+                    stage_agent_host_overlays(&tm, &agent, &stage_dir, norm_arch, &search_dirs)?;
                 for path in agent_staged {
                     println!("staged ({}): {path}", agent.as_str());
                 }
@@ -588,7 +601,7 @@ fn cmd_tools(sub: ToolsCommand) -> Result<i32, String> {
             let tm = load_valid_tools_manifest(&manifest, &effective_overlays)?;
             let norm_arch = normalize_guest_arch(&arch)?;
             if agents.len() == 1 && tool.is_none() {
-                let agent = agents[0];
+                let agent = &agents[0];
                 let Some(script) = tm.render_agent_provision_script(agent, norm_arch)? else {
                     println!(
                         "No npm/binary provisioning script declared for agent '{}'.",
@@ -683,7 +696,7 @@ fn cmd_rootfs(sub: RootfsCommand) -> Result<i32, String> {
             let selected_agents = select_manifest_agents(&tm, &agents);
             let mut agent_scripts = serde_json::Map::new();
             for agent in &selected_agents {
-                if let Some(a_script) = tm.render_agent_provision_script(*agent, norm_arch)? {
+                if let Some(a_script) = tm.render_agent_provision_script(agent, norm_arch)? {
                     agent_scripts.insert(agent.as_str().to_string(), json!(a_script));
                 }
             }
@@ -723,7 +736,7 @@ fn cmd_rootfs(sub: RootfsCommand) -> Result<i32, String> {
                 }
                 agent_overlays_staged += stage_agent_atomic(
                     &tm,
-                    *agent,
+                    agent,
                     &rootfs,
                     &agents_dir,
                     norm_arch,
@@ -840,25 +853,23 @@ fn cmd_doctor(json_out: bool) -> Result<i32, String> {
     let systemd_run_found = find_executable_on_path("systemd-run").is_some();
     let sandbox_exec_found = find_executable_on_path("sandbox-exec").is_some();
 
-    let staged_agents: Vec<&'static str> = AgentKind::ALL
-        .iter()
-        .copied()
+    let staged_agents: Vec<String> = AgentKind::all_registered()
+        .into_iter()
         .filter(|a| a.is_staged_in(&agents_dir))
-        .map(AgentKind::as_str)
+        .map(|a| a.as_str().to_string())
         .collect();
-    let bundled_agents: Vec<&'static str> = AgentKind::ALL
-        .iter()
-        .copied()
+    let bundled_agents: Vec<String> = AgentKind::all_registered()
+        .into_iter()
         .filter(|a| a.is_bundled_in(&rootfs_dir))
-        .map(AgentKind::as_str)
+        .map(|a| a.as_str().to_string())
         .collect();
     let home_dir = env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let host_agents: Vec<&'static str> =
+    let host_agents: Vec<String> =
         discover_host_agents(env::var_os("PATH").as_deref(), home_dir.as_deref())
             .into_iter()
-            .map(AgentKind::as_str)
+            .map(|a| a.as_str().to_string())
             .collect();
     let loaded_policy = PolicyManifest::load_with_overlays(&policy_path, &policy_overlays).ok();
     let policy_mode = loaded_policy
@@ -901,8 +912,9 @@ fn cmd_doctor(json_out: bool) -> Result<i32, String> {
                     "status unavailable".to_string()
                 };
                 mcp_servers_text.push(format!(
-                    "{name}: http {} — {auth_summary}",
-                    rule.url.as_deref().unwrap_or("-")
+                    "{name}: http {} [isolation={}] — {auth_summary}",
+                    rule.url.as_deref().unwrap_or("-"),
+                    rule.isolation.mode.as_str()
                 ));
                 mcp_servers_report.insert(
                     name,
@@ -910,6 +922,8 @@ fn cmd_doctor(json_out: bool) -> Result<i32, String> {
                         "transport": "http",
                         "url": rule.url,
                         "auth_mode": rule.auth.mode,
+                        "isolation": rule.isolation.mode.as_str(),
+                        "tools_filtered": !rule.allow_tools.is_empty() || !rule.deny_tools.is_empty(),
                         "status": status,
                     }),
                 );
@@ -917,11 +931,12 @@ fn cmd_doctor(json_out: bool) -> Result<i32, String> {
                 let cmd_exists = rule
                     .command
                     .as_deref()
-                    .map(|c| Path::new(c).is_file())
+                    .map(|c| expand_mcp_tilde_path(c, home_dir.as_deref()).is_file())
                     .unwrap_or(false);
                 mcp_servers_text.push(format!(
-                    "{name}: stdio {} ({})",
+                    "{name}: stdio {} [isolation={}] ({})",
                     rule.command.as_deref().unwrap_or("-"),
+                    rule.isolation.mode.as_str(),
                     if cmd_exists { "ok" } else { "missing" }
                 ));
                 mcp_servers_report.insert(
@@ -930,6 +945,8 @@ fn cmd_doctor(json_out: bool) -> Result<i32, String> {
                         "transport": "stdio",
                         "command": rule.command,
                         "command_exists": cmd_exists,
+                        "isolation": rule.isolation.mode.as_str(),
+                        "tools_filtered": !rule.allow_tools.is_empty() || !rule.deny_tools.is_empty(),
                     }),
                 );
             }
@@ -1181,6 +1198,7 @@ fn cmd_sandbox_register(
             require_hmac: true,
             agent,
             policy_overlays: overlay_strings,
+            no_overlays,
             extra_binary_aliases: BTreeMap::new(),
             orca: OrcaLabels::from_process_env(),
         },
@@ -1234,6 +1252,1685 @@ fn cmd_sandbox_register(
         }
         DaemonResponse::Error { message } => Err(message),
         other => Err(format!("unexpected response from gshelld: {other:?}")),
+    }
+}
+
+/// Manages declarative `mcp_servers:` selection and syncs agent MCP configs.
+fn cmd_mcp(sub: McpCommand) -> Result<i32, String> {
+    match sub {
+        McpCommand::List {
+            policy_path,
+            policy_overlays,
+            no_overlays,
+            json,
+        } => cmd_mcp_list(&policy_path, &policy_overlays, no_overlays, json),
+        McpCommand::Enable {
+            name,
+            agents,
+            no_sync,
+            json,
+        } => cmd_mcp_toggle(&name, true, &agents, no_sync, json),
+        McpCommand::Disable {
+            name,
+            no_sync,
+            json,
+        } => cmd_mcp_toggle(&name, false, &[], no_sync, json),
+        McpCommand::Isolate {
+            name,
+            mode,
+            compatibility,
+            fs_ro,
+            fs_rw,
+            allow_loopback,
+            allow_network,
+            allow_tcp_ports,
+            allow_tools,
+            deny_tools,
+            reset,
+            json,
+        } => cmd_mcp_isolate(
+            &name,
+            mode,
+            compatibility.as_deref(),
+            &fs_ro,
+            &fs_rw,
+            allow_loopback,
+            allow_network,
+            &allow_tcp_ports,
+            &allow_tools,
+            &deny_tools,
+            reset,
+            json,
+        ),
+        McpCommand::Sync {
+            policy_path,
+            policy_overlays,
+            no_overlays,
+            agents,
+            target_homes,
+            all,
+            force,
+            dry_run,
+            json,
+        } => cmd_mcp_sync(
+            &policy_path,
+            &policy_overlays,
+            no_overlays,
+            &agents,
+            &target_homes,
+            all,
+            force,
+            dry_run,
+            json,
+        ),
+    }
+}
+
+fn cmd_mcp_list(
+    policy_path: &Path,
+    policy_overlays: &[PathBuf],
+    no_overlays: bool,
+    json_out: bool,
+) -> Result<i32, String> {
+    let effective_overlays =
+        resolve_effective_overlays(policy_path, LayerKind::Policy, policy_overlays, no_overlays)?;
+    let policy = PolicyManifest::load_with_overlays(policy_path, &effective_overlays)
+        .map_err(|e| format!("failed to load policy {}: {e}", policy_path.display()))?;
+    if let Err(errs) = policy.validate() {
+        return Err(format!(
+            "invalid policy {}: {}",
+            policy_path.display(),
+            errs.join("; ")
+        ));
+    }
+    let home_dir = resolve_host_home_dir();
+    let mut rows = Vec::new();
+    for (name, rule) in &policy.mcp_servers {
+        let available = if rule.transport == "stdio" {
+            rule.command
+                .as_deref()
+                .map(|c| expand_mcp_tilde_path(c, home_dir.as_deref()).is_file())
+                .unwrap_or(false)
+        } else {
+            true
+        };
+        let target = if rule.transport == "stdio" {
+            rule.command.as_deref().unwrap_or("-").to_string()
+        } else {
+            rule.url.as_deref().unwrap_or("-").to_string()
+        };
+        rows.push(json!({
+            "name": name,
+            "enabled": rule.enabled,
+            "transport": rule.transport,
+            "isolation": rule.isolation.mode.as_str(),
+            "tools_filtered": !rule.allow_tools.is_empty() || !rule.deny_tools.is_empty(),
+            "agents": rule.agents,
+            "target": target,
+            "available": available,
+        }));
+    }
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "policy_path": policy_path,
+                "overlays": effective_overlays,
+                "mcp_servers": rows,
+            }))
+            .map_err(|e| format!("failed serializing MCP list: {e}"))?
+        );
+    } else if rows.is_empty() {
+        println!("No mcp_servers declared in {}", policy_path.display());
+    } else {
+        for row in &rows {
+            let name = row["name"].as_str().unwrap_or("-");
+            let enabled = if row["enabled"].as_bool().unwrap_or(false) {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            let transport = row["transport"].as_str().unwrap_or("-");
+            let isolation = row["isolation"].as_str().unwrap_or("host");
+            let filtered = if row["tools_filtered"].as_bool().unwrap_or(false) {
+                " tools=filtered"
+            } else {
+                ""
+            };
+            let avail = if row["available"].as_bool().unwrap_or(false) {
+                "ok"
+            } else {
+                "missing"
+            };
+            let target = row["target"].as_str().unwrap_or("-");
+            let agents_str = row["agents"]
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_else(|| "all".to_string());
+            println!("{name:<24} {enabled:<9} {transport:<6} {avail:<8} isolation={isolation:<4}{filtered} agents={agents_str} target={target}");
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_mcp_toggle(
+    name: &str,
+    enable: bool,
+    agents: &[AgentKind],
+    no_sync: bool,
+    json_out: bool,
+) -> Result<i32, String> {
+    if !is_valid_mcp_server_name(name) {
+        return Err(format!(
+            "invalid MCP server name '{name}' (expected [A-Za-z0-9._-]{{1,64}})"
+        ));
+    }
+    let policy_path = default_policy_path();
+    let cfg_dir = policy_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let override_path = cfg_dir.join("policy.d").join("90-mcp-overrides.yaml");
+
+    let mut doc = if override_path.is_file() {
+        let raw = std::fs::read_to_string(&override_path)
+            .map_err(|e| format!("failed reading {}: {e}", override_path.display()))?;
+        gshell_core::yaml::parse_yaml(&raw)
+            .map_err(|e| format!("failed parsing {}: {e}", override_path.display()))?
+    } else {
+        json!({})
+    };
+    let root = doc
+        .as_object_mut()
+        .ok_or_else(|| format!("{} root must be a YAML mapping", override_path.display()))?;
+    let mcp_entry = root
+        .entry("mcp_servers".to_string())
+        .or_insert_with(|| json!({}));
+    let mcp_obj = mcp_entry.as_object_mut().ok_or_else(|| {
+        format!(
+            "{} mcp_servers must be a YAML mapping",
+            override_path.display()
+        )
+    })?;
+    let entry_val = mcp_obj.entry(name.to_string()).or_insert_with(|| json!({}));
+    let entry = entry_val.as_object_mut().ok_or_else(|| {
+        format!(
+            "{} mcp_servers.{name} must be a YAML mapping",
+            override_path.display()
+        )
+    })?;
+    entry.insert("enabled".to_string(), json!(enable));
+    if enable && !agents.is_empty() {
+        entry.insert(
+            "agents".to_string(),
+            json!(agents.iter().map(|a| a.as_str()).collect::<Vec<_>>()),
+        );
+    }
+
+    if let Some(parent) = override_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+    }
+    let rendered = gshell_core::yaml::to_yaml(&doc);
+    std::fs::write(&override_path, rendered)
+        .map_err(|e| format!("failed writing {}: {e}", override_path.display()))?;
+
+    let sock = default_control_socket_path();
+    let reload_status = if sock.exists() {
+        match send_daemon_request(&sock, &DaemonRequest::Reload) {
+            Ok(DaemonResponse::Ok { message }) => format!("ok: {message}"),
+            Ok(DaemonResponse::Error { message }) => format!("error: {message}"),
+            Ok(other) => format!("unexpected: {other:?}"),
+            Err(err) => format!("error: {err}"),
+        }
+    } else {
+        "daemon_not_running".to_string()
+    };
+
+    let sync_report = if !no_sync && policy_path.is_file() {
+        let all_agents = AgentKind::all_registered();
+        let eff_overlays = resolve_effective_overlays(&policy_path, LayerKind::Policy, &[], false)?;
+        let policy = PolicyManifest::load_with_overlays(&policy_path, &eff_overlays)
+            .map_err(|e| format!("failed reloading {}: {e}", policy_path.display()))?;
+        if let Err(errs) = policy.validate() {
+            return Err(format!(
+                "override produced invalid policy {}: {}",
+                policy_path.display(),
+                errs.join("; ")
+            ));
+        }
+        Some(sync_mcp_agent_configs_with_windows(
+            &policy,
+            &all_agents,
+            resolve_host_home_dir().as_deref(),
+            &[],
+            false,
+            false,
+            false,
+        )?)
+    } else {
+        None
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "server": name,
+                "enabled": enable,
+                "override_file": override_path,
+                "daemon_reload": reload_status,
+                "sync": sync_report,
+            }))
+            .map_err(|e| format!("failed serializing toggle result: {e}"))?
+        );
+    } else {
+        println!(
+            "{} MCP server '{name}' in {} (daemon_reload: {reload_status})",
+            if enable { "Enabled" } else { "Disabled" },
+            override_path.display()
+        );
+    }
+    Ok(0)
+}
+
+/// Updates `policy.d/90-mcp-overrides.yaml` with isolation/tool-filter settings for one MCP.
+#[allow(clippy::too_many_arguments)]
+fn apply_mcp_isolate_override(
+    doc: &mut serde_json::Value,
+    name: &str,
+    mode: Option<McpIsolationMode>,
+    compatibility: Option<&str>,
+    fs_ro: &[String],
+    fs_rw: &[String],
+    allow_loopback: Option<bool>,
+    allow_network: Option<bool>,
+    allow_tcp_ports: &[u16],
+    allow_tools: &[String],
+    deny_tools: &[String],
+    reset: bool,
+    ctx: &str,
+) -> Result<(), String> {
+    let root = doc
+        .as_object_mut()
+        .ok_or_else(|| format!("{ctx} root must be a YAML mapping"))?;
+    let mcp_entry = root
+        .entry("mcp_servers".to_string())
+        .or_insert_with(|| json!({}));
+    let mcp_obj = mcp_entry
+        .as_object_mut()
+        .ok_or_else(|| format!("{ctx} mcp_servers must be a YAML mapping"))?;
+    let entry_val = mcp_obj.entry(name.to_string()).or_insert_with(|| json!({}));
+    let entry = entry_val
+        .as_object_mut()
+        .ok_or_else(|| format!("{ctx} mcp_servers.{name} must be a YAML mapping"))?;
+
+    if reset {
+        entry.remove("isolation");
+        entry.remove("allow_tools");
+        entry.remove("deny_tools");
+    }
+
+    let has_iso_edit = mode.is_some()
+        || compatibility.is_some()
+        || !fs_ro.is_empty()
+        || !fs_rw.is_empty()
+        || allow_loopback.is_some()
+        || allow_network.is_some()
+        || !allow_tcp_ports.is_empty();
+    if has_iso_edit {
+        let iso_val = entry
+            .entry("isolation".to_string())
+            .or_insert_with(|| json!({}));
+        let iso = iso_val
+            .as_object_mut()
+            .ok_or_else(|| format!("{ctx} mcp_servers.{name}.isolation must be a YAML mapping"))?;
+        if let Some(m) = mode {
+            iso.insert("mode".to_string(), json!(m.as_str()));
+        }
+        if let Some(c) = compatibility {
+            iso.insert("compatibility".to_string(), json!(c));
+        }
+        if !fs_ro.is_empty() {
+            iso.insert("fs_ro".to_string(), json!(fs_ro));
+        }
+        if !fs_rw.is_empty() {
+            iso.insert("fs_rw".to_string(), json!(fs_rw));
+        }
+        if let Some(lb) = allow_loopback {
+            iso.insert("allow_loopback".to_string(), json!(lb));
+        }
+        if let Some(net) = allow_network {
+            iso.insert("allow_network".to_string(), json!(net));
+        }
+        if !allow_tcp_ports.is_empty() {
+            iso.insert("allow_tcp_ports".to_string(), json!(allow_tcp_ports));
+        }
+    }
+    if !allow_tools.is_empty() {
+        entry.insert("allow_tools".to_string(), json!(allow_tools));
+    }
+    if !deny_tools.is_empty() {
+        entry.insert("deny_tools".to_string(), json!(deny_tools));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_mcp_isolate(
+    name: &str,
+    mode: Option<McpIsolationMode>,
+    compatibility: Option<&str>,
+    fs_ro: &[String],
+    fs_rw: &[String],
+    allow_loopback: Option<bool>,
+    allow_network: Option<bool>,
+    allow_tcp_ports: &[u16],
+    allow_tools: &[String],
+    deny_tools: &[String],
+    reset: bool,
+    json_out: bool,
+) -> Result<i32, String> {
+    if !is_valid_mcp_server_name(name) {
+        return Err(format!(
+            "invalid MCP server name '{name}' (expected [A-Za-z0-9._-]{{1,64}})"
+        ));
+    }
+    let policy_path = default_policy_path();
+    let cfg_dir = policy_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let override_path = cfg_dir.join("policy.d").join("90-mcp-overrides.yaml");
+
+    let mut doc = if override_path.is_file() {
+        let raw = std::fs::read_to_string(&override_path)
+            .map_err(|e| format!("failed reading {}: {e}", override_path.display()))?;
+        gshell_core::yaml::parse_yaml(&raw)
+            .map_err(|e| format!("failed parsing {}: {e}", override_path.display()))?
+    } else {
+        json!({})
+    };
+
+    apply_mcp_isolate_override(
+        &mut doc,
+        name,
+        mode,
+        compatibility,
+        fs_ro,
+        fs_rw,
+        allow_loopback,
+        allow_network,
+        allow_tcp_ports,
+        allow_tools,
+        deny_tools,
+        reset,
+        &override_path.display().to_string(),
+    )?;
+
+    // Validate the resulting effective policy BEFORE writing 90-mcp-overrides.yaml.
+    let effective_isolation = if policy_path.is_file() {
+        let eff_overlays = resolve_effective_overlays(&policy_path, LayerKind::Policy, &[], false)?;
+        let base_policy = PolicyManifest::load_with_overlays(&policy_path, &eff_overlays)
+            .map_err(|e| format!("failed loading {}: {e}", policy_path.display()))?;
+        let mut base_val = serde_json::to_value(&base_policy).map_err(|e| e.to_string())?;
+        // When resetting, remove isolation/allow_tools/deny_tools from the target server before re-validating.
+        if reset {
+            if let Some(srv) = base_val
+                .get_mut("mcp_servers")
+                .and_then(|m| m.as_object_mut())
+                .and_then(|m| m.get_mut(name))
+                .and_then(|s| s.as_object_mut())
+            {
+                srv.remove("isolation");
+                srv.remove("allow_tools");
+                srv.remove("deny_tools");
+            }
+        }
+        let merged_val = merge_policy_values(base_val, doc.clone())?;
+        let candidate: PolicyManifest = serde_json::from_value(merged_val)
+            .map_err(|e| format!("override produced invalid policy schema: {e}"))?;
+        if let Err(errs) = candidate.validate() {
+            return Err(format!(
+                "override produced invalid policy {}: {}",
+                policy_path.display(),
+                errs.join("; ")
+            ));
+        }
+        candidate
+            .mcp_servers
+            .get(name)
+            .map(|r| {
+                json!({
+                    "mode": r.isolation.mode.as_str(),
+                    "compatibility": r.isolation.compatibility,
+                    "fs_ro": r.isolation.fs_ro,
+                    "fs_rw": r.isolation.fs_rw,
+                    "allow_loopback": r.isolation.allow_loopback,
+                    "allow_network": r.isolation.allow_network,
+                    "allow_tcp_ports": r.isolation.allow_tcp_ports,
+                    "allow_tools": r.allow_tools,
+                    "deny_tools": r.deny_tools,
+                })
+            })
+            .unwrap_or(serde_json::Value::Null)
+    } else {
+        let candidate: PolicyManifest = serde_json::from_value(doc.clone())
+            .map_err(|e| format!("override produced invalid policy schema: {e}"))?;
+        if let Err(errs) = candidate.validate() {
+            return Err(format!(
+                "override produced invalid policy: {}",
+                errs.join("; ")
+            ));
+        }
+        serde_json::Value::Null
+    };
+
+    if let Some(parent) = override_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+    }
+    let rendered = gshell_core::yaml::to_yaml(&doc);
+    std::fs::write(&override_path, rendered)
+        .map_err(|e| format!("failed writing {}: {e}", override_path.display()))?;
+
+    let sock = default_control_socket_path();
+    let reload_status = if sock.exists() {
+        match send_daemon_request(&sock, &DaemonRequest::Reload) {
+            Ok(DaemonResponse::Ok { message }) => format!("ok: {message}"),
+            Ok(DaemonResponse::Error { message }) => format!("error: {message}"),
+            Ok(other) => format!("unexpected: {other:?}"),
+            Err(err) => format!("error: {err}"),
+        }
+    } else {
+        "daemon_not_running".to_string()
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "server": name,
+                "reset": reset,
+                "override_file": override_path,
+                "daemon_reload": reload_status,
+                "effective": effective_isolation,
+            }))
+            .map_err(|e| format!("failed serializing isolate result: {e}"))?
+        );
+    } else {
+        println!(
+            "Updated isolation overrides for MCP server '{name}' in {} (daemon_reload: {reload_status})",
+            override_path.display()
+        );
+    }
+    Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_mcp_sync(
+    policy_path: &Path,
+    policy_overlays: &[PathBuf],
+    no_overlays: bool,
+    agents: &[AgentKind],
+    target_homes: &[PathBuf],
+    include_missing: bool,
+    force: bool,
+    dry_run: bool,
+    json_out: bool,
+) -> Result<i32, String> {
+    let effective_overlays =
+        resolve_effective_overlays(policy_path, LayerKind::Policy, policy_overlays, no_overlays)?;
+    let policy = PolicyManifest::load_with_overlays(policy_path, &effective_overlays)
+        .map_err(|e| format!("failed to load policy {}: {e}", policy_path.display()))?;
+    if let Err(errs) = policy.validate() {
+        return Err(format!(
+            "invalid policy {}: {}",
+            policy_path.display(),
+            errs.join("; ")
+        ));
+    }
+    let home_dir = resolve_host_home_dir();
+    let report = sync_mcp_agent_configs_with_windows(
+        &policy,
+        agents,
+        home_dir.as_deref(),
+        target_homes,
+        include_missing,
+        force,
+        dry_run,
+    )?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|e| format!("failed serializing MCP sync report: {e}"))?
+        );
+    } else {
+        println!(
+            "MCP sync {} (registered={}, updated={}, removed={}, preserved={}, skipped_missing={})",
+            if dry_run { "dry-run" } else { "complete" },
+            report["registered"].as_u64().unwrap_or(0),
+            report["updated"].as_u64().unwrap_or(0),
+            report["removed"].as_u64().unwrap_or(0),
+            report["preserved"].as_u64().unwrap_or(0),
+            report["skipped_missing"].as_u64().unwrap_or(0),
+        );
+    }
+    Ok(0)
+}
+
+#[derive(Default)]
+struct McpSyncCounters {
+    registered: u64,
+    updated: u64,
+    removed: u64,
+    preserved: u64,
+    skipped_missing: u64,
+    actions: Vec<String>,
+}
+
+struct McpSyncEntry {
+    key: String,
+    cmd: String,
+    args: Vec<String>,
+    allowed_agents: Vec<AgentKind>,
+    direct_cmds: Vec<String>,
+}
+
+fn sync_mcp_agent_configs_with_windows(
+    policy: &PolicyManifest,
+    agents: &[AgentKind],
+    home_dir: Option<&Path>,
+    extra_homes: &[PathBuf],
+    include_missing: bool,
+    force: bool,
+    dry_run: bool,
+) -> Result<serde_json::Value, String> {
+    let mut totals = serde_json::Map::new();
+    let mut reg = 0u64;
+    let mut upd = 0u64;
+    let mut rem = 0u64;
+    let mut pre = 0u64;
+    let mut skp = 0u64;
+    let mut actions: Vec<serde_json::Value> = Vec::new();
+    let mut merge = |rep: serde_json::Value| {
+        reg += rep["registered"].as_u64().unwrap_or(0);
+        upd += rep["updated"].as_u64().unwrap_or(0);
+        rem += rep["removed"].as_u64().unwrap_or(0);
+        pre += rep["preserved"].as_u64().unwrap_or(0);
+        skp += rep["skipped_missing"].as_u64().unwrap_or(0);
+        if let Some(arr) = rep["actions"].as_array() {
+            actions.extend(arr.iter().cloned());
+        }
+    };
+
+    if home_dir.is_some() {
+        merge(sync_mcp_agent_configs(
+            policy,
+            agents,
+            home_dir,
+            include_missing,
+            force,
+            dry_run,
+        )?);
+    }
+    for h in extra_homes {
+        if h.is_dir() && home_dir != Some(h.as_path()) {
+            merge(sync_mcp_agent_configs(
+                policy,
+                agents,
+                Some(h),
+                include_missing,
+                force,
+                dry_run,
+            )?);
+        }
+    }
+
+    let win_profile = env::var_os("GSHELL_WINDOWS_USERPROFILE_WSL")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let win_appdata = env::var_os("GSHELL_WINDOWS_APPDATA_WSL")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    if win_profile.is_some() || win_appdata.is_some() {
+        let mut counters = McpSyncCounters::default();
+        let (entries, disabled) = build_mcp_sync_entries(
+            policy,
+            home_dir.or(win_profile.as_deref()),
+            include_missing,
+            &mut counters,
+        )?;
+        for agent in agents {
+            let spec = agent.resolve_spec();
+            let mcp_cfg = &spec.mcp_config;
+            if mcp_cfg.format == "none" {
+                continue;
+            }
+            let target_path = if let Some(ref win_rel) = mcp_cfg.windows_rel_path {
+                match win_rel.base.to_ascii_lowercase().as_str() {
+                    "appdata" => win_appdata.as_ref().map(|d| d.join(&win_rel.rel_path)),
+                    "userprofile" => win_profile.as_ref().map(|d| d.join(&win_rel.rel_path)),
+                    _ => None,
+                }
+            } else {
+                win_profile.as_ref().map(|d| d.join(&mcp_cfg.rel_path))
+            };
+            let Some(path) = target_path else {
+                continue;
+            };
+            if let Some(parent) = path.parent() {
+                if !parent.exists() && path.to_string_lossy().contains("/mnt/") {
+                    // Only sync into existing Windows app directories unless user profile exists.
+                    if let Some(ref wp) = win_profile {
+                        if !parent.starts_with(wp) {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+            }
+            apply_mcp_sync_file(
+                &path,
+                agent,
+                mcp_cfg,
+                &entries,
+                &disabled,
+                force,
+                dry_run,
+                &mut counters,
+            )?;
+        }
+        reg += counters.registered;
+        upd += counters.updated;
+        rem += counters.removed;
+        pre += counters.preserved;
+        skp += counters.skipped_missing;
+        actions.extend(
+            counters
+                .actions
+                .into_iter()
+                .map(|a| json!(format!("win:{a}"))),
+        );
+    }
+
+    totals.insert("dry_run".to_string(), json!(dry_run));
+    totals.insert("registered".to_string(), json!(reg));
+    totals.insert("updated".to_string(), json!(upd));
+    totals.insert("removed".to_string(), json!(rem));
+    totals.insert("preserved".to_string(), json!(pre));
+    totals.insert("skipped_missing".to_string(), json!(skp));
+    totals.insert("actions".to_string(), json!(actions));
+    Ok(serde_json::Value::Object(totals))
+}
+
+fn build_mcp_sync_entries(
+    policy: &PolicyManifest,
+    home: Option<&Path>,
+    include_missing: bool,
+    counters: &mut McpSyncCounters,
+) -> Result<(Vec<McpSyncEntry>, Vec<String>), String> {
+    let mut entries: Vec<McpSyncEntry> = vec![McpSyncEntry {
+        key: "penguintech-safe-fetch".to_string(),
+        cmd: "gshell-safe-fetch-mcp".to_string(),
+        args: Vec::new(),
+        allowed_agents: Vec::new(),
+        direct_cmds: Vec::new(),
+    }];
+    let mut disabled: Vec<String> = Vec::new();
+    for (name, rule) in &policy.mcp_servers {
+        if !rule.enabled {
+            disabled.push(name.clone());
+            continue;
+        }
+        let mut direct_cmds = Vec::new();
+        if rule.transport == "stdio" {
+            let Some(ref raw_cmd) = rule.command else {
+                continue;
+            };
+            let expanded = expand_mcp_tilde_path(raw_cmd, home);
+            if !include_missing && !expanded.is_file() {
+                counters.skipped_missing += 1;
+                counters
+                    .actions
+                    .push(format!("skip-missing:{name}:{}", expanded.display()));
+                continue;
+            }
+            direct_cmds.push(raw_cmd.clone());
+            direct_cmds.push(expanded.to_string_lossy().into_owned());
+        } else if rule.transport != "http" {
+            continue;
+        }
+        let allowed_agents: Vec<AgentKind> = rule
+            .agents
+            .iter()
+            .filter_map(|a| AgentKind::parse(a).ok())
+            .collect();
+        entries.push(McpSyncEntry {
+            key: name.clone(),
+            cmd: "gshell-mcp-bridge".to_string(),
+            args: vec!["--server".to_string(), name.clone()],
+            allowed_agents,
+            direct_cmds,
+        });
+    }
+    Ok((entries, disabled))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_mcp_sync_file(
+    path: &Path,
+    agent: &AgentKind,
+    mcp_cfg: &gshell_core::agent::HarnessMcpConfigSpec,
+    entries: &[McpSyncEntry],
+    disabled: &[String],
+    force: bool,
+    dry_run: bool,
+    counters: &mut McpSyncCounters,
+) -> Result<(), String> {
+    match mcp_cfg.format.as_str() {
+        "json_mcp_servers" => update_json_mcp_file(
+            path,
+            &mcp_cfg.top_key,
+            agent,
+            entries,
+            disabled,
+            force,
+            dry_run,
+            mcp_cfg.chmod_0600,
+            mcp_cfg.include_type_stdio,
+            false,
+            counters,
+        ),
+        "json_opencode" => update_json_mcp_file(
+            path,
+            &mcp_cfg.top_key,
+            agent,
+            entries,
+            disabled,
+            force,
+            dry_run,
+            mcp_cfg.chmod_0600,
+            false,
+            true,
+            counters,
+        ),
+        "toml_codex" => {
+            update_codex_toml_mcp_file(path, entries, disabled, force, dry_run, counters)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn sync_mcp_agent_configs(
+    policy: &PolicyManifest,
+    agents: &[AgentKind],
+    home_dir: Option<&Path>,
+    include_missing: bool,
+    force: bool,
+    dry_run: bool,
+) -> Result<serde_json::Value, String> {
+    let home = home_dir
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "HOME must be set to sync agent MCP configs".to_string())?;
+    let mut counters = McpSyncCounters::default();
+    let (entries, disabled) =
+        build_mcp_sync_entries(policy, Some(&home), include_missing, &mut counters)?;
+
+    for agent in agents {
+        let spec = agent.resolve_spec();
+        if spec.mcp_config.format == "none" {
+            continue;
+        }
+        let target_path = home.join(&spec.mcp_config.rel_path);
+        apply_mcp_sync_file(
+            &target_path,
+            agent,
+            &spec.mcp_config,
+            &entries,
+            &disabled,
+            force,
+            dry_run,
+            &mut counters,
+        )?;
+    }
+
+    Ok(json!({
+        "dry_run": dry_run,
+        "registered": counters.registered,
+        "updated": counters.updated,
+        "removed": counters.removed,
+        "preserved": counters.preserved,
+        "skipped_missing": counters.skipped_missing,
+        "actions": counters.actions,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_json_mcp_file(
+    path: &Path,
+    top_key: &str,
+    agent: &AgentKind,
+    entries: &[McpSyncEntry],
+    disabled: &[String],
+    force: bool,
+    dry_run: bool,
+    chmod_0600_on_create: bool,
+    include_type_stdio: bool,
+    opencode_format: bool,
+    counters: &mut McpSyncCounters,
+) -> Result<(), String> {
+    let existed = path.exists();
+    let mut data: serde_json::Value = if existed {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("failed parsing JSON {}: {e}", path.display()))?
+    } else {
+        json!({})
+    };
+    let root = data
+        .as_object_mut()
+        .ok_or_else(|| format!("{} root JSON must be an object", path.display()))?;
+    let sec_val = root.entry(top_key.to_string()).or_insert_with(|| json!({}));
+    let section = sec_val
+        .as_object_mut()
+        .ok_or_else(|| format!("{} '{top_key}' must be a JSON object", path.display()))?;
+    let mut changed = false;
+
+    for e in entries {
+        if !e.allowed_agents.is_empty() && !e.allowed_agents.contains(agent) {
+            continue;
+        }
+        let target_val = if opencode_format {
+            let mut cmdline = vec![e.cmd.clone()];
+            cmdline.extend(e.args.clone());
+            json!({ "type": "local", "command": cmdline, "enabled": true })
+        } else if include_type_stdio {
+            json!({ "type": "stdio", "command": e.cmd, "args": e.args })
+        } else {
+            json!({ "command": e.cmd, "args": e.args })
+        };
+
+        if let Some(existing) = section.get(&e.key) {
+            if *existing == target_val {
+                continue;
+            }
+            let existing_cmd = if opencode_format {
+                existing
+                    .get("command")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+            } else {
+                existing.get("command").and_then(|v| v.as_str())
+            };
+            let is_direct_upgrade = existing_cmd
+                .map(|c| e.direct_cmds.iter().any(|dc| dc == c))
+                .unwrap_or(false);
+            if !force && !is_direct_upgrade {
+                counters.preserved += 1;
+                counters
+                    .actions
+                    .push(format!("preserve:{}:{}", agent.as_str(), e.key));
+                continue;
+            }
+            section.insert(e.key.clone(), target_val);
+            counters.updated += 1;
+            counters
+                .actions
+                .push(format!("update:{}:{}", agent.as_str(), e.key));
+            changed = true;
+        } else {
+            section.insert(e.key.clone(), target_val);
+            counters.registered += 1;
+            counters
+                .actions
+                .push(format!("register:{}:{}", agent.as_str(), e.key));
+            changed = true;
+        }
+    }
+
+    for dis in disabled {
+        if let Some(existing) = section.get(dis) {
+            let is_bridged = if opencode_format {
+                existing
+                    .get("command")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        let strs: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+                        strs == ["gshell-mcp-bridge", "--server", dis.as_str()]
+                    })
+                    .unwrap_or(false)
+            } else {
+                existing.get("command").and_then(|v| v.as_str()) == Some("gshell-mcp-bridge")
+                    && existing
+                        .get("args")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            let strs: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+                            strs == ["--server", dis.as_str()]
+                        })
+                        .unwrap_or(false)
+            };
+            if is_bridged {
+                section.remove(dis);
+                counters.removed += 1;
+                counters
+                    .actions
+                    .push(format!("remove:{}:{}", agent.as_str(), dis));
+                changed = true;
+            }
+        }
+    }
+
+    if changed && !dry_run {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+        }
+        let encoded = serde_json::to_string_pretty(&data)
+            .map_err(|e| format!("failed serializing {}: {e}", path.display()))?;
+        std::fs::write(path, format!("{encoded}\n"))
+            .map_err(|e| format!("failed writing {}: {e}", path.display()))?;
+        #[cfg(unix)]
+        if !existed && chmod_0600_on_create {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("failed chmod 0600 on {}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn find_toml_mcp_section(raw: &str, server_key: &str) -> Option<(usize, usize)> {
+    let header = format!("[mcp_servers.{server_key}]");
+    let mut offset = 0usize;
+    for line in raw.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).trim_end();
+        if trimmed == header {
+            let start = offset;
+            let body_start = offset + line.len();
+            let mut body_offset = body_start;
+            let mut end = raw.len();
+            for next_line in raw[body_start..].split_inclusive('\n') {
+                if next_line.starts_with('[') {
+                    end = body_offset;
+                    break;
+                }
+                body_offset += next_line.len();
+            }
+            return Some((start, end));
+        }
+        offset += line.len();
+    }
+    None
+}
+
+fn extract_toml_command(section_body: &str) -> Option<String> {
+    for line in section_body.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("command") {
+            let rest = rest.trim_start();
+            if let Some(val) = rest.strip_prefix('=') {
+                let val = val.trim();
+                if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                    return Some(inner.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn update_codex_toml_mcp_file(
+    path: &Path,
+    entries: &[McpSyncEntry],
+    disabled: &[String],
+    force: bool,
+    dry_run: bool,
+    counters: &mut McpSyncCounters,
+) -> Result<(), String> {
+    let mut raw = if path.exists() {
+        std::fs::read_to_string(path)
+            .map_err(|e| format!("failed reading {}: {e}", path.display()))?
+    } else {
+        String::new()
+    };
+    let mut changed = false;
+
+    for e in entries {
+        if !e.allowed_agents.is_empty() && !e.allowed_agents.contains(&AgentKind::Codex) {
+            continue;
+        }
+        let args_toml = e
+            .args
+            .iter()
+            .map(|a| format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let cmd_esc = e.cmd.replace('\\', "\\\\").replace('"', "\\\"");
+        let block = format!(
+            "[mcp_servers.{}]\ncommand = \"{cmd_esc}\"\nargs = [{args_toml}]\n",
+            e.key
+        );
+
+        if let Some((start, end)) = find_toml_mcp_section(&raw, &e.key) {
+            let section_body = &raw[start..end];
+            if section_body.trim_end() == block.trim_end() {
+                continue;
+            }
+            let existing_cmd = extract_toml_command(section_body);
+            let is_direct_upgrade = existing_cmd
+                .as_deref()
+                .map(|c| e.direct_cmds.iter().any(|dc| dc == c))
+                .unwrap_or(false);
+            if !force && !is_direct_upgrade {
+                counters.preserved += 1;
+                counters.actions.push(format!("preserve:codex:{}", e.key));
+                continue;
+            }
+            let tail = raw[end..].trim_start_matches('\n').to_string();
+            raw = format!("{}{block}\n{tail}", &raw[..start]);
+            counters.updated += 1;
+            counters.actions.push(format!("update:codex:{}", e.key));
+            changed = true;
+        } else {
+            let sep = if raw.is_empty() || raw.ends_with("\n\n") {
+                ""
+            } else if raw.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            raw.push_str(sep);
+            raw.push_str(&block);
+            counters.registered += 1;
+            counters.actions.push(format!("register:codex:{}", e.key));
+            changed = true;
+        }
+    }
+
+    for dis in disabled {
+        if let Some((start, end)) = find_toml_mcp_section(&raw, dis) {
+            let body = &raw[start..end];
+            let needle = format!("\"--server\", \"{dis}\"");
+            if body.contains("command = \"gshell-mcp-bridge\"") && body.contains(&needle) {
+                let tail = raw[end..].trim_start_matches('\n').to_string();
+                raw = format!("{}{tail}", &raw[..start]);
+                counters.removed += 1;
+                counters.actions.push(format!("remove:codex:{dis}"));
+                changed = true;
+            }
+        }
+    }
+
+    if changed && !dry_run {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+        }
+        std::fs::write(path, raw).map_err(|e| format!("failed writing {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Resolves the active `gshell` config directory (`policy_path.parent()`).
+fn default_config_dir() -> PathBuf {
+    default_policy_path()
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Resolves the default directory receiving generated `gshell-wrap-<harness>` scripts.
+fn default_plugin_bin_dir(override_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(d) = override_dir {
+        return Some(d.to_path_buf());
+    }
+    if let Some(d) = env::var_os("GSHELL_INSTALL_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(d));
+    }
+    resolve_host_home_dir().map(|h| h.join(".local").join("bin"))
+}
+
+/// Reloads `gshelld` (if running) and syncs MCP agent configs after plugin mutations.
+fn reload_and_sync_after_plugin_change(
+    config_dir: &Path,
+    no_sync: bool,
+) -> (String, Option<serde_json::Value>) {
+    let sock = default_control_socket_path();
+    let reload_status = if sock.exists() {
+        match send_daemon_request(&sock, &DaemonRequest::Reload) {
+            Ok(DaemonResponse::Ok { message }) => format!("ok: {message}"),
+            Ok(DaemonResponse::Error { message }) => format!("error: {message}"),
+            Ok(other) => format!("unexpected: {other:?}"),
+            Err(err) => format!("error: {err}"),
+        }
+    } else {
+        "daemon_not_running".to_string()
+    };
+    let policy_path = config_dir.join("agent-policy.yaml");
+    let sync_report = if !no_sync && policy_path.is_file() {
+        let res = (|| -> Result<serde_json::Value, String> {
+            let eff_overlays =
+                resolve_effective_overlays(&policy_path, LayerKind::Policy, &[], false)?;
+            let policy = PolicyManifest::load_with_overlays(&policy_path, &eff_overlays)?;
+            sync_mcp_agent_configs_with_windows(
+                &policy,
+                &AgentKind::all_registered(),
+                resolve_host_home_dir().as_deref(),
+                &[],
+                false,
+                false,
+                false,
+            )
+        })();
+        match res {
+            Ok(rep) => Some(rep),
+            Err(err) => {
+                tracing::warn!(error = %err, "post-plugin MCP config sync skipped");
+                Some(json!({ "error": err }))
+            }
+        }
+    } else {
+        None
+    };
+    (reload_status, sync_report)
+}
+
+/// Dispatches `gshell harness list`.
+fn cmd_harness(sub: HarnessCommand) -> Result<i32, String> {
+    match sub {
+        HarnessCommand::List { json: json_out } => {
+            let rows: Vec<serde_json::Value> = AgentKind::all_registered()
+                .into_iter()
+                .map(|a| {
+                    let spec = a.resolve_spec();
+                    json!({
+                        "name": spec.name,
+                        "display_name": spec.display_name,
+                        "binary": spec.effective_binary(),
+                        "dot_dir": spec.dot_dir,
+                        "builtin": !matches!(a, AgentKind::Custom(_)),
+                        "mcp_format": spec.mcp_config.format,
+                        "mcp_config": spec.mcp_config.rel_path,
+                    })
+                })
+                .collect();
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "{:<14} {:<10} {:<16} DOT_DIR",
+                    "HARNESS", "ORIGIN", "BINARY"
+                );
+                for row in &rows {
+                    let origin = if row["builtin"].as_bool().unwrap_or(false) {
+                        "builtin"
+                    } else {
+                        "plugin"
+                    };
+                    println!(
+                        "{:<14} {:<10} {:<16} {}",
+                        row["name"].as_str().unwrap_or("-"),
+                        origin,
+                        row["binary"].as_str().unwrap_or("-"),
+                        row["dot_dir"].as_str().unwrap_or("-")
+                    );
+                }
+            }
+            Ok(0)
+        }
+    }
+}
+
+/// Dispatches `gshell plugin <marketplace|list|info|validate|build|install|uninstall|enable|disable>`.
+fn cmd_plugin(sub: PluginCommand) -> Result<i32, String> {
+    let config_dir = default_config_dir();
+    match sub {
+        PluginCommand::Marketplace(mkt) => match mkt {
+            MarketplaceCommand::List { json: json_out } => {
+                let items = list_marketplaces(&config_dir)?;
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
+                    );
+                } else if items.is_empty() {
+                    println!("No marketplaces registered.");
+                } else {
+                    for m in &items {
+                        println!(
+                            "{:<20} {:?} ref={} path={}",
+                            m.name,
+                            m.kind,
+                            m.pinned_ref.as_deref().unwrap_or("-"),
+                            m.local_path.display()
+                        );
+                    }
+                }
+                Ok(0)
+            }
+            MarketplaceCommand::Add {
+                source,
+                alias,
+                pinned_ref,
+                json: json_out,
+            } => {
+                let added = add_marketplace(
+                    &config_dir,
+                    &source,
+                    alias.as_deref(),
+                    pinned_ref.as_deref(),
+                )?;
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&added).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "Added marketplace '{}' ({})",
+                        added.name,
+                        added.local_path.display()
+                    );
+                }
+                Ok(0)
+            }
+            MarketplaceCommand::Update {
+                name,
+                json: json_out,
+            } => {
+                let updated = update_marketplaces(&config_dir, name.as_deref())?;
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&updated).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!("Updated {} marketplace(s).", updated.len());
+                }
+                Ok(0)
+            }
+            MarketplaceCommand::Remove {
+                name,
+                json: json_out,
+            } => {
+                remove_marketplace(&config_dir, &name)?;
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({ "removed": name }))
+                            .map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!("Removed marketplace '{name}'.");
+                }
+                Ok(0)
+            }
+        },
+        PluginCommand::List {
+            available,
+            installed,
+            marketplace,
+            kind,
+            category,
+            platform,
+            arch,
+            tag,
+            json: json_out,
+        } => {
+            if installed && !available {
+                let items = list_installed_plugins(&config_dir)?;
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
+                    );
+                } else if items.is_empty() {
+                    println!("No plugins installed.");
+                } else {
+                    for p in &items {
+                        println!(
+                            "{:<28} {:<8} {:<9} {:<14} {}",
+                            p.name,
+                            p.kind.as_str(),
+                            if p.enabled { "enabled" } else { "disabled" },
+                            p.target,
+                            p.version
+                        );
+                    }
+                }
+                return Ok(0);
+            }
+            let items = list_available_plugins(
+                &config_dir,
+                marketplace.as_deref(),
+                kind,
+                category.as_deref(),
+                platform,
+                arch,
+                tag.as_deref(),
+            )?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
+                );
+            } else if items.is_empty() {
+                println!("No matching plugins found.");
+            } else {
+                for p in &items {
+                    let state = if p.installed {
+                        if p.enabled {
+                            "installed"
+                        } else {
+                            "disabled"
+                        }
+                    } else {
+                        "available"
+                    };
+                    println!(
+                        "{:<28} {:<8} {:<10} tags=[{}] {}",
+                        p.name,
+                        p.kind,
+                        state,
+                        p.targets.canonical_target_tags().join(","),
+                        p.marketplace
+                    );
+                }
+            }
+            Ok(0)
+        }
+        PluginCommand::Info {
+            spec,
+            platform,
+            arch,
+            json: json_out,
+        } => {
+            let target = PluginTarget {
+                os: platform.unwrap_or_else(HostPlatform::detect),
+                arch: arch.unwrap_or_else(|| PluginArch::detect().unwrap_or(PluginArch::Amd64)),
+            };
+            let (src_label, dir) = resolve_plugin_spec(&config_dir, &spec)?;
+            let bundle = validate_plugin_dir_for_target(&dir, &dir, target)?;
+            let doc = json!({
+                "source": src_label,
+                "name": bundle.manifest.name,
+                "version": bundle.manifest.version,
+                "description": bundle.manifest.description,
+                "kind": bundle.effective_kind.as_str(),
+                "target": target.target_id(),
+                "capabilities": bundle.capabilities,
+                "requires": bundle.manifest.requires,
+            });
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "{} {} ({})",
+                    bundle.manifest.name,
+                    bundle.manifest.version,
+                    bundle.effective_kind.as_str()
+                );
+                println!("  description: {}", bundle.manifest.description);
+                println!(
+                    "  targets: {}",
+                    bundle
+                        .capabilities
+                        .targets
+                        .canonical_target_tags()
+                        .join(", ")
+                );
+                println!("  tags: {}", bundle.capabilities.tags.join(", "));
+                if !bundle.capabilities.mcp_servers.is_empty() {
+                    println!(
+                        "  mcp_servers: {}",
+                        bundle.capabilities.mcp_servers.join(", ")
+                    );
+                }
+                if !bundle.capabilities.mcp_isolation.is_empty() {
+                    let pairs: Vec<String> = bundle
+                        .capabilities
+                        .mcp_isolation
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect();
+                    println!("  mcp_isolation: {}", pairs.join(", "));
+                }
+                if !bundle.capabilities.egress_hosts.is_empty() {
+                    println!(
+                        "  egress_hosts: {}",
+                        bundle.capabilities.egress_hosts.join(", ")
+                    );
+                }
+                if let Some(ref h) = bundle.capabilities.harness {
+                    println!("  harness: {h}");
+                }
+            }
+            Ok(0)
+        }
+        PluginCommand::Validate {
+            paths,
+            json: json_out,
+        } => {
+            let mut results = Vec::new();
+            let mut failures = Vec::new();
+            for p in &paths {
+                match validate_plugin_dir(p) {
+                    Ok(bundles) => {
+                        let targets: Vec<String> =
+                            bundles.iter().map(|b| b.target.target_id()).collect();
+                        results.push(json!({
+                            "path": p,
+                            "valid": true,
+                            "name": bundles[0].manifest.name,
+                            "targets": targets,
+                            "tags": bundles[0].capabilities.tags,
+                        }));
+                    }
+                    Err(err) => {
+                        failures.push(format!("{}: {err}", p.display()));
+                        results.push(json!({
+                            "path": p,
+                            "valid": false,
+                            "error": err,
+                        }));
+                    }
+                }
+            }
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "examined": paths.len(),
+                        "failures": failures.len(),
+                        "results": results,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                for r in &results {
+                    if r["valid"].as_bool().unwrap_or(false) {
+                        println!(
+                            "OK   {} ({} target(s))",
+                            r["name"].as_str().unwrap_or("-"),
+                            r["targets"].as_array().map(|a| a.len()).unwrap_or(0)
+                        );
+                    } else {
+                        eprintln!(
+                            "FAIL {}: {}",
+                            r["path"].as_str().unwrap_or("-"),
+                            r["error"].as_str().unwrap_or("invalid")
+                        );
+                    }
+                }
+            }
+            Ok(if failures.is_empty() { 0 } else { 1 })
+        }
+        PluginCommand::Build {
+            sources,
+            all,
+            out_dir,
+            targets,
+            json: json_out,
+        } => {
+            let report = build_plugin_packages(&config_dir, &sources, all, &out_dir, &targets)?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Built {} plugin archive(s) into {} (skipped_unsupported={})",
+                    report.artifacts.len(),
+                    out_dir.display(),
+                    report.skipped_unsupported
+                );
+            }
+            Ok(0)
+        }
+        PluginCommand::Install {
+            specs,
+            bin_dir,
+            platform,
+            arch,
+            force_platform,
+            no_sync,
+            json: json_out,
+        } => {
+            let target = PluginTarget {
+                os: platform.unwrap_or_else(HostPlatform::detect),
+                arch: arch.unwrap_or_else(|| PluginArch::detect().unwrap_or(PluginArch::Amd64)),
+            };
+            let eff_bin = default_plugin_bin_dir(bin_dir.as_deref());
+            let installed = install_plugins(
+                &config_dir,
+                &specs,
+                target,
+                eff_bin.as_deref(),
+                force_platform,
+            )?;
+            let (reload, sync) = reload_and_sync_after_plugin_change(&config_dir, no_sync);
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "installed": installed,
+                        "daemon_reload": reload,
+                        "sync": sync,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Installed {} plugin(s) for {} (daemon_reload: {reload})",
+                    installed.len(),
+                    target.target_id()
+                );
+            }
+            Ok(0)
+        }
+        PluginCommand::Uninstall {
+            names,
+            bin_dir,
+            force,
+            no_sync,
+            json: json_out,
+        } => {
+            let eff_bin = default_plugin_bin_dir(bin_dir.as_deref());
+            let removed = uninstall_plugins(&config_dir, &names, eff_bin.as_deref(), force)?;
+            let (reload, sync) = reload_and_sync_after_plugin_change(&config_dir, no_sync);
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "removed": removed,
+                        "daemon_reload": reload,
+                        "sync": sync,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Uninstalled {} plugin(s) (daemon_reload: {reload})",
+                    removed.len()
+                );
+            }
+            Ok(0)
+        }
+        PluginCommand::Enable {
+            name,
+            bin_dir,
+            platform,
+            arch,
+            no_sync,
+            json: json_out,
+        } => {
+            let target = PluginTarget {
+                os: platform.unwrap_or_else(HostPlatform::detect),
+                arch: arch.unwrap_or_else(|| PluginArch::detect().unwrap_or(PluginArch::Amd64)),
+            };
+            let eff_bin = default_plugin_bin_dir(bin_dir.as_deref());
+            let rec = set_plugin_enabled(&config_dir, &name, true, target, eff_bin.as_deref())?;
+            let (reload, sync) = reload_and_sync_after_plugin_change(&config_dir, no_sync);
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "plugin": rec,
+                        "daemon_reload": reload,
+                        "sync": sync,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("Enabled plugin '{name}' (daemon_reload: {reload})");
+            }
+            Ok(0)
+        }
+        PluginCommand::Disable {
+            name,
+            bin_dir,
+            no_sync,
+            json: json_out,
+        } => {
+            let target = PluginTarget::detect();
+            let eff_bin = default_plugin_bin_dir(bin_dir.as_deref());
+            let rec = set_plugin_enabled(&config_dir, &name, false, target, eff_bin.as_deref())?;
+            let (reload, sync) = reload_and_sync_after_plugin_change(&config_dir, no_sync);
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "plugin": rec,
+                        "daemon_reload": reload,
+                        "sync": sync,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("Disabled plugin '{name}' (daemon_reload: {reload})");
+            }
+            Ok(0)
+        }
     }
 }
 
@@ -1466,7 +3163,7 @@ fn swap_directory_atomic(target: &Path, replacement: &Path) -> Result<(), String
 /// Removes the temporary directory on any error so failed builds never leave empty agent folders.
 fn stage_agent_atomic(
     tm: &ToolsManifest,
-    agent: AgentKind,
+    agent: &AgentKind,
     rootfs: &Path,
     agents_dir: &Path,
     norm_arch: &str,
@@ -3191,5 +4888,236 @@ mod tests {
             .all(|b| b.guest_path != repo_str));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_sync_mcp_agent_configs_policy_upgrade_and_disable() {
+        let base = env::temp_dir().join(format!("gshell-mcp-sync-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let paf_bin = fake_home.join(".claude/mcp/phone-a-friend/.venv/bin/python3");
+        fs::create_dir_all(paf_bin.parent().unwrap()).expect("mkdir paf bin");
+        fs::write(&paf_bin, "#!/bin/sh\n").expect("write mock paf");
+        fs::create_dir_all(fake_home.join(".codex")).expect("mkdir codex");
+        fs::create_dir_all(fake_home.join(".gemini/config")).expect("mkdir gemini");
+        fs::create_dir_all(fake_home.join(".config/opencode")).expect("mkdir opencode");
+
+        // Pre-seed direct host command for phone-a-friend (should auto-upgrade even when force=false)
+        // and a custom command for github (should be preserved when force=false).
+        fs::write(
+            fake_home.join(".claude.json"),
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "phone-a-friend": {
+                        "type": "stdio",
+                        "command": paf_bin.to_string_lossy(),
+                        "args": []
+                    },
+                    "github": {
+                        "type": "stdio",
+                        "command": "custom-gh",
+                        "args": []
+                    },
+                    "old-srv": {
+                        "type": "stdio",
+                        "command": "gshell-mcp-bridge",
+                        "args": ["--server", "old-srv"]
+                    }
+                }
+            }))
+            .expect("json"),
+        )
+        .expect("write claude.json");
+        fs::write(
+            fake_home.join(".codex/config.toml"),
+            format!(
+                "[mcp_servers.phone-a-friend]\ncommand = \"{}\"\nargs = []\n\n[mcp_servers.old-srv]\ncommand = \"gshell-mcp-bridge\"\nargs = [\"--server\", \"old-srv\"]\n",
+                paf_bin.display()
+            ),
+        )
+        .expect("write codex config");
+
+        let policy_yaml = r#"
+version: 1
+mcp_servers:
+  github:
+    transport: http
+    url: https://api.githubcopilot.com/mcp/
+  phone-a-friend:
+    transport: stdio
+    command: ~/.claude/mcp/phone-a-friend/.venv/bin/python3
+    args:
+      - ~/.claude/mcp/phone-a-friend/mcp-server.py
+  missing-tool:
+    transport: stdio
+    command: ~/.claude/mcp/missing/bin/missing
+  old-srv:
+    transport: http
+    url: https://old.example.com/mcp
+    enabled: false
+"#;
+        let policy = PolicyManifest::from_yaml_str(policy_yaml).expect("parse policy");
+        let report = sync_mcp_agent_configs(
+            &policy,
+            &[
+                AgentKind::Claude,
+                AgentKind::Codex,
+                AgentKind::Agy,
+                AgentKind::Opencode,
+            ],
+            Some(&fake_home),
+            false,
+            false,
+            false,
+        )
+        .expect("sync mcp configs");
+        assert_eq!(report["skipped_missing"], 1);
+        assert!(report["updated"].as_u64().unwrap_or(0) >= 2);
+        assert!(report["removed"].as_u64().unwrap_or(0) >= 2);
+
+        let claude: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(fake_home.join(".claude.json")).expect("read claude"),
+        )
+        .expect("parse claude");
+        assert_eq!(
+            claude["mcpServers"]["phone-a-friend"],
+            json!({
+                "type": "stdio",
+                "command": "gshell-mcp-bridge",
+                "args": ["--server", "phone-a-friend"]
+            })
+        );
+        assert_eq!(claude["mcpServers"]["github"]["command"], "custom-gh");
+        assert!(claude["mcpServers"].get("old-srv").is_none());
+        assert!(claude["mcpServers"].get("missing-tool").is_none());
+
+        let codex = fs::read_to_string(fake_home.join(".codex/config.toml")).expect("read codex");
+        assert!(codex.contains("[mcp_servers.phone-a-friend]\ncommand = \"gshell-mcp-bridge\"\nargs = [\"--server\", \"phone-a-friend\"]"));
+        assert!(!codex.contains("[mcp_servers.old-srv]"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_parse_mcp_isolate_and_override_preserves_enabled() {
+        let parsed = parse_cli(vec![
+            "mcp".into(),
+            "isolate".into(),
+            "ollama".into(),
+            "--mode".into(),
+            "os".into(),
+            "--compatibility".into(),
+            "hard_requirement".into(),
+            "--fs-ro".into(),
+            "~/code".into(),
+            "--fs-rw".into(),
+            "~/.cache/ollama".into(),
+            "--allow-loopback".into(),
+            "true".into(),
+            "--allow-network".into(),
+            "false".into(),
+            "--allow-tcp-port".into(),
+            "11434".into(),
+            "--allow-tool".into(),
+            "ollama_*".into(),
+            "--deny-tool".into(),
+            "ollama_delete*".into(),
+            "--json".into(),
+        ])
+        .expect("parse isolate");
+        match parsed {
+            CliCommand::Mcp(McpCommand::Isolate {
+                name,
+                mode,
+                compatibility,
+                fs_ro,
+                fs_rw,
+                allow_loopback,
+                allow_network,
+                allow_tcp_ports,
+                allow_tools,
+                deny_tools,
+                reset,
+                json,
+            }) => {
+                assert_eq!(name, "ollama");
+                assert_eq!(mode, Some(McpIsolationMode::Os));
+                assert_eq!(compatibility.as_deref(), Some("hard_requirement"));
+                assert_eq!(fs_ro, vec!["~/code"]);
+                assert_eq!(fs_rw, vec!["~/.cache/ollama"]);
+                assert_eq!(allow_loopback, Some(true));
+                assert_eq!(allow_network, Some(false));
+                assert_eq!(allow_tcp_ports, vec![11434]);
+                assert_eq!(allow_tools, vec!["ollama_*"]);
+                assert_eq!(deny_tools, vec!["ollama_delete*"]);
+                assert!(!reset);
+                assert!(json);
+            }
+            other => panic!("unexpected parse result: {other:?}"),
+        }
+
+        assert!(parse_cli(vec![
+            "mcp".into(),
+            "isolate".into(),
+            "ollama".into(),
+            "--mode".into(),
+            "gvisor".into(),
+        ])
+        .expect_err("must reject gvisor")
+        .contains("gVisor is not supported"));
+
+        assert!(parse_cli(vec!["mcp".into(), "isolate".into(), "ollama".into()]).is_err());
+
+        let mut doc = json!({
+            "mcp_servers": {
+                "ollama": {
+                    "enabled": true,
+                    "agents": ["claude"]
+                }
+            }
+        });
+        apply_mcp_isolate_override(
+            &mut doc,
+            "ollama",
+            Some(McpIsolationMode::Os),
+            None,
+            &["~/code".to_string()],
+            &[],
+            Some(true),
+            Some(false),
+            &[11434],
+            &["ollama_*".to_string()],
+            &[],
+            false,
+            "test",
+        )
+        .expect("apply isolate");
+        assert_eq!(doc["mcp_servers"]["ollama"]["enabled"], true);
+        assert_eq!(doc["mcp_servers"]["ollama"]["agents"], json!(["claude"]));
+        assert_eq!(doc["mcp_servers"]["ollama"]["isolation"]["mode"], "os");
+        assert_eq!(
+            doc["mcp_servers"]["ollama"]["allow_tools"],
+            json!(["ollama_*"])
+        );
+
+        apply_mcp_isolate_override(
+            &mut doc,
+            "ollama",
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            None,
+            &[],
+            &[],
+            &[],
+            true,
+            "test",
+        )
+        .expect("apply reset");
+        assert_eq!(doc["mcp_servers"]["ollama"]["enabled"], true);
+        assert!(doc["mcp_servers"]["ollama"].get("isolation").is_none());
+        assert!(doc["mcp_servers"]["ollama"].get("allow_tools").is_none());
     }
 }

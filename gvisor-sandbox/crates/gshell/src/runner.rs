@@ -919,7 +919,7 @@ pub(crate) fn resolve_sandbox_mounts_full(
     let mut effective_agent_dot = opts.agent_dot.clone();
     let mut workdir_guest_override: Option<String> = None;
 
-    if let Some(agent) = opts.agent {
+    if let Some(ref agent) = opts.agent {
         extra_deny_paths.extend(agent.other_agents_legacy_deny_paths());
         if mode == EffectiveRootfsMode::Image {
             let agent_stage_dir = opts.agents_dir.join(agent.as_str());
@@ -969,7 +969,7 @@ pub(crate) fn resolve_sandbox_mounts_full(
             }
         }
         if effective_agent_dot.is_none() {
-            effective_agent_dot = Some(parse_agent_dot_spec(agent.default_dot_rel())?);
+            effective_agent_dot = Some(parse_agent_dot_spec(&agent.default_dot_rel())?);
         }
     }
 
@@ -1071,6 +1071,7 @@ pub(crate) fn resolve_sandbox_mounts_full(
         );
     }
 
+    let agent_spec_opt = opts.agent.as_ref().map(AgentKind::resolve_spec);
     if let Some((host_dot, guest_dot)) = &effective_agent_dot {
         if !opts.dry_run && !host_dot.exists() {
             fs::create_dir_all(host_dot).map_err(|e| {
@@ -1086,7 +1087,11 @@ pub(crate) fn resolve_sandbox_mounts_full(
         } else {
             host_dot.clone()
         };
-        if !opts.dry_run && opts.agent != Some(AgentKind::Opencode) {
+        let enable_keyring = agent_spec_opt
+            .as_ref()
+            .map(|s| s.enable_keyring)
+            .unwrap_or(false);
+        if !opts.dry_run && enable_keyring {
             if let Err(err) = preseed_agent_keyring(host_dot) {
                 tracing::warn!(
                     dot = %host_dot.display(),
@@ -1103,7 +1108,11 @@ pub(crate) fn resolve_sandbox_mounts_full(
                 read_only: false,
             },
         );
-        if opts.agent == Some(AgentKind::Agy) {
+        if agent_spec_opt
+            .as_ref()
+            .map(|s| s.mirror_host_dot)
+            .unwrap_or(false)
+        {
             let mirror = host_dot.to_string_lossy().into_owned();
             if is_normalized_absolute_path(&mirror)
                 && mirror != *guest_dot
@@ -1120,35 +1129,39 @@ pub(crate) fn resolve_sandbox_mounts_full(
         extra_env.insert("GSHELL_SANDBOX_DOT".to_string(), guest_dot.clone());
     }
 
-    if opts.agent == Some(AgentKind::Opencode) {
-        if let Some(home) = env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-        {
-            let oc_data = home.join(".local/share/opencode");
-            if !opts.dry_run && !oc_data.exists() {
-                if let Err(err) = fs::create_dir_all(&oc_data) {
-                    tracing::warn!(
-                        path = %oc_data.display(),
-                        error = %err,
-                        "failed to create opencode data dir"
-                    );
-                } else {
-                    let _ = fs::set_permissions(&oc_data, fs::Permissions::from_mode(0o700));
+    if let Some(ref spec) = agent_spec_opt {
+        if !spec.extra_data_dirs.is_empty() {
+            if let Some(home) = env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+            {
+                for rel in &spec.extra_data_dirs {
+                    let host_data = home.join(rel);
+                    if !opts.dry_run && !host_data.exists() {
+                        if let Err(err) = fs::create_dir_all(&host_data) {
+                            tracing::warn!(
+                                path = %host_data.display(),
+                                error = %err,
+                                "failed to create harness data dir"
+                            );
+                        } else {
+                            let _ =
+                                fs::set_permissions(&host_data, fs::Permissions::from_mode(0o700));
+                        }
+                    }
+                    let resolved_data = if host_data.exists() {
+                        fs::canonicalize(&host_data).unwrap_or(host_data)
+                    } else {
+                        host_data
+                    };
+                    let guest_dest = format!("/root/{rel}");
+                    bind_map.entry(guest_dest.clone()).or_insert(HostBindMount {
+                        host_path: resolved_data,
+                        guest_path: guest_dest,
+                        read_only: false,
+                    });
                 }
             }
-            let resolved_oc = if oc_data.exists() {
-                fs::canonicalize(&oc_data).unwrap_or(oc_data)
-            } else {
-                oc_data
-            };
-            bind_map
-                .entry("/root/.local/share/opencode".to_string())
-                .or_insert(HostBindMount {
-                    host_path: resolved_oc,
-                    guest_path: "/root/.local/share/opencode".to_string(),
-                    read_only: false,
-                });
         }
     }
 
@@ -1288,7 +1301,7 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
             errs.join("; ")
         ));
     }
-    let mut effective_policy = match opts.agent {
+    let mut effective_policy = match opts.agent.clone() {
         Some(a) => policy.scoped_for_agent(a),
         None => policy,
     };
@@ -1310,10 +1323,10 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
         let host_plan = plan_host_rootfs(
             env::var_os("PATH").as_deref(),
             host_home_dir.as_deref(),
-            opts.agent,
+            opts.agent.clone(),
             &policy_bin_names,
         )?;
-        effective_policy.apply_binary_aliases(&host_plan.binary_aliases, opts.agent);
+        effective_policy.apply_binary_aliases(&host_plan.binary_aliases, opts.agent.clone());
         Some(host_plan)
     } else {
         None
@@ -1424,14 +1437,15 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
             .extra_env
             .insert("GSHELL_DEBUG".to_string(), "1".to_string());
     }
-    if let Some(agent) = opts.agent {
+    if let Some(ref agent) = opts.agent {
+        let spec = agent.resolve_spec();
         let cmd_matches_agent = opts
             .command
             .first()
             .and_then(|c| Path::new(c).file_name())
             .and_then(|n| n.to_str())
-            == Some(agent.binary_name());
-        if agent != AgentKind::Opencode
+            == Some(spec.effective_binary());
+        if spec.enable_keyring
             && cmd_matches_agent
             && !resolved.extra_env.contains_key("GSHELL_ENABLE_KEYRING")
             && !effective_policy
@@ -1566,15 +1580,14 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
         } else {
             None
         };
-        let safe_fetch_cmd: Option<&str> = if !cfg!(target_os = "macos")
-            && (session.mcp_uds.is_some() || session.mcp_tcp.is_some())
+        let safe_fetch_cmd: Option<&str> = if session.mcp_uds.is_some() || session.mcp_tcp.is_some()
         {
             guest_shim_cmd
         } else {
             None
         };
-        let gateway_cmd: Option<&str> = if !cfg!(target_os = "macos")
-            && (session.mcp_gateway_uds.is_some() || session.mcp_gateway_tcp.is_some())
+        let gateway_cmd: Option<&str> = if (session.mcp_gateway_uds.is_some()
+            || session.mcp_gateway_tcp.is_some())
             && !gateway_server_names.is_empty()
         {
             guest_shim_cmd
@@ -1777,7 +1790,7 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
         runtime_bin_dir,
         host_home_dir,
         systemd_bus_path,
-        active_agent: opts.agent,
+        active_agent: opts.agent.clone(),
         host_rootfs_mode,
         guest_shim_host,
         terminal,
@@ -2061,8 +2074,9 @@ fn start_daemon_session(
             policy_path: opts.policy_path.to_string_lossy().into_owned(),
             listen_tcp,
             require_hmac: true,
-            agent: opts.agent,
+            agent: opts.agent.clone(),
             policy_overlays: overlay_strings,
+            no_overlays: opts.no_overlays,
             extra_binary_aliases: extra_binary_aliases.clone(),
             orca: OrcaLabels::from_process_env(),
         },
@@ -2182,7 +2196,7 @@ fn run_platform_plan(
                 "platform": "linux",
                 "rootfs_mode": if input.host_rootfs_mode { "host" } else { "image" },
                 "sandbox_id": session.sandbox_id,
-                "agent": opts.agent.map(|a| a.as_str()),
+                "agent": opts.agent.as_ref().map(|a| a.as_str()),
                 "oci_config_json": dry_oci,
                 "runsc_args": plan.runsc_args,
                 "systemd_user_args": plan.systemd_user_args,
@@ -2368,9 +2382,10 @@ fn run_platform_plan(
                 "platform": "macos",
                 "rootfs_mode": "image",
                 "sandbox_id": session.sandbox_id,
-                "agent": opts.agent.map(|a| a.as_str()),
+                "agent": opts.agent.as_ref().map(|a| a.as_str()),
                 "sentrydarwin_args": plan.sentrydarwin_args,
                 "seatbelt_profile": plan.seatbelt_profile,
+                "guest_args": plan.guest_args,
             });
             println!(
                 "{}",
@@ -2399,10 +2414,16 @@ fn run_platform_plan(
         } else {
             Command::new(&sentry_bin)
         };
+        cmd.env_clear();
+        for kv in &plan.guest_env {
+            if let Some((k, v)) = kv.split_once('=') {
+                cmd.env(k, v);
+            }
+        }
         cmd.env("TMPDIR", &bundle_tmp);
         cmd.args(&plan.sentrydarwin_args);
         cmd.arg("--");
-        cmd.args(&opts.command);
+        cmd.args(&plan.guest_args);
 
         let mut child = cmd
             .spawn()

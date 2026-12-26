@@ -105,10 +105,7 @@ impl EgressProxyHandle {
 
     /// Hot-swaps the active [`PolicyManifest`] for subsequent connections without dropping in-flight streams.
     pub fn update_policy(&self, new_policy: Arc<PolicyManifest>) {
-        let mut guard = self
-            .policy_slot
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.policy_slot.write().unwrap_or_else(|e| e.into_inner());
         *guard = new_policy;
     }
 

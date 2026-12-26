@@ -6,11 +6,195 @@
 use gshell_core::agent::AgentKind;
 use gshell_core::compiler::HostBindMount;
 use gshell_core::layering::{discover_overlay_files, LayerKind};
-use gshell_core::policy::is_normalized_absolute_path;
+use gshell_core::plugin::{HostPlatform, PluginArch, PluginKind, PluginTarget};
+use gshell_core::policy::{is_normalized_absolute_path, McpIsolationMode};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Sub-actions under `gshell mcp`.
+///
+/// Manages declarative `mcp_servers:` selection across `policy.d/90-mcp-overrides.yaml`
+/// and agent configuration files (`~/.claude.json`, `~/.codex/config.toml`,
+/// `~/.gemini/config/mcp_config.json`, `~/.config/opencode/opencode.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpCommand {
+    /// List configured MCP servers and their availability on the host.
+    List {
+        /// Path to `agent-policy.yaml`.
+        policy_path: PathBuf,
+        /// Explicit extra policy overlay YAML files merged in order.
+        policy_overlays: Vec<PathBuf>,
+        /// Disable automatic org/user overlay discovery.
+        no_overlays: bool,
+        /// Emit machine-readable JSON output.
+        json: bool,
+    },
+    /// Enable an MCP server in `<config_dir>/policy.d/90-mcp-overrides.yaml`.
+    Enable {
+        /// MCP server identifier defined in policy.
+        name: String,
+        /// Optional agent allowlist (`claude,codex,agy,opencode`).
+        agents: Vec<AgentKind>,
+        /// Skip syncing agent config files after updating the override.
+        no_sync: bool,
+        /// Emit machine-readable JSON output.
+        json: bool,
+    },
+    /// Disable an MCP server in `<config_dir>/policy.d/90-mcp-overrides.yaml`.
+    Disable {
+        /// MCP server identifier defined in policy.
+        name: String,
+        /// Skip syncing agent config files after updating the override.
+        no_sync: bool,
+        /// Emit machine-readable JSON output.
+        json: bool,
+    },
+    /// Configure optional per-MCP isolation (`host` or `os`) and inline tool filters.
+    Isolate {
+        /// MCP server identifier defined in policy.
+        name: String,
+        /// Optional isolation mode (`host` unsandboxed broker, or `os` Landlock/Seatbelt).
+        mode: Option<McpIsolationMode>,
+        /// Optional enforcement posture (`best_effort` or `hard_requirement`).
+        compatibility: Option<String>,
+        /// Optional host paths granted read-only access under `mode: os`.
+        fs_ro: Vec<String>,
+        /// Optional host paths granted read-write access under `mode: os`.
+        fs_rw: Vec<String>,
+        /// Optional loopback socket toggle under `mode: os`.
+        allow_loopback: Option<bool>,
+        /// Optional non-loopback network access toggle under `mode: os`.
+        allow_network: Option<bool>,
+        /// Optional TCP connect port allowlist (`1..=65535`).
+        allow_tcp_ports: Vec<u16>,
+        /// Optional inline JSON-RPC allowlist globs restricting exposed/callable tools.
+        allow_tools: Vec<String>,
+        /// Optional inline JSON-RPC denylist globs taking precedence over `allow_tools`.
+        deny_tools: Vec<String>,
+        /// Remove `isolation`, `allow_tools`, and `deny_tools` overrides for this server.
+        reset: bool,
+        /// Emit machine-readable JSON output.
+        json: bool,
+    },
+    /// Sync enabled policy MCP servers into selected agent configs.
+    Sync {
+        /// Path to `agent-policy.yaml`.
+        policy_path: PathBuf,
+        /// Explicit extra policy overlay YAML files merged in order.
+        policy_overlays: Vec<PathBuf>,
+        /// Disable automatic org/user overlay discovery.
+        no_overlays: bool,
+        /// Target agents to update (defaults to all registered agents/harnesses).
+        agents: Vec<AgentKind>,
+        /// Optional additional home directories synced alongside `$HOME`.
+        target_homes: Vec<PathBuf>,
+        /// Also register `stdio` servers whose command is not currently installed on disk.
+        all: bool,
+        /// Overwrite unrelated custom commands already present in agent configs.
+        force: bool,
+        /// Print planned updates without modifying files.
+        dry_run: bool,
+        /// Emit machine-readable JSON output.
+        json: bool,
+    },
+}
+
+/// Sub-actions under `gshell plugin marketplace`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarketplaceCommand {
+    /// List built-in and registered external marketplaces.
+    List { json: bool },
+    /// Register a local directory or immutably-pinned git marketplace.
+    Add {
+        source: String,
+        alias: Option<String>,
+        pinned_ref: Option<String>,
+        json: bool,
+    },
+    /// Refresh one or all external marketplaces.
+    Update { name: Option<String>, json: bool },
+    /// Remove an external marketplace registration.
+    Remove { name: String, json: bool },
+}
+
+/// Sub-actions under `gshell plugin`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginCommand {
+    /// Manage registered plugin marketplaces.
+    Marketplace(MarketplaceCommand),
+    /// List available or installed plugins.
+    List {
+        available: bool,
+        installed: bool,
+        marketplace: Option<String>,
+        kind: Option<PluginKind>,
+        category: Option<String>,
+        platform: Option<HostPlatform>,
+        arch: Option<PluginArch>,
+        tag: Option<String>,
+        json: bool,
+    },
+    /// Inspect manifest and capability summary for one plugin.
+    Info {
+        spec: String,
+        platform: Option<HostPlatform>,
+        arch: Option<PluginArch>,
+        json: bool,
+    },
+    /// Validate one or more plugin directories across all declared targets.
+    Validate { paths: Vec<PathBuf>, json: bool },
+    /// Build validated multi-target `.gshell-plugin.tar.gz` archives.
+    Build {
+        sources: Vec<String>,
+        all: bool,
+        out_dir: PathBuf,
+        targets: Vec<PluginTarget>,
+        json: bool,
+    },
+    /// Install plugins (and `requires` dependencies), reload `gshelld`, and sync MCPs.
+    Install {
+        specs: Vec<String>,
+        bin_dir: Option<PathBuf>,
+        platform: Option<HostPlatform>,
+        arch: Option<PluginArch>,
+        force_platform: bool,
+        no_sync: bool,
+        json: bool,
+    },
+    /// Uninstall plugins, remove drop-ins/wrappers, reload `gshelld`, and sync MCPs.
+    Uninstall {
+        names: Vec<String>,
+        bin_dir: Option<PathBuf>,
+        force: bool,
+        no_sync: bool,
+        json: bool,
+    },
+    /// Enable an installed plugin.
+    Enable {
+        name: String,
+        bin_dir: Option<PathBuf>,
+        platform: Option<HostPlatform>,
+        arch: Option<PluginArch>,
+        no_sync: bool,
+        json: bool,
+    },
+    /// Disable an installed plugin without removing its package files.
+    Disable {
+        name: String,
+        bin_dir: Option<PathBuf>,
+        no_sync: bool,
+        json: bool,
+    },
+}
+
+/// Sub-actions under `gshell harness`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HarnessCommand {
+    /// List all built-in and installed declarative coding-agent harnesses.
+    List { json: bool },
+}
 
 /// Top-level `gshell` CLI subcommands.
 ///
@@ -90,6 +274,12 @@ pub enum CliCommand {
         /// Emit machine-readable JSON output (never prints the raw secret).
         json: bool,
     },
+    /// Inspect, enable, disable, or sync host-bridged MCP servers from policy.
+    Mcp(McpCommand),
+    /// Manage the cross-platform plugin marketplace and installed plugins.
+    Plugin(PluginCommand),
+    /// Inspect built-in and installed coding-agent harnesses.
+    Harness(HarnessCommand),
     /// Internal trampoline executed inside `systemd-run --user --scope`.
     InternalExecRunsc {
         /// Optional serialized `LandlockPlan` JSON path enforced before `execv`.
@@ -572,6 +762,9 @@ where
         "rootfs" => parse_rootfs(rest),
         "daemon" => parse_daemon(rest),
         "sandbox" => parse_sandbox(rest),
+        "mcp" => parse_mcp(rest),
+        "plugin" => parse_plugin(rest),
+        "harness" => parse_harness(rest),
         "doctor" => parse_doctor(rest),
         "__exec-runsc" => parse_internal_exec_runsc(rest),
         "healthcheck" => {
@@ -780,8 +973,8 @@ fn parse_run(args: &[String]) -> Result<CliCommand, String> {
     }
 
     if command.is_empty() {
-        if let Some(a) = agent {
-            command.push(a.binary_name().to_string());
+        if let Some(ref a) = agent {
+            command.push(a.binary_name());
         } else {
             return Err(
                 "`gshell run` requires a command to execute inside the sandbox".to_string(),
@@ -1230,6 +1423,780 @@ fn parse_daemon(args: &[String]) -> Result<CliCommand, String> {
     }
 }
 
+/// Parses `gshell mcp list|enable|disable|isolate|sync ...`.
+fn parse_mcp(args: &[String]) -> Result<CliCommand, String> {
+    if args.is_empty() {
+        return Err("Usage: gshell mcp <list|enable|disable|isolate|sync> [options]".to_string());
+    }
+    let action = args[0].as_str();
+    let rest = &args[1..];
+    match action {
+        "list" => {
+            let mut policy_path = default_policy_path();
+            let mut policy_overlays = Vec::new();
+            let mut no_overlays = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--policy" => {
+                        i += 1;
+                        policy_path = PathBuf::from(require_arg(rest, i, "--policy")?);
+                    }
+                    "--overlay" => {
+                        i += 1;
+                        policy_overlays.push(PathBuf::from(require_arg(rest, i, "--overlay")?));
+                    }
+                    "--no-overlays" => no_overlays = true,
+                    "--json" => json = true,
+                    other => {
+                        return Err(format!("unknown argument for `gshell mcp list`: {other}"));
+                    }
+                }
+                i += 1;
+            }
+            Ok(CliCommand::Mcp(McpCommand::List {
+                policy_path,
+                policy_overlays,
+                no_overlays,
+                json,
+            }))
+        }
+        "enable" => {
+            let mut name: Option<String> = None;
+            let mut agents = Vec::new();
+            let mut no_sync = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--agents" => {
+                        i += 1;
+                        for item in require_arg(rest, i, "--agents")?.split(',') {
+                            let parsed = AgentKind::parse(item.trim())?;
+                            if !agents.contains(&parsed) {
+                                agents.push(parsed);
+                            }
+                        }
+                    }
+                    "--no-sync" => no_sync = true,
+                    "--json" => json = true,
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("unknown argument for `gshell mcp enable`: {flag}"));
+                    }
+                    val => {
+                        if name.is_some() {
+                            return Err(
+                                "`gshell mcp enable` accepts exactly one server name".to_string()
+                            );
+                        }
+                        name = Some(val.to_string());
+                    }
+                }
+                i += 1;
+            }
+            let server_name = name.ok_or_else(|| {
+                "Usage: gshell mcp enable <name> [--agents <csv>] [--no-sync] [--json]".to_string()
+            })?;
+            Ok(CliCommand::Mcp(McpCommand::Enable {
+                name: server_name,
+                agents,
+                no_sync,
+                json,
+            }))
+        }
+        "disable" => {
+            let mut name: Option<String> = None;
+            let mut no_sync = false;
+            let mut json = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--no-sync" => no_sync = true,
+                    "--json" => json = true,
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("unknown argument for `gshell mcp disable`: {flag}"));
+                    }
+                    val => {
+                        if name.is_some() {
+                            return Err(
+                                "`gshell mcp disable` accepts exactly one server name".to_string()
+                            );
+                        }
+                        name = Some(val.to_string());
+                    }
+                }
+            }
+            let server_name = name.ok_or_else(|| {
+                "Usage: gshell mcp disable <name> [--no-sync] [--json]".to_string()
+            })?;
+            Ok(CliCommand::Mcp(McpCommand::Disable {
+                name: server_name,
+                no_sync,
+                json,
+            }))
+        }
+        "isolate" => {
+            let mut name: Option<String> = None;
+            let mut mode: Option<McpIsolationMode> = None;
+            let mut compatibility: Option<String> = None;
+            let mut fs_ro: Vec<String> = Vec::new();
+            let mut fs_rw: Vec<String> = Vec::new();
+            let mut allow_loopback: Option<bool> = None;
+            let mut allow_network: Option<bool> = None;
+            let mut allow_tcp_ports: Vec<u16> = Vec::new();
+            let mut allow_tools: Vec<String> = Vec::new();
+            let mut deny_tools: Vec<String> = Vec::new();
+            let mut reset = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--mode" => {
+                        i += 1;
+                        mode = Some(McpIsolationMode::parse(require_arg(rest, i, "--mode")?)?);
+                    }
+                    "--compatibility" => {
+                        i += 1;
+                        let val = require_arg(rest, i, "--compatibility")?;
+                        if !matches!(val, "best_effort" | "hard_requirement") {
+                            return Err(format!(
+                                "invalid --compatibility '{val}' (expected 'best_effort' or 'hard_requirement')"
+                            ));
+                        }
+                        compatibility = Some(val.to_string());
+                    }
+                    "--fs-ro" => {
+                        i += 1;
+                        fs_ro.push(require_arg(rest, i, "--fs-ro")?.to_string());
+                    }
+                    "--fs-rw" => {
+                        i += 1;
+                        fs_rw.push(require_arg(rest, i, "--fs-rw")?.to_string());
+                    }
+                    "--allow-loopback" => {
+                        i += 1;
+                        allow_loopback = Some(parse_bool_flag(
+                            "--allow-loopback",
+                            require_arg(rest, i, "--allow-loopback")?,
+                        )?);
+                    }
+                    "--allow-network" => {
+                        i += 1;
+                        allow_network = Some(parse_bool_flag(
+                            "--allow-network",
+                            require_arg(rest, i, "--allow-network")?,
+                        )?);
+                    }
+                    "--allow-tcp-port" => {
+                        i += 1;
+                        let raw = require_arg(rest, i, "--allow-tcp-port")?;
+                        let port = raw.parse::<u16>().map_err(|_| {
+                            format!("invalid --allow-tcp-port '{raw}' (expected 1..=65535)")
+                        })?;
+                        if port == 0 {
+                            return Err("--allow-tcp-port must be 1..=65535".to_string());
+                        }
+                        if !allow_tcp_ports.contains(&port) {
+                            allow_tcp_ports.push(port);
+                        }
+                    }
+                    "--allow-tool" => {
+                        i += 1;
+                        allow_tools.push(require_arg(rest, i, "--allow-tool")?.to_string());
+                    }
+                    "--deny-tool" => {
+                        i += 1;
+                        deny_tools.push(require_arg(rest, i, "--deny-tool")?.to_string());
+                    }
+                    "--reset" => reset = true,
+                    "--json" => json = true,
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("unknown argument for `gshell mcp isolate`: {flag}"));
+                    }
+                    val => {
+                        if name.is_some() {
+                            return Err(
+                                "`gshell mcp isolate` accepts exactly one server name".to_string()
+                            );
+                        }
+                        name = Some(val.to_string());
+                    }
+                }
+                i += 1;
+            }
+            let server_name = name.ok_or_else(|| {
+                "Usage: gshell mcp isolate <name> [--mode <host|os>] [--compatibility <best_effort|hard_requirement>] [--fs-ro <path>...] [--fs-rw <path>...] [--allow-loopback <true|false>] [--allow-network <true|false>] [--allow-tcp-port <port>...] [--allow-tool <glob>...] [--deny-tool <glob>...] [--reset] [--json]".to_string()
+            })?;
+            let has_option = mode.is_some()
+                || compatibility.is_some()
+                || !fs_ro.is_empty()
+                || !fs_rw.is_empty()
+                || allow_loopback.is_some()
+                || allow_network.is_some()
+                || !allow_tcp_ports.is_empty()
+                || !allow_tools.is_empty()
+                || !deny_tools.is_empty();
+            if !reset && !has_option {
+                return Err(
+                    "`gshell mcp isolate` requires --reset or at least one isolation/tool option"
+                        .to_string(),
+                );
+            }
+            Ok(CliCommand::Mcp(McpCommand::Isolate {
+                name: server_name,
+                mode,
+                compatibility,
+                fs_ro,
+                fs_rw,
+                allow_loopback,
+                allow_network,
+                allow_tcp_ports,
+                allow_tools,
+                deny_tools,
+                reset,
+                json,
+            }))
+        }
+        "sync" => {
+            let mut policy_path = default_policy_path();
+            let mut policy_overlays = Vec::new();
+            let mut no_overlays = false;
+            let mut agents = Vec::new();
+            let mut target_homes = Vec::new();
+            let mut all = false;
+            let mut force = false;
+            let mut dry_run = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--policy" => {
+                        i += 1;
+                        policy_path = PathBuf::from(require_arg(rest, i, "--policy")?);
+                    }
+                    "--overlay" => {
+                        i += 1;
+                        policy_overlays.push(PathBuf::from(require_arg(rest, i, "--overlay")?));
+                    }
+                    "--no-overlays" => no_overlays = true,
+                    "--agents" => {
+                        i += 1;
+                        for item in require_arg(rest, i, "--agents")?.split(',') {
+                            let parsed = AgentKind::parse(item.trim())?;
+                            if !agents.contains(&parsed) {
+                                agents.push(parsed);
+                            }
+                        }
+                    }
+                    "--target-home" => {
+                        i += 1;
+                        target_homes.push(expand_tilde_path(require_arg(
+                            rest,
+                            i,
+                            "--target-home",
+                        )?)?);
+                    }
+                    "--all" => all = true,
+                    "--force" => force = true,
+                    "--dry-run" => dry_run = true,
+                    "--json" => json = true,
+                    other => {
+                        return Err(format!("unknown argument for `gshell mcp sync`: {other}"));
+                    }
+                }
+                i += 1;
+            }
+            if agents.is_empty() {
+                agents = AgentKind::all_registered();
+            }
+            Ok(CliCommand::Mcp(McpCommand::Sync {
+                policy_path,
+                policy_overlays,
+                no_overlays,
+                agents,
+                target_homes,
+                all,
+                force,
+                dry_run,
+                json,
+            }))
+        }
+        other => Err(format!("unknown `gshell mcp` action: {other}")),
+    }
+}
+
+/// Parses `gshell harness list [--json]`.
+fn parse_harness(args: &[String]) -> Result<CliCommand, String> {
+    if args.is_empty() || args[0] != "list" {
+        return Err("Usage: gshell harness list [--json]".to_string());
+    }
+    let mut json = false;
+    for arg in &args[1..] {
+        match arg.as_str() {
+            "--json" => json = true,
+            other => {
+                return Err(format!(
+                    "unknown argument for `gshell harness list`: {other}"
+                ))
+            }
+        }
+    }
+    Ok(CliCommand::Harness(HarnessCommand::List { json }))
+}
+
+/// Parses `gshell plugin ...`.
+fn parse_plugin(args: &[String]) -> Result<CliCommand, String> {
+    if args.is_empty() {
+        return Err("Usage: gshell plugin <marketplace|list|info|validate|build|install|uninstall|enable|disable> [options]".to_string());
+    }
+    let action = args[0].as_str();
+    let rest = &args[1..];
+    match action {
+        "marketplace" => {
+            if rest.is_empty() {
+                return Err(
+                    "Usage: gshell plugin marketplace <list|add|update|remove> [options]"
+                        .to_string(),
+                );
+            }
+            let sub = rest[0].as_str();
+            let srest = &rest[1..];
+            match sub {
+                "list" => {
+                    let mut json = false;
+                    for a in srest {
+                        match a.as_str() {
+                            "--json" => json = true,
+                            other => {
+                                return Err(format!(
+                                    "unknown flag for `plugin marketplace list`: {other}"
+                                ))
+                            }
+                        }
+                    }
+                    Ok(CliCommand::Plugin(PluginCommand::Marketplace(
+                        MarketplaceCommand::List { json },
+                    )))
+                }
+                "add" => {
+                    let mut source: Option<String> = None;
+                    let mut alias: Option<String> = None;
+                    let mut pinned_ref: Option<String> = None;
+                    let mut json = false;
+                    let mut i = 0;
+                    while i < srest.len() {
+                        match srest[i].as_str() {
+                            "--name" => {
+                                i += 1;
+                                alias = Some(require_arg(srest, i, "--name")?.to_string());
+                            }
+                            "--ref" => {
+                                i += 1;
+                                pinned_ref = Some(require_arg(srest, i, "--ref")?.to_string());
+                            }
+                            "--json" => json = true,
+                            f if f.starts_with('-') => {
+                                return Err(format!(
+                                    "unknown flag for `plugin marketplace add`: {f}"
+                                ))
+                            }
+                            val => {
+                                if source.is_some() {
+                                    return Err(
+                                        "`plugin marketplace add` accepts one source".to_string()
+                                    );
+                                }
+                                source = Some(val.to_string());
+                            }
+                        }
+                        i += 1;
+                    }
+                    let source = source.ok_or_else(|| "Usage: gshell plugin marketplace add <source> [--name <alias>] [--ref <sha|tag>] [--json]".to_string())?;
+                    Ok(CliCommand::Plugin(PluginCommand::Marketplace(
+                        MarketplaceCommand::Add {
+                            source,
+                            alias,
+                            pinned_ref,
+                            json,
+                        },
+                    )))
+                }
+                "update" => {
+                    let mut name: Option<String> = None;
+                    let mut json = false;
+                    for a in srest {
+                        match a.as_str() {
+                            "--json" => json = true,
+                            f if f.starts_with('-') => {
+                                return Err(format!(
+                                    "unknown flag for `plugin marketplace update`: {f}"
+                                ))
+                            }
+                            val => {
+                                if name.is_some() {
+                                    return Err(
+                                        "`plugin marketplace update` accepts at most one name"
+                                            .to_string(),
+                                    );
+                                }
+                                name = Some(val.to_string());
+                            }
+                        }
+                    }
+                    Ok(CliCommand::Plugin(PluginCommand::Marketplace(
+                        MarketplaceCommand::Update { name, json },
+                    )))
+                }
+                "remove" => {
+                    let mut name: Option<String> = None;
+                    let mut json = false;
+                    for a in srest {
+                        match a.as_str() {
+                            "--json" => json = true,
+                            f if f.starts_with('-') => {
+                                return Err(format!(
+                                    "unknown flag for `plugin marketplace remove`: {f}"
+                                ))
+                            }
+                            val => {
+                                if name.is_some() {
+                                    return Err(
+                                        "`plugin marketplace remove` accepts one name".to_string()
+                                    );
+                                }
+                                name = Some(val.to_string());
+                            }
+                        }
+                    }
+                    let name = name.ok_or_else(|| {
+                        "Usage: gshell plugin marketplace remove <name> [--json]".to_string()
+                    })?;
+                    Ok(CliCommand::Plugin(PluginCommand::Marketplace(
+                        MarketplaceCommand::Remove { name, json },
+                    )))
+                }
+                other => Err(format!("unknown `plugin marketplace` action: {other}")),
+            }
+        }
+        "list" => {
+            let mut available = false;
+            let mut installed = false;
+            let mut marketplace: Option<String> = None;
+            let mut kind: Option<PluginKind> = None;
+            let mut category: Option<String> = None;
+            let mut platform: Option<HostPlatform> = None;
+            let mut arch: Option<PluginArch> = None;
+            let mut tag: Option<String> = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--available" => available = true,
+                    "--installed" => installed = true,
+                    "--marketplace" => {
+                        i += 1;
+                        marketplace = Some(require_arg(rest, i, "--marketplace")?.to_string());
+                    }
+                    "--kind" => {
+                        i += 1;
+                        kind = Some(PluginKind::parse(require_arg(rest, i, "--kind")?)?);
+                    }
+                    "--category" => {
+                        i += 1;
+                        category = Some(require_arg(rest, i, "--category")?.to_string());
+                    }
+                    "--platform" => {
+                        i += 1;
+                        platform = Some(HostPlatform::parse(require_arg(rest, i, "--platform")?)?);
+                    }
+                    "--arch" => {
+                        i += 1;
+                        arch = Some(PluginArch::parse(require_arg(rest, i, "--arch")?)?);
+                    }
+                    "--tag" => {
+                        i += 1;
+                        tag = Some(require_arg(rest, i, "--tag")?.to_string());
+                    }
+                    "--json" => json = true,
+                    other => {
+                        return Err(format!(
+                            "unknown argument for `gshell plugin list`: {other}"
+                        ))
+                    }
+                }
+                i += 1;
+            }
+            if !available && !installed {
+                available = true;
+            }
+            Ok(CliCommand::Plugin(PluginCommand::List {
+                available,
+                installed,
+                marketplace,
+                kind,
+                category,
+                platform,
+                arch,
+                tag,
+                json,
+            }))
+        }
+        "info" => {
+            let mut spec: Option<String> = None;
+            let mut platform: Option<HostPlatform> = None;
+            let mut arch: Option<PluginArch> = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--platform" => {
+                        i += 1;
+                        platform = Some(HostPlatform::parse(require_arg(rest, i, "--platform")?)?);
+                    }
+                    "--arch" => {
+                        i += 1;
+                        arch = Some(PluginArch::parse(require_arg(rest, i, "--arch")?)?);
+                    }
+                    "--json" => json = true,
+                    f if f.starts_with('-') => {
+                        return Err(format!("unknown flag for `plugin info`: {f}"))
+                    }
+                    val => {
+                        if spec.is_some() {
+                            return Err("`plugin info` accepts one plugin spec".to_string());
+                        }
+                        spec = Some(val.to_string());
+                    }
+                }
+                i += 1;
+            }
+            let spec = spec.ok_or_else(|| "Usage: gshell plugin info <name[@marketplace]|path> [--platform <os>] [--arch <amd64|arm64>] [--json]".to_string())?;
+            Ok(CliCommand::Plugin(PluginCommand::Info {
+                spec,
+                platform,
+                arch,
+                json,
+            }))
+        }
+        "validate" => {
+            let mut paths = Vec::new();
+            let mut json = false;
+            for a in rest {
+                match a.as_str() {
+                    "--json" => json = true,
+                    f if f.starts_with('-') => {
+                        return Err(format!("unknown flag for `plugin validate`: {f}"))
+                    }
+                    val => paths.push(expand_tilde_path(val)?),
+                }
+            }
+            if paths.is_empty() {
+                return Err("Usage: gshell plugin validate <path>... [--json]".to_string());
+            }
+            Ok(CliCommand::Plugin(PluginCommand::Validate { paths, json }))
+        }
+        "build" => {
+            let mut sources = Vec::new();
+            let mut all = false;
+            let mut out_dir = PathBuf::from("dist/plugins");
+            let mut targets_raw: Option<String> = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--all" => all = true,
+                    "--out-dir" => {
+                        i += 1;
+                        out_dir = PathBuf::from(require_arg(rest, i, "--out-dir")?);
+                    }
+                    "--targets" => {
+                        i += 1;
+                        targets_raw = Some(require_arg(rest, i, "--targets")?.to_string());
+                    }
+                    "--json" => json = true,
+                    f if f.starts_with('-') => {
+                        return Err(format!("unknown flag for `plugin build`: {f}"))
+                    }
+                    val => sources.push(val.to_string()),
+                }
+                i += 1;
+            }
+            let targets = gshell_core::plugin::parse_targets_csv(targets_raw.as_deref())?;
+            Ok(CliCommand::Plugin(PluginCommand::Build {
+                sources,
+                all,
+                out_dir,
+                targets,
+                json,
+            }))
+        }
+        "install" => {
+            let mut specs = Vec::new();
+            let mut bin_dir: Option<PathBuf> = None;
+            let mut platform: Option<HostPlatform> = None;
+            let mut arch: Option<PluginArch> = None;
+            let mut force_platform = false;
+            let mut no_sync = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--bin-dir" => {
+                        i += 1;
+                        bin_dir = Some(expand_tilde_path(require_arg(rest, i, "--bin-dir")?)?);
+                    }
+                    "--platform" => {
+                        i += 1;
+                        platform = Some(HostPlatform::parse(require_arg(rest, i, "--platform")?)?);
+                    }
+                    "--arch" => {
+                        i += 1;
+                        arch = Some(PluginArch::parse(require_arg(rest, i, "--arch")?)?);
+                    }
+                    "--force-platform" => force_platform = true,
+                    "--no-sync" => no_sync = true,
+                    "--json" => json = true,
+                    f if f.starts_with('-') => {
+                        return Err(format!("unknown flag for `plugin install`: {f}"))
+                    }
+                    val => specs.push(val.to_string()),
+                }
+                i += 1;
+            }
+            if specs.is_empty() {
+                return Err("Usage: gshell plugin install <name[@marketplace]|path|archive>... [--bin-dir <dir>] [--platform <os>] [--arch <amd64|arm64>] [--force-platform] [--no-sync] [--json]".to_string());
+            }
+            Ok(CliCommand::Plugin(PluginCommand::Install {
+                specs,
+                bin_dir,
+                platform,
+                arch,
+                force_platform,
+                no_sync,
+                json,
+            }))
+        }
+        "uninstall" => {
+            let mut names = Vec::new();
+            let mut bin_dir: Option<PathBuf> = None;
+            let mut force = false;
+            let mut no_sync = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--bin-dir" => {
+                        i += 1;
+                        bin_dir = Some(expand_tilde_path(require_arg(rest, i, "--bin-dir")?)?);
+                    }
+                    "--force" => force = true,
+                    "--no-sync" => no_sync = true,
+                    "--json" => json = true,
+                    f if f.starts_with('-') => {
+                        return Err(format!("unknown flag for `plugin uninstall`: {f}"))
+                    }
+                    val => names.push(val.to_string()),
+                }
+                i += 1;
+            }
+            if names.is_empty() {
+                return Err("Usage: gshell plugin uninstall <name>... [--bin-dir <dir>] [--force] [--no-sync] [--json]".to_string());
+            }
+            Ok(CliCommand::Plugin(PluginCommand::Uninstall {
+                names,
+                bin_dir,
+                force,
+                no_sync,
+                json,
+            }))
+        }
+        "enable" => {
+            let mut name: Option<String> = None;
+            let mut bin_dir: Option<PathBuf> = None;
+            let mut platform: Option<HostPlatform> = None;
+            let mut arch: Option<PluginArch> = None;
+            let mut no_sync = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--bin-dir" => {
+                        i += 1;
+                        bin_dir = Some(expand_tilde_path(require_arg(rest, i, "--bin-dir")?)?);
+                    }
+                    "--platform" => {
+                        i += 1;
+                        platform = Some(HostPlatform::parse(require_arg(rest, i, "--platform")?)?);
+                    }
+                    "--arch" => {
+                        i += 1;
+                        arch = Some(PluginArch::parse(require_arg(rest, i, "--arch")?)?);
+                    }
+                    "--no-sync" => no_sync = true,
+                    "--json" => json = true,
+                    f if f.starts_with('-') => {
+                        return Err(format!("unknown flag for `plugin enable`: {f}"))
+                    }
+                    val => {
+                        if name.is_some() {
+                            return Err("`plugin enable` accepts one plugin name".to_string());
+                        }
+                        name = Some(val.to_string());
+                    }
+                }
+                i += 1;
+            }
+            let name = name.ok_or_else(|| "Usage: gshell plugin enable <name> [--bin-dir <dir>] [--platform <os>] [--arch <amd64|arm64>] [--no-sync] [--json]".to_string())?;
+            Ok(CliCommand::Plugin(PluginCommand::Enable {
+                name,
+                bin_dir,
+                platform,
+                arch,
+                no_sync,
+                json,
+            }))
+        }
+        "disable" => {
+            let mut name: Option<String> = None;
+            let mut bin_dir: Option<PathBuf> = None;
+            let mut no_sync = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--bin-dir" => {
+                        i += 1;
+                        bin_dir = Some(expand_tilde_path(require_arg(rest, i, "--bin-dir")?)?);
+                    }
+                    "--no-sync" => no_sync = true,
+                    "--json" => json = true,
+                    f if f.starts_with('-') => {
+                        return Err(format!("unknown flag for `plugin disable`: {f}"))
+                    }
+                    val => {
+                        if name.is_some() {
+                            return Err("`plugin disable` accepts one plugin name".to_string());
+                        }
+                        name = Some(val.to_string());
+                    }
+                }
+                i += 1;
+            }
+            let name = name.ok_or_else(|| {
+                "Usage: gshell plugin disable <name> [--bin-dir <dir>] [--no-sync] [--json]"
+                    .to_string()
+            })?;
+            Ok(CliCommand::Plugin(PluginCommand::Disable {
+                name,
+                bin_dir,
+                no_sync,
+                json,
+            }))
+        }
+        other => Err(format!("unknown `gshell plugin` action: {other}")),
+    }
+}
+
 /// Parses `gshell doctor [--json]`.
 ///
 /// Rejects unexpected flags.
@@ -1279,6 +2246,17 @@ fn parse_internal_exec_runsc(args: &[String]) -> Result<CliCommand, String> {
     })
 }
 
+/// Parses a strict boolean flag value (`true` or `false`).
+fn parse_bool_flag(flag: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        other => Err(format!(
+            "invalid {flag} value '{other}' (expected true or false)"
+        )),
+    }
+}
+
 /// Fetches a flag value at `idx`, failing loudly when missing.
 ///
 /// Prevents silent defaults when a CLI option is passed without a value.
@@ -1312,6 +2290,9 @@ pub fn usage_text() -> String {
         "                [--rootfs <dir>] [--arch <amd64|arm64>] [--agents <csv>] [--agent <name>]",
         "                [--agents-dir <dir>] [--dry-run]",
         "  gshell daemon <start|stop|status>",
+        "  gshell mcp <list|enable|disable|isolate|sync> [options]",
+        "  gshell plugin <marketplace|list|info|validate|build|install|uninstall|enable|disable> [options]",
+        "  gshell harness list [--json]",
         "  gshell sandbox register --policy <path> [--overlay <path>...] [--no-overlays] --workdir <dir> [--agent <name>] [--name <name>] --secret-file <path> [--json]",
         "  gshell doctor [--json]",
         "  gshell healthcheck",

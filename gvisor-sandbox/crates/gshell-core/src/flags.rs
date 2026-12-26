@@ -30,6 +30,10 @@ pub const FLAG_DISABLE_PTY: &str = "gshell.disable-pty";
 pub const FLAG_DISABLE_MCP_GATEWAY: &str = "gshell.disable-mcp-gateway";
 /// PostHog kill-switch flag key disabling the host-side git-sign proxy.
 pub const FLAG_DISABLE_GIT_SIGN: &str = "gshell.disable-git-sign";
+/// PostHog kill-switch flag key disabling the plugin marketplace and plugin/profile drop-ins.
+pub const FLAG_DISABLE_PLUGINS: &str = "gshell.disable-plugins";
+/// PostHog kill-switch flag key disabling optional OS-native confinement for host MCP servers.
+pub const FLAG_DISABLE_MCP_ISOLATION: &str = "gshell.disable-mcp-isolation";
 
 /// Cached snapshot of `gshell` opt-out kill-switch feature flags.
 ///
@@ -138,6 +142,16 @@ impl FeatureFlags {
     pub fn git_sign_enabled(&self) -> bool {
         !self.is_disabled(FLAG_DISABLE_GIT_SIGN)
     }
+
+    /// Returns whether the plugin marketplace and plugin/profile drop-ins are active.
+    pub fn plugins_enabled(&self) -> bool {
+        !self.is_disabled(FLAG_DISABLE_PLUGINS)
+    }
+
+    /// Returns whether optional OS-native confinement (`isolation.mode: os`) for MCP servers is active.
+    pub fn mcp_isolation_enabled(&self) -> bool {
+        !self.is_disabled(FLAG_DISABLE_MCP_ISOLATION)
+    }
 }
 
 #[cfg(test)]
@@ -159,6 +173,8 @@ mod tests {
         assert!(flags.pty_enabled());
         assert!(flags.mcp_gateway_enabled());
         assert!(flags.git_sign_enabled());
+        assert!(flags.plugins_enabled());
+        assert!(flags.mcp_isolation_enabled());
 
         let corrupt = std::env::temp_dir().join("gshell-corrupt-flags.json");
         fs::write(&corrupt, "{bad json").expect("write");
@@ -173,6 +189,8 @@ mod tests {
         assert!(flags2.pty_enabled());
         assert!(flags2.mcp_gateway_enabled());
         assert!(flags2.git_sign_enabled());
+        assert!(flags2.plugins_enabled());
+        assert!(flags2.mcp_isolation_enabled());
     }
 
     #[test]
@@ -267,8 +285,30 @@ mod tests {
         let _ = fs::remove_file(&path9);
         assert!(!flags9.git_sign_enabled());
         assert!(flags9.mcp_gateway_enabled());
+        assert!(flags9.plugins_enabled());
         assert!(!flags8.mcp_gateway_enabled());
         assert!(flags8.pty_enabled());
         assert!(flags8.host_rootfs_enabled());
+
+        let path10 = std::env::temp_dir().join("gshell-plugins-flags.json");
+        fs::write(&path10, r#"{"flags":{"gshell.disable-plugins":true}}"#).expect("write");
+        let flags10 = FeatureFlags::load_from(&path10);
+        let _ = fs::remove_file(&path10);
+        assert!(!flags10.plugins_enabled());
+        assert!(flags10.git_sign_enabled());
+        assert!(flags10.mcp_gateway_enabled());
+        assert!(flags10.mcp_isolation_enabled());
+
+        let path11 = std::env::temp_dir().join("gshell-mcp-iso-flags.json");
+        fs::write(
+            &path11,
+            r#"{"flags":{"gshell.disable-mcp-isolation":true}}"#,
+        )
+        .expect("write");
+        let flags11 = FeatureFlags::load_from(&path11);
+        let _ = fs::remove_file(&path11);
+        assert!(!flags11.mcp_isolation_enabled());
+        assert!(flags11.mcp_gateway_enabled());
+        assert!(flags11.plugins_enabled());
     }
 }

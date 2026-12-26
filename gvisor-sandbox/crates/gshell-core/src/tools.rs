@@ -389,7 +389,7 @@ impl ToolsManifest {
         for (agent_name, spec) in &self.agents {
             if AgentKind::parse(agent_name).is_err() {
                 errors.push(format!(
-                    "agents.{agent_name}: unknown agent name (expected claude, codex, agy, or opencode)"
+                    "agents.{agent_name}: unknown agent name (expected built-in or installed harness)"
                 ));
             }
             for (idx, pkg) in spec.npm.iter().enumerate() {
@@ -423,7 +423,7 @@ impl ToolsManifest {
     /// Returns `Ok(None)` when `agent` has no entry or declares no `npm`/`binaries` items.
     pub fn render_agent_provision_script(
         &self,
-        agent: AgentKind,
+        agent: &AgentKind,
         guest_arch: &str,
     ) -> Result<Option<String>, String> {
         let norm_arch = normalize_guest_arch(guest_arch)?;
@@ -731,7 +731,7 @@ pub fn stage_host_overlays(
 /// Returns an empty list when `agent` has no entry or no `host_overlays`.
 pub fn stage_agent_host_overlays(
     manifest: &ToolsManifest,
-    agent: AgentKind,
+    agent: &AgentKind,
     agent_stage_dir: &Path,
     guest_arch: &str,
     search_dirs: &[PathBuf],
@@ -971,7 +971,7 @@ wrapper_scripts:
             "npm install -g --no-audit --no-fund '@anthropic-ai/claude-code' '@openai/codex'"
         ));
         assert!(manifest
-            .render_agent_provision_script(AgentKind::Agy, "amd64")
+            .render_agent_provision_script(&AgentKind::Agy, "amd64")
             .expect("render agy")
             .is_none());
 
@@ -1042,7 +1042,7 @@ agents:
         fs::create_dir_all(&stage).expect("mkdir stage");
         fs::write(host_bin.join("agy"), make_elf_header(2, 1, 0x003E)).expect("write agy");
 
-        let summary = stage_agent_host_overlays(&ok, AgentKind::Agy, &stage, "amd64", &[host_bin])
+        let summary = stage_agent_host_overlays(&ok, &AgentKind::Agy, &stage, "amd64", &[host_bin])
             .expect("stage agy");
         assert_eq!(summary.len(), 1);
         assert!(stage.join("bin/agy").is_file());

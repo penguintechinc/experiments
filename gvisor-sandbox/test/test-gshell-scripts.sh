@@ -563,6 +563,12 @@ pnp = prof["network_policies"]
 assert "penguintech_cloud" in pnp and "aa_edge" in pnp
 aa_eps = {(e["host"], e["port"], e.get("allow_private")) for e in pnp["aa_edge"]["endpoints"]}
 assert ("host.gshell.internal", 8785, True) in aa_eps
+pmcp = prof["mcp_servers"]
+for srv in ("phone-a-friend", "ollama", "gemini", "coderag"):
+    assert srv in pmcp, f"missing {srv} in penguintech profile mcp_servers"
+    assert pmcp[srv]["transport"] == "stdio"
+    assert pmcp[srv]["command"].startswith("~/")
+assert "HOME" in pmcp["phone-a-friend"]["env_pass_through"]
 PY
 then
   pass
@@ -971,6 +977,51 @@ PY
   fi
 else
   mcp_cfg_ok=0
+fi
+if [ "$mcp_cfg_ok" -eq 1 ]; then
+  # Also verify policy-driven MCP sync (phone-a-friend installed -> direct-command upgrade, missing skipped, disabled removed).
+  POL_CFG_DIR="$TMP/pol_mcp_cfg"
+  mkdir -p "$POL_CFG_DIR/policy.d" "$FAKE_MCP_HOME/.claude/mcp/phone-a-friend/.venv/bin"
+  printf '#!/bin/sh\n' > "$FAKE_MCP_HOME/.claude/mcp/phone-a-friend/.venv/bin/python3"
+  chmod +x "$FAKE_MCP_HOME/.claude/mcp/phone-a-friend/.venv/bin/python3"
+  cp "$REPO_ROOT/config/gshell/agent-policy.yaml" "$POL_CFG_DIR/agent-policy.yaml"
+  cp "$REPO_ROOT/config/gshell/profiles/penguintech/agent-policy.yaml" "$POL_CFG_DIR/policy.d/10-penguintech.yaml"
+  cat > "$POL_CFG_DIR/policy.d/90-disable.yaml" <<'YAML'
+mcp_servers:
+  old-srv:
+    transport: http
+    url: https://old.example.com/mcp
+    enabled: false
+YAML
+  python3 - "$FAKE_MCP_HOME/.claude.json" "$FAKE_MCP_HOME/.claude/mcp/phone-a-friend/.venv/bin/python3" <<'PY'
+import json, sys
+p, direct = sys.argv[1:3]
+d = json.load(open(p, "r", encoding="utf-8"))
+d["mcpServers"]["phone-a-friend"] = {"type": "stdio", "command": direct, "args": []}
+d["mcpServers"]["old-srv"] = {"type": "stdio", "command": "gshell-mcp-bridge", "args": ["--server", "old-srv"]}
+json.dump(d, open(p, "w", encoding="utf-8"))
+PY
+  if HOME="$FAKE_MCP_HOME" GSHELL_ORG_CONFIG_DIR="$TMP/no_org_cfg" bash -c '
+    set -euo pipefail
+    source "$1"
+    configure_agent_mcp_servers "/tmp/bin" 0 0 "claude,agy" "$2"
+  ' _ "$SETUP_SCRIPT" "$POL_CFG_DIR" >"$TMP/mcp_cfg_pol.out" 2>&1; then
+    if ! python3 - "$FAKE_MCP_HOME" <<'PY'
+import json, os, sys
+home = sys.argv[1]
+c = json.load(open(os.path.join(home, ".claude.json"), encoding="utf-8"))
+assert c["mcpServers"]["phone-a-friend"] == {"type": "stdio", "command": "gshell-mcp-bridge", "args": ["--server", "phone-a-friend"]}, c
+assert "old-srv" not in c["mcpServers"], c
+assert "ollama" not in c["mcpServers"], c
+a = json.load(open(os.path.join(home, ".gemini/config/mcp_config.json"), encoding="utf-8"))
+assert a["mcpServers"]["phone-a-friend"] == {"command": "gshell-mcp-bridge", "args": ["--server", "phone-a-friend"]}, a
+PY
+    then
+      mcp_cfg_ok=0
+    fi
+  else
+    mcp_cfg_ok=0
+  fi
 fi
 if [ "$mcp_cfg_ok" -eq 1 ]; then
   pass
@@ -1518,6 +1569,147 @@ if ! grep -qF "systemctl --user restart penguintech-gshelld.service" "$CR_ROOT/i
 fi
 if [ "$cr_ok" -eq 1 ]; then
   pass
+fi
+
+# 37. Cross-platform & multi-arch plugin marketplace: validate all 21 bundled plugins, build all 5 default targets,
+#     install harness-goose + penguin-phone-a-friend, verify gshell harness list, dry-run, and package-gshell.sh tarball.
+GSHELL_TEST_BIN=""
+if [ -x "$REPO_ROOT/target/debug/gshell" ]; then
+  GSHELL_TEST_BIN="$REPO_ROOT/target/debug/gshell"
+elif [ -x "$REPO_ROOT/target/release/gshell" ]; then
+  GSHELL_TEST_BIN="$REPO_ROOT/target/release/gshell"
+fi
+if [ -n "$GSHELL_TEST_BIN" ]; then
+  MKT_CFG="$TMP/mkt_cfg"
+  MKT_BIN="$TMP/mkt_bin"
+  MKT_DIST="$TMP/mkt_dist"
+  MKT_HOME="$TMP/mkt_home"
+  mkdir -p "$MKT_CFG" "$MKT_BIN" "$MKT_DIST" "$MKT_HOME"
+  printf 'version: 1\n' > "$MKT_CFG/agent-policy.yaml"
+  mapfile -t ALL_PLUGINS < <(find "$REPO_ROOT/plugins" -mindepth 1 -maxdepth 1 -type d | sort)
+  [ "${#ALL_PLUGINS[@]}" -eq 21 ] || fail "expected 21 bundled plugins, found ${#ALL_PLUGINS[@]}"
+  if env -i HOME="$MKT_HOME" PATH="$TOOLS_BIN:/usr/bin:/bin" GSHELL_CONFIG_DIR="$MKT_CFG" \
+      GSHELL_BUILTIN_MARKETPLACE_DIR="$REPO_ROOT" \
+      "$GSHELL_TEST_BIN" plugin validate "${ALL_PLUGINS[@]}" --json >"$TMP/plug_val.json" 2>&1 \
+    && python3 - "$TMP/plug_val.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["examined"] == 21, d
+assert d["failures"] == 0, d
+PY
+  then
+    pass
+  else
+    cat "$TMP/plug_val.json" >&2
+    fail "gshell plugin validate failed across 21 bundled plugins"
+  fi
+
+  if env -i HOME="$MKT_HOME" PATH="$TOOLS_BIN:/usr/bin:/bin" GSHELL_CONFIG_DIR="$MKT_CFG" \
+      GSHELL_BUILTIN_MARKETPLACE_DIR="$REPO_ROOT" \
+      "$GSHELL_TEST_BIN" plugin build --all --out-dir "$MKT_DIST" --json >"$TMP/plug_build.json" 2>&1 \
+    && python3 - "$TMP/plug_build.json" "$MKT_DIST" <<'PY'
+import json, sys
+from pathlib import Path
+d = json.load(open(sys.argv[1]))
+dist = Path(sys.argv[2])
+assert d["requested_targets"] == ["linux/amd64", "linux/arm64", "windows/amd64", "windows/arm64", "macos/arm64"], d
+# 19 cross-platform (5 each = 95) + windows-host (4) + macos-homebrew (1) = 100 artifacts, 5 skipped
+assert len(d["artifacts"]) == 100, len(d["artifacts"])
+assert d["skipped_unsupported"] == 5, d["skipped_unsupported"]
+assert (dist / "SHA256SUMS.txt").is_file()
+assert (dist / "build-manifest.json").is_file()
+PY
+  then
+    pass
+  else
+    cat "$TMP/plug_build.json" >&2
+    fail "gshell plugin build --all failed multi-arch verification"
+  fi
+
+  if env -i HOME="$MKT_HOME" PATH="$TOOLS_BIN:/usr/bin:/bin" GSHELL_CONFIG_DIR="$MKT_CFG" \
+      GSHELL_BUILTIN_MARKETPLACE_DIR="$REPO_ROOT" \
+      "$GSHELL_TEST_BIN" plugin install harness-goose penguin-phone-a-friend \
+        --bin-dir "$MKT_BIN" --platform linux --arch amd64 --json >"$TMP/plug_inst.json" 2>&1 \
+    && [ -f "$MKT_CFG/harnesses.d/30-plugin-harness-goose.yaml" ] \
+    && [ -f "$MKT_CFG/policy.d/30-plugin-penguin-phone-a-friend.yaml" ] \
+    && [ -x "$MKT_BIN/gshell-wrap-goose" ] \
+    && [ -L "$MKT_BIN/ggoose" ] \
+    && env -i HOME="$MKT_HOME" PATH="$TOOLS_BIN:/usr/bin:/bin" GSHELL_CONFIG_DIR="$MKT_CFG" \
+      "$GSHELL_TEST_BIN" harness list --json | grep -qF '"name": "goose"' \
+    && [ -f "$MKT_HOME/.config/goose/mcp.json" ]; then
+    pass
+  else
+    cat "$TMP/plug_inst.json" >&2 2>/dev/null || true
+    fail "gshell plugin install harness-goose / penguin-phone-a-friend failed"
+  fi
+
+  # Verify mcp_isolation metadata in plugin info and live `gshell mcp isolate` overrides.
+  # shellcheck disable=SC2088
+  TILDE_CODE='~/code'
+  if env -i HOME="$MKT_HOME" PATH="$TOOLS_BIN:/usr/bin:/bin" GSHELL_CONFIG_DIR="$MKT_CFG" \
+      GSHELL_BUILTIN_MARKETPLACE_DIR="$REPO_ROOT" \
+      "$GSHELL_TEST_BIN" plugin info penguin-ollama --json >"$TMP/info_ollama.json" 2>&1 \
+    && env -i HOME="$MKT_HOME" PATH="$TOOLS_BIN:/usr/bin:/bin" GSHELL_CONFIG_DIR="$MKT_CFG" \
+      GSHELL_BUILTIN_MARKETPLACE_DIR="$REPO_ROOT" \
+      "$GSHELL_TEST_BIN" plugin info penguin-phone-a-friend --json >"$TMP/info_paf.json" 2>&1 \
+    && env -i HOME="$MKT_HOME" PATH="$TOOLS_BIN:/usr/bin:/bin" GSHELL_CONFIG_DIR="$MKT_CFG" \
+      GSHELL_BUILTIN_MARKETPLACE_DIR="$REPO_ROOT" \
+      "$GSHELL_TEST_BIN" plugin install penguin-ollama --bin-dir "$MKT_BIN" --platform linux --arch amd64 --json >"$TMP/inst_ollama.json" 2>&1 \
+    && env -i HOME="$MKT_HOME" PATH="$TOOLS_BIN:/usr/bin:/bin" GSHELL_CONFIG_DIR="$MKT_CFG" \
+      "$GSHELL_TEST_BIN" mcp isolate ollama --mode host --json >"$TMP/iso_host.json" 2>&1 \
+    && env -i HOME="$MKT_HOME" PATH="$TOOLS_BIN:/usr/bin:/bin" GSHELL_CONFIG_DIR="$MKT_CFG" \
+      "$GSHELL_TEST_BIN" mcp list --json >"$TMP/list_host.json" 2>&1 \
+    && env -i HOME="$MKT_HOME" PATH="$TOOLS_BIN:/usr/bin:/bin" GSHELL_CONFIG_DIR="$MKT_CFG" \
+      "$GSHELL_TEST_BIN" mcp isolate ollama --mode os --fs-ro "$TILDE_CODE" --allow-tool 'ollama_*' --json >"$TMP/iso_os.json" 2>&1 \
+    && env -i HOME="$MKT_HOME" PATH="$TOOLS_BIN:/usr/bin:/bin" GSHELL_CONFIG_DIR="$MKT_CFG" \
+      "$GSHELL_TEST_BIN" mcp list --json >"$TMP/list_os.json" 2>&1 \
+    && env -i HOME="$MKT_HOME" PATH="$TOOLS_BIN:/usr/bin:/bin" GSHELL_CONFIG_DIR="$MKT_CFG" \
+      "$GSHELL_TEST_BIN" mcp isolate ollama --reset --json >"$TMP/iso_reset.json" 2>&1 \
+    && env -i HOME="$MKT_HOME" PATH="$TOOLS_BIN:/usr/bin:/bin" GSHELL_CONFIG_DIR="$MKT_CFG" \
+      "$GSHELL_TEST_BIN" mcp list --json >"$TMP/list_reset.json" 2>&1 \
+    && python3 - "$TMP" <<'PY'
+import json, pathlib, sys
+t = pathlib.Path(sys.argv[1])
+info_o = json.loads((t / "info_ollama.json").read_text())
+info_p = json.loads((t / "info_paf.json").read_text())
+assert info_o["capabilities"]["mcp_isolation"]["ollama"] == "os", info_o
+assert info_p["capabilities"]["mcp_isolation"]["phone-a-friend"] == "host", info_p
+def row(fname, name):
+    data = json.loads((t / fname).read_text())
+    return next(r for r in data["mcp_servers"] if r["name"] == name)
+r_host = row("list_host.json", "ollama")
+assert r_host["isolation"] == "host", r_host
+r_os = row("list_os.json", "ollama")
+assert r_os["isolation"] == "os" and r_os["tools_filtered"] is True, r_os
+r_reset = row("list_reset.json", "ollama")
+assert r_reset["isolation"] == "os" and r_reset["tools_filtered"] is False, r_reset
+PY
+  then
+    pass
+  else
+    cat "$TMP/info_ollama.json" "$TMP/info_paf.json" "$TMP/iso_host.json" "$TMP/iso_os.json" "$TMP/iso_reset.json" >&2 2>/dev/null || true
+    fail "mcp_isolation plugin info or gshell mcp isolate verification failed"
+  fi
+
+  # Verify package-gshell.sh bundles marketplace/ into tarball.
+  PKG_BINS="$TMP/pkg_bins"
+  PKG_OUT="$TMP/pkg_out_mkt"
+  rm -rf "$PKG_BINS" "$PKG_OUT"
+  mkdir -p "$PKG_BINS" "$PKG_OUT"
+  for b in gshell gshelld gshell-guest; do
+    printf '#!/bin/sh\nexit 0\n' > "$PKG_BINS/$b"
+    chmod 0755 "$PKG_BINS/$b"
+  done
+  if bash "$REPO_ROOT/scripts/package-gshell.sh" --version 1.0.0 --os linux --arch amd64 \
+      --bin-dir "$PKG_BINS" --out-dir "$PKG_OUT" --formats tar.gz >"$TMP/pkg.out" 2>&1 \
+    && tar -tzf "$PKG_OUT/gshell-1.0.0-linux-amd64.tar.gz" >"$TMP/pkg.list" \
+    && grep -qF 'marketplace/.gshell-plugin/marketplace.json' "$TMP/pkg.list" \
+    && grep -qF 'marketplace/plugins/harness-goose/.gshell-plugin/plugin.json' "$TMP/pkg.list"; then
+    pass
+  else
+    cat "$TMP/pkg.out" >&2 2>/dev/null || true
+    fail "package-gshell.sh tarball missing marketplace assets"
+  fi
 fi
 
 echo "gshell scripts tests: $PASS passed, $FAIL failed"

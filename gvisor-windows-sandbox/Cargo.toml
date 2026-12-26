@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/gwshell-core",
+    "crates/gwshell",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MPL-2.0"
+publish = false
+
+[workspace.dependencies]
+gwshell-core = { path = "crates/gwshell-core" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+tracing = "=0.1.45"
+tracing-core = "=0.1.37"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
