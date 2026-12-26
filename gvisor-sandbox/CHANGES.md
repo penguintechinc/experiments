@@ -3,7 +3,7 @@
 ## Unreleased — Rustup Host-Proxied Mode
 
 - **rustup cargo reaches crates.io**: `plan_host_rootfs` records every executable `~/.rustup/toolchains/*/bin/cargo` under the bound `~/.rustup` as a binary alias when policy allows `cargo`. Symlinks are followed only when their target is also bound. `/root` and writable prefixes are still refused.
-- **Guest `RUSTUP_HOME`**: defaults to the bound `~/.rustup` unless policy, pass-through (only when the host sets it), or the CLI sets it.
+- **Guest `RUSTUP_HOME`**: defaults to the bound `~/.rustup`. The default is skipped when policy `env.set` or the CLI already sets it, or when it is in `pass_through` and set on the host.
 - **Tests**: alias planning and refusal cases, the egress test in `policy.rs`, and the `RUSTUP_HOME` default and pass-through rules.
 
 ## Unreleased — Orca Plugin Install and Service Targets
