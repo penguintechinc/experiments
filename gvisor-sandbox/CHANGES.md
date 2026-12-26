@@ -1,5 +1,11 @@
 # gVisor Agent Sandbox (`gshell`) — Changelog
 
+## Unreleased — Rustup Host-Proxied Mode
+
+- **rustup cargo reaches crates.io**: `plan_host_rootfs` records every executable `~/.rustup/toolchains/*/bin/cargo` under the bound `~/.rustup` as a binary alias when policy allows `cargo`. Symlinks are followed only when their target is also bound. `/root` and writable prefixes are still refused.
+- **Guest `RUSTUP_HOME`**: defaults to the bound `~/.rustup` unless policy, pass-through (only when the host sets it), or the CLI sets it.
+- **Tests**: alias planning and refusal cases, the egress test in `policy.rs`, and the `RUSTUP_HOME` default and pass-through rules.
+
 ## Unreleased — Orca Plugin Install and Service Targets
 
 - **Orca plugin (`integrations/orca-plugin`)**: a panel, status bar item and commands to watch, stop, restart and start fresh gshell sandboxes, and to control `penguintech-gshelld.service`. A restart or launch that produces no new sandbox closes its terminal. It asks for `terminal:send` and `workspace:write` in addition to the read and launch capabilities. `make test-orca-plugin` runs its tests (Node 20+).

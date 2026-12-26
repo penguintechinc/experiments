@@ -1226,6 +1226,27 @@ fn find_runtime_binary(name: &str) -> Option<PathBuf> {
     }
 }
 
+/// Whether policy, pass-through, or the CLI already defines `RUSTUP_HOME` for the guest.
+/// A pass-through entry only counts when the host process has the variable set, because
+/// `build_sanitized_env` copies it only in that case.
+fn rustup_home_already_set(
+    env_set: bool,
+    pass_through_listed: bool,
+    host_has_var: bool,
+    extra_env: bool,
+) -> bool {
+    env_set || (pass_through_listed && host_has_var) || extra_env
+}
+
+/// Guest `RUSTUP_HOME` default for host-proxied mode: the bound host `~/.rustup`, unless
+/// `RUSTUP_HOME` is already set elsewhere. `CARGO_HOME` is never touched here.
+fn rustup_home_default(host_bound: Option<&str>, already_set: bool) -> Option<String> {
+    if already_set {
+        return None;
+    }
+    host_bound.map(str::to_string)
+}
+
 /// Collects all unique binary basenames referenced in `policy` allowlists.
 fn collect_policy_binary_names(policy: &PolicyManifest) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
@@ -1540,6 +1561,25 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
             resolved
                 .extra_env
                 .insert("PATH".to_string(), path_dirs.join(":"));
+        }
+    }
+
+    if effective_mode == EffectiveRootfsMode::Host {
+        let already_set = rustup_home_already_set(
+            effective_policy.env.set.contains_key("RUSTUP_HOME"),
+            effective_policy
+                .env
+                .pass_through
+                .iter()
+                .any(|k| k == "RUSTUP_HOME"),
+            env::var_os("RUSTUP_HOME").is_some(),
+            resolved.extra_env.contains_key("RUSTUP_HOME"),
+        );
+        let host_bound = host_plan_opt
+            .as_ref()
+            .and_then(|p| p.rustup_home.as_deref());
+        if let Some(value) = rustup_home_default(host_bound, already_set) {
+            resolved.extra_env.insert("RUSTUP_HOME".to_string(), value);
         }
     }
 
@@ -2452,6 +2492,46 @@ fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
         128 + sig
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod rustup_home_env_tests {
+    use super::{rustup_home_already_set, rustup_home_default};
+
+    #[test]
+    fn test_rustup_home_default_host_bound_unless_already_set() {
+        assert_eq!(
+            rustup_home_default(Some("/home/penguin/.rustup"), false).as_deref(),
+            Some("/home/penguin/.rustup")
+        );
+        // Policy, pass-through, or CLI already defines RUSTUP_HOME: that value wins.
+        assert_eq!(
+            rustup_home_default(Some("/home/penguin/.rustup"), true),
+            None
+        );
+        // No bound ~/.rustup means nothing is defaulted.
+        assert_eq!(rustup_home_default(None, false), None);
+    }
+
+    #[test]
+    fn test_rustup_home_pass_through_counts_only_when_host_has_it() {
+        // Listed in pass_through but unset on the host: build_sanitized_env copies nothing,
+        // so the guest still needs the default.
+        assert!(!rustup_home_already_set(false, true, false, false));
+        // Listed and set on the host: the guest gets the host value, so the default is skipped.
+        assert!(rustup_home_already_set(false, true, true, false));
+        // Policy env.set and CLI extra_env always count.
+        assert!(rustup_home_already_set(true, false, false, false));
+        assert!(rustup_home_already_set(false, false, false, true));
+        assert!(!rustup_home_already_set(false, false, false, false));
+    }
+
+    #[test]
+    fn test_rustup_home_default_never_sets_cargo_home_or_root_path() {
+        let v = rustup_home_default(Some("/home/penguin/.rustup"), false).expect("value");
+        assert_ne!(v, "/root/.rustup");
+        assert_eq!(v, "/home/penguin/.rustup");
     }
 }
 

@@ -57,6 +57,8 @@ pub struct HostRootfsPlan {
     pub extra_deny_paths: Vec<String>,
     /// Canonical host binary paths keyed by basename for strict egress attribution.
     pub binary_aliases: BTreeMap<String, Vec<String>>,
+    /// Guest path of the read-only bound `~/.rustup`, exported as `RUSTUP_HOME` when present.
+    pub rustup_home: Option<String>,
 }
 
 /// Curated non-secret host `/etc` directories safe to bind read-only into the guest.
@@ -920,6 +922,48 @@ pub fn plan_host_rootfs(
             }
         }
     }
+    // 8b. rustup toolchain cargo binaries under the bound ~/.rustup. rustup execs
+    // <RUSTUP_HOME>/toolchains/<name>/bin/cargo, which no policy rule lists by default.
+    // Symlinked toolchain entries are followed only when their canonical target is itself
+    // covered by a read-only bind; otherwise they are skipped.
+    let rustup_bind = home_dir.and_then(|home| {
+        let guest = home.join(".rustup").to_string_lossy().into_owned();
+        binds.iter().find(|b| b.guest_path == guest).cloned()
+    });
+    let rustup_home = rustup_bind.as_ref().map(|b| b.guest_path.clone());
+    if let (Some(rustup_bind), true) = (rustup_bind, policy_binary_names.contains("cargo")) {
+        let host_toolchains = rustup_bind.host_path.join("toolchains");
+        let mut names: Vec<String> = fs::read_dir(&host_toolchains)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        for name in names {
+            let rel = Path::new("toolchains")
+                .join(&name)
+                .join("bin")
+                .join("cargo");
+            let host_cargo = rustup_bind.host_path.join(&rel);
+            if !is_executable_file(&host_cargo) {
+                continue;
+            }
+            let Ok(canon) = fs::canonicalize(&host_cargo) else {
+                continue;
+            };
+            let Some(guest_canon) = map_host_path_to_guest_path(&canon, &binds) else {
+                continue;
+            };
+            record_alias(&mut binary_aliases, "cargo", &guest_canon);
+            if canon == host_cargo {
+                let guest_cargo = Path::new(&rustup_bind.guest_path).join(&rel);
+                record_alias(&mut binary_aliases, "cargo", &guest_cargo);
+            }
+        }
+    }
+
     if let Some(active) = active_agent {
         let bin_name = active.binary_name();
         if let Some(ref guest_exec) = active_agent_guest_exec {
@@ -950,6 +994,7 @@ pub fn plan_host_rootfs(
         guest_path_dirs,
         extra_deny_paths: extra_deny_paths.into_iter().collect(),
         binary_aliases,
+        rustup_home,
     })
 }
 
@@ -1641,5 +1686,129 @@ mod tests {
         }));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Writes an executable file (mode 0755) for rustup fixture trees.
+    fn write_exec_fixture(path: &Path) {
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir fixture");
+        fs::write(path, b"#!/bin/sh\n").expect("write fixture");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fixture");
+    }
+
+    /// Builds a fake host home with a rustup tree and returns `(home, base)`.
+    fn rustup_fixture_home(base: &Path) -> PathBuf {
+        let fake_home = base.join("home");
+        let rustup = fake_home.join(".rustup/toolchains");
+        write_exec_fixture(&rustup.join("1.98.0-x86_64-unknown-linux-gnu/bin/cargo"));
+        write_exec_fixture(&rustup.join("1.97.1-x86_64-unknown-linux-gnu/bin/cargo"));
+        // Non-executable cargo entry must never become an alias.
+        let not_exec = rustup.join("broken/bin/cargo");
+        fs::create_dir_all(not_exec.parent().expect("parent")).expect("mkdir broken");
+        fs::write(&not_exec, b"x").expect("write broken");
+        fs::set_permissions(&not_exec, fs::Permissions::from_mode(0o644)).expect("chmod broken");
+        // Toolchain dir symlinked to a cargo outside every bind must be refused.
+        let outside = base.join("outside/cargo");
+        write_exec_fixture(&outside);
+        let linked = rustup.join("linked/bin");
+        fs::create_dir_all(&linked).expect("mkdir linked");
+        std::os::unix::fs::symlink(&outside, linked.join("cargo")).expect("link cargo");
+        fake_home
+    }
+
+    #[test]
+    fn test_plan_host_rootfs_rustup_toolchain_cargo_aliases() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!(
+                "rustup-alias-test-{}",
+                generate_capability_token().expect("rand")
+            ));
+        let _ = fs::remove_dir_all(&base);
+        let fake_home = rustup_fixture_home(&base);
+        let guest_rustup = fake_home.join(".rustup").to_string_lossy().into_owned();
+        let policy_bins = BTreeSet::from(["cargo".to_string()]);
+
+        let plan = plan_host_rootfs(
+            Some(OsStr::new("/usr/bin:/bin")),
+            Some(&fake_home),
+            None,
+            &policy_bins,
+        )
+        .expect("plan host rootfs for rustup cargo");
+
+        let toolchain_aliases: Vec<String> = plan
+            .binary_aliases
+            .get("cargo")
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| p.contains("/toolchains/"))
+            .collect();
+        // Deterministic, sorted by toolchain directory name, one entry per executable toolchain.
+        assert_eq!(
+            toolchain_aliases,
+            vec![
+                format!("{guest_rustup}/toolchains/1.97.1-x86_64-unknown-linux-gnu/bin/cargo"),
+                format!("{guest_rustup}/toolchains/1.98.0-x86_64-unknown-linux-gnu/bin/cargo"),
+            ]
+        );
+        assert_eq!(plan.rustup_home.as_deref(), Some(guest_rustup.as_str()));
+        assert!(toolchain_aliases.iter().all(|p| !p.contains("broken")));
+        assert!(toolchain_aliases.iter().all(|p| !p.contains("linked")));
+
+        // Without a cargo rule in policy, no toolchain aliases are recorded.
+        let no_cargo = BTreeSet::from(["claude".to_string()]);
+        let plan_none = plan_host_rootfs(
+            Some(OsStr::new("/usr/bin:/bin")),
+            Some(&fake_home),
+            None,
+            &no_cargo,
+        )
+        .expect("plan host rootfs without cargo rule");
+        assert_eq!(
+            plan_none.rustup_home.as_deref(),
+            Some(guest_rustup.as_str())
+        );
+        assert!(plan_none
+            .binary_aliases
+            .get("cargo")
+            .is_none_or(|v| v.iter().all(|p| !p.contains("/toolchains/"))));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_plan_host_rootfs_rustup_aliases_refused_for_writable_home() {
+        // A home under /tmp is a writable prefix: its rustup toolchains must never become aliases.
+        let base = std::env::temp_dir().join(format!(
+            "gshell-rustup-writable-test-{}",
+            generate_capability_token().expect("rand")
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let fake_home = rustup_fixture_home(&base);
+        let policy_bins = BTreeSet::from(["cargo".to_string()]);
+        let plan = plan_host_rootfs(
+            Some(OsStr::new("/usr/bin:/bin")),
+            Some(&fake_home),
+            None,
+            &policy_bins,
+        )
+        .expect("plan host rootfs for writable home");
+        assert!(plan
+            .binary_aliases
+            .get("cargo")
+            .is_none_or(|v| v.iter().all(|p| !p.contains("/toolchains/"))));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_rustup_paths_under_root_are_never_writable_alias_candidates() {
+        // /root stays a blocked alias prefix: rustup under /root/.rustup must be refused.
+        assert!(is_writable_or_pseudo_path(Path::new(
+            "/root/.rustup/toolchains/1.98.0-x86_64-unknown-linux-gnu/bin/cargo"
+        )));
+        assert!(!is_writable_or_pseudo_path(Path::new(
+            "/home/penguin/.rustup/toolchains/1.98.0-x86_64-unknown-linux-gnu/bin/cargo"
+        )));
     }
 }

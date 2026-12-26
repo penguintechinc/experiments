@@ -2109,6 +2109,62 @@ landlock:
     }
 
     #[test]
+    fn test_rustup_cargo_alias_reaches_crates_io_and_root_stays_denied() {
+        let repo_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/gshell/agent-policy.yaml");
+        let mut policy = PolicyManifest::from_yaml_file(&repo_path).expect("parse repo policy");
+        let toolchain =
+            "/home/penguin/.rustup/toolchains/1.98.0-x86_64-unknown-linux-gnu/bin/cargo";
+        let mut aliases = BTreeMap::new();
+        aliases.insert(
+            "cargo".to_string(),
+            vec![
+                toolchain.to_string(),
+                // /root is a blocked alias prefix and must never be attributed.
+                "/root/.rustup/toolchains/1.98.0-x86_64-unknown-linux-gnu/bin/cargo".to_string(),
+            ],
+        );
+        let applied = policy.apply_binary_aliases(&aliases, None);
+        assert!(applied > 0, "expected cargo alias to be applied");
+        assert!(
+            policy
+                .check_egress("index.crates.io", 443, Some(toolchain), true)
+                .allowed,
+            "aliased rustup toolchain cargo must reach index.crates.io"
+        );
+        assert!(
+            policy
+                .check_egress("crates.io", 443, Some(toolchain), true)
+                .allowed,
+            "aliased rustup toolchain cargo must reach crates.io"
+        );
+        assert!(
+            !policy
+                .check_egress(
+                    "index.crates.io",
+                    443,
+                    Some("/root/.rustup/toolchains/1.98.0-x86_64-unknown-linux-gnu/bin/cargo"),
+                    true
+                )
+                .allowed,
+            "/root/.rustup must stay denied"
+        );
+        assert!(
+            !policy
+                .check_egress(
+                    "index.crates.io",
+                    443,
+                    Some(
+                        "/home/penguin/.rustup/toolchains/1.98.0-x86_64-unknown-linux-gnu/bin/rustc"
+                    ),
+                    true
+                )
+                .allowed,
+            "non-cargo toolchain binaries must not gain registry egress"
+        );
+    }
+
+    #[test]
     fn test_scoped_claude_allows_host_local_share_version_alias() {
         let repo_path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/gshell/agent-policy.yaml");
