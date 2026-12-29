@@ -197,10 +197,37 @@ impl EdgeEngine {
                 .await;
         }
 
-        // Keep local cross-pane radar immediately up to date on PreToolUse/PostToolUse.
-        if event_name.eq_ignore_ascii_case("PreToolUse")
-            || event_name.eq_ignore_ascii_case("PostToolUse")
-        {
+        // Keep local cross-pane radar immediately up to date on PreToolUse/PostToolUse
+        // and non-empty PreInvocation/PostInvocation turns (Antigravity swarm workers).
+        let is_tool_event = event_name.eq_ignore_ascii_case("PreToolUse")
+            || event_name.eq_ignore_ascii_case("PostToolUse");
+        let is_invocation_with_content = (event_name.eq_ignore_ascii_case("PreInvocation")
+            || event_name.eq_ignore_ascii_case("PostInvocation"))
+            && (!proto_req.prompt_text.trim().is_empty()
+                || !proto_req.tool_output_summary.trim().is_empty());
+        if is_tool_event || is_invocation_with_content {
+            let activity_kind = if event_name.eq_ignore_ascii_case("PostToolUse") {
+                "tool_complete".to_string()
+            } else if event_name.eq_ignore_ascii_case("PreToolUse") {
+                "tool_start".to_string()
+            } else {
+                event_name.to_ascii_lowercase()
+            };
+            let summary = if is_tool_event {
+                format!(
+                    "{} {}",
+                    proto_req.tool_name,
+                    truncate_chars(&proto_req.active_file_path, 80)
+                )
+                .trim()
+                .to_string()
+            } else if event_name.eq_ignore_ascii_case("PostInvocation")
+                && !proto_req.tool_output_summary.trim().is_empty()
+            {
+                truncate_chars(proto_req.tool_output_summary.trim(), 120)
+            } else {
+                truncate_chars(proto_req.prompt_text.trim(), 120)
+            };
             let activity = PaneActivity {
                 id: format!("local:{pane_id}"),
                 tenant_id: String::new(),
@@ -223,18 +250,8 @@ impl EdgeEngine {
                     .map(|c| c.harness_kind)
                     .unwrap_or_else(|| self.default_harness.as_i32()),
                 domain_code: DomainCode::General.as_i32(),
-                activity_kind: if event_name.eq_ignore_ascii_case("PostToolUse") {
-                    "tool_complete".to_string()
-                } else {
-                    "tool_start".to_string()
-                },
-                summary: format!(
-                    "{} {}",
-                    proto_req.tool_name,
-                    truncate_chars(&proto_req.active_file_path, 80)
-                )
-                .trim()
-                .to_string(),
+                activity_kind,
+                summary,
                 active_file_path: proto_req.active_file_path.clone(),
                 tool_name: proto_req.tool_name.clone(),
                 git_branch: proto_req.git_branch.clone(),
@@ -413,14 +430,31 @@ impl EdgeEngine {
             }
         }
 
-        // Cross-pane & open-task collision radar (TPM-gated).
+        // Cross-pane & open-task collision radar (TPM-gated, strictly intra-repo).
+        let ws_root = proto_req
+            .context
+            .as_ref()
+            .map(|c| c.workspace_root.trim())
+            .unwrap_or("");
+        let scoped_activities: Vec<PaneActivity> = snap
+            .recent_activities
+            .iter()
+            .filter(|a| ws_root.is_empty() || a.workspace_id == ws_root)
+            .cloned()
+            .collect();
+        let scoped_tasks: Vec<_> = snap
+            .open_tasks
+            .iter()
+            .filter(|t| ws_root.is_empty() || t.workspace_id == ws_root)
+            .cloned()
+            .collect();
         if tpm_enabled {
             let collisions = detect_file_collisions(
                 &proto_req.changed_paths,
                 (!pane_id.is_empty()).then_some(pane_id),
                 (!session_id.is_empty()).then_some(session_id),
-                &snap.recent_activities,
-                &snap.open_tasks,
+                &scoped_activities,
+                &scoped_tasks,
             );
             for col in &collisions {
                 warnings.push(col.summary.clone());
@@ -445,7 +479,7 @@ impl EdgeEngine {
             }
         }
 
-        // On SessionStart or UserPromptSubmit: recall matching pinned memories + handoffs + tasks.
+        // On SessionStart or UserPromptSubmit: recall matching pinned memories (only User+Ea crosses repos).
         let mut recalled_memories = Vec::new();
         if ea_enabled
             && (event_name.eq_ignore_ascii_case("SessionStart")
@@ -453,7 +487,15 @@ impl EdgeEngine {
                 || event_name.eq_ignore_ascii_case("PreInvocation"))
         {
             let query_lower = proto_req.prompt_text.to_ascii_lowercase();
+            let user_scope = aa_protocol::enums::ScopeCode::User.as_i32();
+            let ea_domain = DomainCode::Ea.as_i32();
             for mem in &snap.pinned_memories {
+                let allowed_cross_repo = ws_root.is_empty()
+                    || mem.workspace_id == ws_root
+                    || (mem.scope_code == user_scope && mem.domain_code == ea_domain);
+                if !allowed_cross_repo {
+                    continue;
+                }
                 if query_lower.is_empty()
                     || mem.title.to_ascii_lowercase().contains(&query_lower)
                     || mem.content.to_ascii_lowercase().contains(&query_lower)
@@ -472,6 +514,15 @@ impl EdgeEngine {
         let active_handoffs: Vec<HandoffJson> = if ea_enabled {
             snap.active_handoffs
                 .iter()
+                .filter(|h| {
+                    let addressed_to_caller = (!session_id.is_empty()
+                        && h.to_session_id == session_id)
+                        || (!pane_id.is_empty() && h.to_pane_id == pane_id);
+                    let unaddressed_same_repo = h.to_session_id.is_empty()
+                        && h.to_pane_id.is_empty()
+                        && (ws_root.is_empty() || h.workspace_id == ws_root);
+                    addressed_to_caller || unaddressed_same_repo
+                })
                 .take(5)
                 .map(HandoffJson::from)
                 .collect()
@@ -479,9 +530,9 @@ impl EdgeEngine {
             Vec::new()
         };
         let suggested_tasks: Vec<TaskJson> =
-            snap.open_tasks.iter().take(6).map(TaskJson::from).collect();
+            scoped_tasks.iter().take(6).map(TaskJson::from).collect();
         let peer_activities: Vec<PeerActivityJson> = if tpm_enabled {
-            snap.recent_activities
+            scoped_activities
                 .iter()
                 .filter(|a| {
                     (pane_id.is_empty() || a.pane_id != pane_id)
@@ -1051,7 +1102,14 @@ fn should_spool_hook(event_name: &str) -> bool {
     let lower = event_name.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "posttooluse" | "stop" | "sessionstart" | "userpromptsubmit" | "postinvocation"
+        "posttooluse"
+            | "stop"
+            | "sessionstart"
+            | "userpromptsubmit"
+            | "preinvocation"
+            | "postinvocation"
+            | "subagentstart"
+            | "subagentstop"
     )
 }
 

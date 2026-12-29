@@ -401,10 +401,16 @@ impl HookHttpRequest {
                     changed_paths.push(p);
                 }
             }
-            if command_line.is_empty()
-                && let Some(cmd) = tool_input.get("command").and_then(|v| v.as_str())
-            {
-                command_line = truncate_chars(cmd.trim(), 500);
+            if command_line.is_empty() {
+                for cmd_key in ["command", "CommandLine", "cmd", "command_line"] {
+                    if let Some(cmd) = tool_input.get(cmd_key).and_then(|v| v.as_str()) {
+                        let trimmed = cmd.trim();
+                        if !trimmed.is_empty() {
+                            command_line = truncate_chars(trimmed, 500);
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -1785,16 +1791,27 @@ fn enum_label_or<T: std::fmt::Display, E>(res: Result<T, E>, fallback: &str) -> 
 }
 
 fn extract_paths_from_json(value: &serde_json::Value) -> Vec<String> {
-    let Some(obj) = value.as_object() else {
-        return Vec::new();
-    };
     let mut found = Vec::new();
+    collect_paths_from_json(value, &mut found);
+    found
+}
+
+fn collect_paths_from_json(value: &serde_json::Value, found: &mut Vec<String>) {
+    let Some(obj) = value.as_object() else {
+        return;
+    };
     for key in [
         "filePath",
         "file_path",
         "path",
+        "Path",
         "notebook_path",
         "target_file",
+        "TargetFile",
+        "AbsolutePath",
+        "DirectoryPath",
+        "SearchPath",
+        "ScriptPath",
     ] {
         if let Some(raw) = obj.get(key).and_then(|v| v.as_str()) {
             let trimmed = raw.trim();
@@ -1803,17 +1820,25 @@ fn extract_paths_from_json(value: &serde_json::Value) -> Vec<String> {
             }
         }
     }
-    if let Some(arr) = obj.get("paths").and_then(|v| v.as_array()) {
-        for item in arr {
-            if let Some(raw) = item.as_str() {
-                let trimmed = raw.trim();
-                if !trimmed.is_empty() && !found.iter().any(|p| p == trimmed) {
-                    found.push(trimmed.to_string());
+    for key in ["paths", "Paths"] {
+        if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(raw) = item.as_str() {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() && !found.iter().any(|p| p == trimmed) {
+                        found.push(trimmed.to_string());
+                    }
                 }
             }
         }
     }
-    found
+    for key in ["edits", "Edits"] {
+        if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                collect_paths_from_json(item, found);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

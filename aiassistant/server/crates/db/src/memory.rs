@@ -106,7 +106,7 @@ pub(crate) fn allowed_memory_domains(modes: &ModesConfig) -> Vec<i16> {
     out
 }
 
-fn allowed_task_domains(modes: &ModesConfig) -> Vec<i16> {
+pub(crate) fn allowed_task_domains(modes: &ModesConfig) -> Vec<i16> {
     let mut out = Vec::new();
     if modes.ea && modes.tpm {
         return DomainCode::ALL.iter().map(|d| d.as_i16()).collect();
@@ -157,6 +157,11 @@ impl ScopedDb {
 
         let scope_code = input.scope_code.unwrap_or(ScopeCode::User);
         let domain_code = input.domain_code.unwrap_or(DomainCode::General);
+        let workspace_path = if scope_code == ScopeCode::User && domain_code == DomainCode::Ea {
+            String::new()
+        } else {
+            input.workspace_path.unwrap_or_default().trim().to_string()
+        };
         let embedding = validate_embedding(input.embedding.as_ref())?;
         let (title, content, metadata, sanitized) =
             sanitize_fields(scope_code, &input.title, &input.content, input.metadata);
@@ -205,7 +210,7 @@ impl ScopedDb {
                     .query_one_raw(Statement::from_sql_and_values(
                         DbBackend::Postgres,
                         "SELECT p.id, p.public_id, t.public_id AS team_public_id,
-                                u.public_id AS owner_user_public_id, p.scope_code, p.domain_code,
+                                u.public_id AS owner_user_public_id, p.workspace_path, p.scope_code, p.domain_code,
                                 p.status_code, p.key, p.title, p.content, p.recall_count,
                                 p.session_count, s.public_id AS superseded_by_public_id,
                                 p.content_hash, p.metadata, p.created_at, p.updated_at
@@ -214,13 +219,15 @@ impl ScopedDb {
                          LEFT JOIN users u ON u.id = p.owner_user_id
                          LEFT JOIN preferences s ON s.id = p.superseded_by_id
                          WHERE p.scope_code = $1
-                           AND p.key = $2
-                           AND p.content_hash = $3
-                           AND p.status_code = $4
+                           AND p.workspace_path = $2
+                           AND p.key = $3
+                           AND p.content_hash = $4
+                           AND p.status_code = $5
                          ORDER BY p.id DESC
                          LIMIT 1",
                         [
                             scope_code.as_i16().into(),
+                            workspace_path.clone().into(),
                             key.clone().into(),
                             content_hash.clone().into(),
                             RecordStatus::Active.as_i16().into(),
@@ -241,16 +248,17 @@ impl ScopedDb {
                     .query_one_raw(Statement::from_sql_and_values(
                         DbBackend::Postgres,
                         "INSERT INTO preferences (
-                            tenant_id, team_id, owner_user_id, scope_code, domain_code,
+                            tenant_id, team_id, owner_user_id, workspace_path, scope_code, domain_code,
                             status_code, key, title, content, embedding, content_hash, metadata
-                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-                        RETURNING id, public_id, scope_code, domain_code, status_code, key,
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                        RETURNING id, public_id, workspace_path, scope_code, domain_code, status_code, key,
                                   title, content, recall_count, session_count, content_hash,
                                   metadata, created_at, updated_at",
                         [
                             tenant_id.into(),
                             team_id.into(),
                             owner_id.into(),
+                            workspace_path.clone().into(),
                             scope_code.as_i16().into(),
                             domain_code.as_i16().into(),
                             RecordStatus::Active.as_i16().into(),
@@ -280,6 +288,7 @@ impl ScopedDb {
                                  updated_at = NOW()
                              WHERE id <> $2
                                AND scope_code = $3
+                               AND workspace_path = $9
                                AND key = $4
                                AND status_code = $5
                                AND content_hash <> $6
@@ -295,6 +304,7 @@ impl ScopedDb {
                                 content_hash.into(),
                                 vec.clone().into(),
                                 CONTRADICTION_COSINE_THRESHOLD.into(),
+                                workspace_path.clone().into(),
                             ],
                         ))
                         .await
@@ -315,6 +325,7 @@ impl ScopedDb {
                     tenant_public_id,
                     team_public_id: resolved_team_pub,
                     owner_user_public_id: owner_id.map(|_| user_public_id),
+                    workspace_path,
                     scope_code,
                     domain_code,
                     status_code: RecordStatus::Active,
@@ -360,6 +371,11 @@ impl ScopedDb {
 
         let scope_code = input.scope_code.unwrap_or(ScopeCode::Workspace);
         let domain_code = input.domain_code.unwrap_or(DomainCode::General);
+        let workspace_path = if scope_code == ScopeCode::User && domain_code == DomainCode::Ea {
+            String::new()
+        } else {
+            input.workspace_path.unwrap_or_default().trim().to_string()
+        };
         let harness = input.source_harness.unwrap_or(HarnessKind::GenericMcp);
         let embedding = validate_embedding(input.embedding.as_ref())?;
         let (title, content, metadata, sanitized) =
@@ -417,7 +433,7 @@ impl ScopedDb {
                     .query_one_raw(Statement::from_sql_and_values(
                         DbBackend::Postgres,
                         "SELECT f.id, f.public_id, t.public_id AS team_public_id,
-                                u.public_id AS owner_user_public_id, f.scope_code, f.domain_code,
+                                u.public_id AS owner_user_public_id, f.workspace_path, f.scope_code, f.domain_code,
                                 f.status_code, f.source_harness, f.key, f.title, f.content,
                                 f.tags, f.file_refs, f.recall_count, f.session_count,
                                 s.public_id AS superseded_by_public_id,
@@ -427,12 +443,14 @@ impl ScopedDb {
                          LEFT JOIN users u ON u.id = f.owner_user_id
                          LEFT JOIN facts s ON s.id = f.superseded_by_id
                          WHERE f.scope_code = $1
-                           AND f.content_hash = $2
-                           AND f.status_code = $3
+                           AND f.workspace_path = $2
+                           AND f.content_hash = $3
+                           AND f.status_code = $4
                          ORDER BY f.id DESC
                          LIMIT 1",
                         [
                             scope_code.as_i16().into(),
+                            workspace_path.clone().into(),
                             content_hash.clone().into(),
                             RecordStatus::Active.as_i16().into(),
                         ],
@@ -452,15 +470,16 @@ impl ScopedDb {
                     .query_one_raw(Statement::from_sql_and_values(
                         DbBackend::Postgres,
                         "INSERT INTO facts (
-                            tenant_id, team_id, owner_user_id, scope_code, domain_code,
+                            tenant_id, team_id, owner_user_id, workspace_path, scope_code, domain_code,
                             status_code, source_harness, key, title, content, tags,
                             file_refs, embedding, content_hash, metadata
-                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
                         RETURNING id, public_id, created_at, updated_at",
                         [
                             tenant_id.into(),
                             team_id.into(),
                             owner_id.into(),
+                            workspace_path.clone().into(),
                             scope_code.as_i16().into(),
                             domain_code.as_i16().into(),
                             RecordStatus::Active.as_i16().into(),
@@ -493,6 +512,7 @@ impl ScopedDb {
                                  updated_at = NOW()
                              WHERE id <> $2
                                AND scope_code = $3
+                               AND workspace_path = $9
                                AND (key = $4 OR title = $4)
                                AND status_code = $5
                                AND content_hash <> $6
@@ -508,6 +528,7 @@ impl ScopedDb {
                                 content_hash.clone().into(),
                                 vec.clone().into(),
                                 CONTRADICTION_COSINE_THRESHOLD.into(),
+                                workspace_path.clone().into(),
                             ],
                         ))
                         .await
@@ -527,6 +548,7 @@ impl ScopedDb {
                         None
                     },
                     owner_user_public_id: owner_id.map(|_| user_public_id),
+                    workspace_path,
                     scope_code,
                     domain_code,
                     status_code: RecordStatus::Active,
@@ -574,6 +596,7 @@ impl ScopedDb {
 
         let scope_code = input.scope_code.unwrap_or(ScopeCode::Team);
         let domain_code = input.domain_code.unwrap_or(DomainCode::Tpm);
+        let workspace_path = input.workspace_path.unwrap_or_default().trim().to_string();
         let lesson_kind = input.lesson_kind.unwrap_or(LessonKindCode::Convention);
         let embedding = validate_embedding(input.embedding.as_ref())?;
         let (title, content, _, _) =
@@ -624,7 +647,7 @@ impl ScopedDb {
                     .query_one_raw(Statement::from_sql_and_values(
                         DbBackend::Postgres,
                         "SELECT l.id, l.public_id, t.public_id AS team_public_id,
-                                u.public_id AS owner_user_public_id, l.scope_code, l.domain_code,
+                                u.public_id AS owner_user_public_id, l.workspace_path, l.scope_code, l.domain_code,
                                 l.lesson_kind, l.title, l.content, l.tags, l.file_refs,
                                 l.recall_count, l.session_count,
                                 s.public_id AS superseded_by_public_id,
@@ -634,12 +657,14 @@ impl ScopedDb {
                          LEFT JOIN users u ON u.id = l.owner_user_id
                          LEFT JOIN team_lessons s ON s.id = l.superseded_by_id
                          WHERE l.scope_code = $1
-                           AND l.content_hash = $2
-                           AND l.status_code = $3
+                           AND l.workspace_path = $2
+                           AND l.content_hash = $3
+                           AND l.status_code = $4
                          ORDER BY l.id DESC
                          LIMIT 1",
                         [
                             scope_code.as_i16().into(),
+                            workspace_path.clone().into(),
                             content_hash.clone().into(),
                             RecordStatus::Active.as_i16().into(),
                         ],
@@ -659,15 +684,16 @@ impl ScopedDb {
                     .query_one_raw(Statement::from_sql_and_values(
                         DbBackend::Postgres,
                         "INSERT INTO team_lessons (
-                            tenant_id, team_id, owner_user_id, scope_code, domain_code,
+                            tenant_id, team_id, owner_user_id, workspace_path, scope_code, domain_code,
                             lesson_kind, title, content, tags, file_refs, embedding,
                             content_hash, status_code
-                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
                         RETURNING id, public_id, created_at, updated_at",
                         [
                             tenant_id.into(),
                             team_id.into(),
                             owner_id.into(),
+                            workspace_path.clone().into(),
                             scope_code.as_i16().into(),
                             domain_code.as_i16().into(),
                             lesson_kind.as_i16().into(),
@@ -698,6 +724,7 @@ impl ScopedDb {
                                  updated_at = NOW()
                              WHERE id <> $2
                                AND scope_code = $3
+                               AND workspace_path = $9
                                AND title = $4
                                AND status_code = $5
                                AND content_hash <> $6
@@ -713,6 +740,7 @@ impl ScopedDb {
                                 content_hash.into(),
                                 vec.clone().into(),
                                 CONTRADICTION_COSINE_THRESHOLD.into(),
+                                workspace_path.clone().into(),
                             ],
                         ))
                         .await
@@ -731,6 +759,7 @@ impl ScopedDb {
                         None
                     },
                     owner_user_public_id: owner_id.map(|_| user_public_id),
+                    workspace_path,
                     scope_code,
                     domain_code,
                     lesson_kind,
@@ -769,6 +798,7 @@ impl ScopedDb {
             ));
         }
         let scope_code = input.scope_code.unwrap_or(ScopeCode::Workspace);
+        let workspace_path = input.workspace_path.unwrap_or_default().trim().to_string();
         let embedding = validate_embedding(input.embedding.as_ref())?;
         let (name, summary, _, _) = sanitize_fields(scope_code, &input.name, &input.summary, None);
         let kind = input.kind.trim().to_string();
@@ -817,13 +847,15 @@ impl ScopedDb {
                          FROM entities
                          WHERE tenant_id = $1
                            AND scope_code = $2
-                           AND lower(kind) = lower($3)
-                           AND lower(name) = lower($4)
+                           AND workspace_path = $3
+                           AND lower(kind) = lower($4)
+                           AND lower(name) = lower($5)
                          ORDER BY id ASC
                          LIMIT 1",
                         [
                             tenant_id.into(),
                             scope_code.as_i16().into(),
+                            workspace_path.clone().into(),
                             kind.clone().into(),
                             name.clone().into(),
                         ],
@@ -850,13 +882,14 @@ impl ScopedDb {
                     tx.query_one_raw(Statement::from_sql_and_values(
                         DbBackend::Postgres,
                         "INSERT INTO entities (
-                            tenant_id, team_id, owner_user_id, scope_code, kind, name, summary, embedding
-                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                            tenant_id, team_id, owner_user_id, workspace_path, scope_code, kind, name, summary, embedding
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
                         RETURNING public_id, created_at, updated_at",
                         [
                             tenant_id.into(),
                             team_id.into(),
                             owner_id.into(),
+                            workspace_path.clone().into(),
                             scope_code.as_i16().into(),
                             kind.clone().into(),
                             name.clone().into(),
@@ -874,6 +907,7 @@ impl ScopedDb {
                     tenant_public_id,
                     team_public_id: if team_id.is_some() { team_public_id } else { None },
                     owner_user_public_id: owner_id.map(|_| user_public_id),
+                    workspace_path,
                     scope_code,
                     kind,
                     name,
@@ -901,6 +935,7 @@ impl ScopedDb {
             ));
         }
         let scope_code = input.scope_code.unwrap_or(ScopeCode::Workspace);
+        let workspace_path = input.workspace_path.unwrap_or_default().trim().to_string();
         let weight = input.weight.unwrap_or(1.0);
         if !weight.is_finite() {
             return Err(DbError::InvalidInput(
@@ -998,14 +1033,15 @@ impl ScopedDb {
                     tx.query_one_raw(Statement::from_sql_and_values(
                         DbBackend::Postgres,
                         "INSERT INTO relationships (
-                            tenant_id, team_id, owner_user_id, scope_code,
+                            tenant_id, team_id, owner_user_id, workspace_path, scope_code,
                             from_entity_id, to_entity_id, relation, weight, status_code
-                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                         RETURNING public_id, created_at",
                         [
                             tenant_id.into(),
                             team_id.into(),
                             owner_id.into(),
+                            workspace_path.clone().into(),
                             scope_code.as_i16().into(),
                             from_id.into(),
                             to_id.into(),
@@ -1022,6 +1058,7 @@ impl ScopedDb {
                 Ok(RelationshipRecord {
                     public_id: row.try_get("", "public_id")?,
                     tenant_public_id,
+                    workspace_path,
                     scope_code,
                     from_entity_public_id: from_uuid,
                     to_entity_public_id: to_uuid,
@@ -1042,10 +1079,27 @@ impl ScopedDb {
         kind_filter: Option<&str>,
         limit: i64,
     ) -> DbResult<Vec<EntityRecord>> {
+        self.list_entities_for_workspace(None, kind_filter, limit)
+            .await
+    }
+
+    /// Lists active knowledge-graph entities, strictly scoped to `workspace_path` when `Some`.
+    #[tracing::instrument(name = "aa_db.list_entities_for_workspace", skip(self))]
+    pub async fn list_entities_for_workspace(
+        &self,
+        workspace_path: Option<&str>,
+        kind_filter: Option<&str>,
+        limit: i64,
+    ) -> DbResult<Vec<EntityRecord>> {
         if self.pool().get_database_backend() == DbBackend::Sqlite {
-            return crate::sqlite_memory::list_entities(self, kind_filter, limit).await;
+            return crate::sqlite_memory::list_entities(self, workspace_path, kind_filter, limit)
+                .await;
         }
         let tenant_public_id = self.scope.tenant_public_id;
+        let ws_opt = workspace_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let kind_opt = kind_filter
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1057,12 +1111,13 @@ impl ScopedDb {
                 let rows = tx
                     .query_all_raw(Statement::from_sql_and_values(
                         DbBackend::Postgres,
-                        "SELECT public_id, scope_code, kind, name, summary, created_at, updated_at
+                        "SELECT public_id, workspace_path, scope_code, kind, name, summary, created_at, updated_at
                          FROM entities
                          WHERE ($1::text IS NULL OR lower(kind) = $1)
+                           AND ($2::text IS NULL OR workspace_path = $2)
                          ORDER BY updated_at DESC, id DESC
-                         LIMIT $2",
-                        [kind_opt.into(), lim.into()],
+                         LIMIT $3",
+                        [kind_opt.into(), ws_opt.into(), lim.into()],
                     ))
                     .await
                     .map_err(DbError::from_db_err)?;
@@ -1075,6 +1130,7 @@ impl ScopedDb {
                         tenant_public_id,
                         team_public_id: None,
                         owner_user_public_id: None,
+                        workspace_path: row.try_get("", "workspace_path").unwrap_or_default(),
                         scope_code: ScopeCode::try_from(scope_i16)?,
                         kind: row.try_get("", "kind")?,
                         name: row.try_get("", "name")?,
@@ -1092,9 +1148,23 @@ impl ScopedDb {
     /// Lists active directed relationship edges with resolved endpoint entity metadata.
     #[tracing::instrument(name = "aa_db.list_graph_edges", skip(self))]
     pub async fn list_graph_edges(&self, limit: i64) -> DbResult<Vec<GraphEdgeHit>> {
+        self.list_graph_edges_for_workspace(None, limit).await
+    }
+
+    /// Lists active directed relationship edges, strictly scoped to `workspace_path` when `Some`.
+    #[tracing::instrument(name = "aa_db.list_graph_edges_for_workspace", skip(self))]
+    pub async fn list_graph_edges_for_workspace(
+        &self,
+        workspace_path: Option<&str>,
+        limit: i64,
+    ) -> DbResult<Vec<GraphEdgeHit>> {
         if self.pool().get_database_backend() == DbBackend::Sqlite {
-            return crate::sqlite_memory::list_graph_edges(self, limit).await;
+            return crate::sqlite_memory::list_graph_edges(self, workspace_path, limit).await;
         }
+        let ws_opt = workspace_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let lim = limit.clamp(1, 500);
         let active = RecordStatus::Active.as_i16();
 
@@ -1116,9 +1186,10 @@ impl ScopedDb {
                          JOIN entities fe ON fe.id = r.from_entity_id
                          JOIN entities te ON te.id = r.to_entity_id
                          WHERE r.status_code = $1
+                           AND ($2::text IS NULL OR (r.workspace_path = $2 AND fe.workspace_path = $2 AND te.workspace_path = $2))
                          ORDER BY r.created_at DESC, r.id DESC
-                         LIMIT $2",
-                        [active.into(), lim.into()],
+                         LIMIT $3",
+                        [active.into(), ws_opt.into(), lim.into()],
                     ))
                     .await
                     .map_err(DbError::from_db_err)?;
@@ -1168,7 +1239,24 @@ impl ScopedDb {
         let include_rules = query.modes.tpm;
         let include_handoffs = query.modes.ea;
         let include_graph = query.modes.dev;
-        let workspace_path = query.workspace_path.clone();
+        let workspace_path = query
+            .workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let session_id = query
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let pane_id = query
+            .pane_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
 
         let tenant_id = self.scope.tenant_id;
         let user_id = self.scope.user_id;
@@ -1183,6 +1271,7 @@ impl ScopedDb {
                         tenant_public_id,
                         &query_text,
                         query_vec.as_ref(),
+                        workspace_path.as_deref(),
                         &allowed_mem_domains,
                         scope_filter,
                         domain_filter,
@@ -1197,6 +1286,7 @@ impl ScopedDb {
                             tenant_id,
                             user_id,
                             &team_ids,
+                            workspace_path.as_deref(),
                             &query_text,
                             query_vec.as_ref(),
                             max_hops,
@@ -1212,6 +1302,8 @@ impl ScopedDb {
                             tx,
                             tenant_public_id,
                             workspace_path.as_deref(),
+                            session_id.as_deref(),
+                            pane_id.as_deref(),
                             limit,
                         )
                         .await?
@@ -1222,6 +1314,7 @@ impl ScopedDb {
                     let open_tasks = fetch_open_tasks_for_domains(
                         tx,
                         tenant_public_id,
+                        workspace_path.as_deref(),
                         &allowed_tsk_domains,
                         limit,
                     )
@@ -1263,6 +1356,7 @@ async fn run_rrf_memory_query(
     tenant_public_id: Uuid,
     query_text: &str,
     query_vec: Option<&Vector>,
+    workspace_path: Option<&str>,
     allowed_domains: &[i16],
     scope_filter: Option<i16>,
     domain_filter: Option<i16>,
@@ -1274,6 +1368,13 @@ async fn run_rrf_memory_query(
     let has_vec = query_vec.is_some();
     let has_fts = !query_text.is_empty();
     let vec_val: Option<Vector> = query_vec.cloned();
+    let ws_opt = workspace_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let user_scope = ScopeCode::User.as_i16();
+    let ea_domain = DomainCode::Ea.as_i16();
+    let tenant_scope = ScopeCode::Tenant.as_i16();
 
     let sql = "
         WITH active_pool AS (
@@ -1299,6 +1400,7 @@ async fn run_rrf_memory_query(
               AND p.domain_code = ANY($2::smallint[])
               AND ($3::smallint IS NULL OR p.scope_code = $3)
               AND ($4::smallint IS NULL OR p.domain_code = $4)
+              AND ($13::text IS NULL OR p.workspace_path = $13 OR (p.scope_code = $14 AND p.domain_code = $15))
 
             UNION ALL
 
@@ -1324,6 +1426,7 @@ async fn run_rrf_memory_query(
               AND f.domain_code = ANY($2::smallint[])
               AND ($3::smallint IS NULL OR f.scope_code = $3)
               AND ($4::smallint IS NULL OR f.domain_code = $4)
+              AND ($13::text IS NULL OR f.workspace_path = $13 OR (f.scope_code = $14 AND f.domain_code = $15))
 
             UNION ALL
 
@@ -1349,6 +1452,7 @@ async fn run_rrf_memory_query(
               AND l.domain_code = ANY($2::smallint[])
               AND ($3::smallint IS NULL OR l.scope_code = $3)
               AND ($4::smallint IS NULL OR l.domain_code = $4)
+              AND ($13::text IS NULL OR l.workspace_path = $13)
 
             UNION ALL
 
@@ -1375,6 +1479,7 @@ async fn run_rrf_memory_query(
               AND r.domain_code = ANY($2::smallint[])
               AND ($3::smallint IS NULL OR r.scope_code = $3)
               AND ($4::smallint IS NULL OR r.domain_code = $4)
+              AND ($13::text IS NULL OR r.workspace_id = $13 OR (r.scope_code = $16 AND r.workspace_id = ''))
         ),
         vec_hits AS (
             SELECT
@@ -1470,6 +1575,10 @@ async fn run_rrf_memory_query(
                 has_fts.into(),
                 RRF_K.into(),
                 limit.into(),
+                ws_opt.into(),
+                user_scope.into(),
+                ea_domain.into(),
+                tenant_scope.into(),
             ],
         ))
         .await
@@ -1523,6 +1632,7 @@ async fn run_graph_traversal(
     tenant_id: i64,
     user_id: i64,
     team_ids: &[i64],
+    workspace_path: Option<&str>,
     query_text: &str,
     query_vec: Option<&Vector>,
     max_hops: i32,
@@ -1532,6 +1642,10 @@ async fn run_graph_traversal(
     if query_text.is_empty() && !has_vec {
         return Ok(Vec::new());
     }
+    let ws_opt = workspace_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
 
     let sql = "
         WITH RECURSIVE seed_entities AS (
@@ -1544,6 +1658,7 @@ async fn run_graph_traversal(
                 0 AS hop
             FROM entities e
             WHERE e.tenant_id = $1
+              AND ($11::text IS NULL OR e.workspace_path = $11)
               AND (
                   (e.scope_code = 5 AND e.owner_user_id = $2)
                   OR (e.scope_code = 3 AND e.team_id = ANY($3::bigint[]))
@@ -1581,6 +1696,7 @@ async fn run_graph_traversal(
             JOIN relationships r
               ON (r.from_entity_id = s.id OR r.to_entity_id = s.id)
              AND r.tenant_id = $1
+             AND ($11::text IS NULL OR r.workspace_path = $11)
              AND r.status_code = $8
              AND (
                  (r.scope_code = 5 AND r.owner_user_id = $2)
@@ -1592,6 +1708,7 @@ async fn run_graph_traversal(
             JOIN entities e_next
               ON e_next.id = CASE WHEN r.from_entity_id = s.id THEN r.to_entity_id ELSE r.from_entity_id END
              AND e_next.tenant_id = $1
+             AND ($11::text IS NULL OR e_next.workspace_path = $11)
              AND e_next.id <> ALL(s.visited_ids)
              AND (
                  (e_next.scope_code = 5 AND e_next.owner_user_id = $2)
@@ -1620,9 +1737,11 @@ async fn run_graph_traversal(
             JOIN entities e_prev
               ON e_prev.id = g.current_entity_id
              AND e_prev.tenant_id = $1
+             AND ($11::text IS NULL OR e_prev.workspace_path = $11)
             JOIN relationships r
               ON (r.from_entity_id = g.current_entity_id OR r.to_entity_id = g.current_entity_id)
              AND r.tenant_id = $1
+             AND ($11::text IS NULL OR r.workspace_path = $11)
              AND r.status_code = $8
              AND (
                  (r.scope_code = 5 AND r.owner_user_id = $2)
@@ -1634,6 +1753,7 @@ async fn run_graph_traversal(
             JOIN entities e_next
               ON e_next.id = CASE WHEN r.from_entity_id = g.current_entity_id THEN r.to_entity_id ELSE r.from_entity_id END
              AND e_next.tenant_id = $1
+             AND ($11::text IS NULL OR e_next.workspace_path = $11)
              AND e_next.id <> ALL(g.visited_ids)
              AND (
                  (e_next.scope_code = 5 AND e_next.owner_user_id = $2)
@@ -1675,6 +1795,7 @@ async fn run_graph_traversal(
                 RecordStatus::Active.as_i16().into(),
                 max_hops.into(),
                 limit.into(),
+                ws_opt.into(),
             ],
         ))
         .await
@@ -1701,9 +1822,13 @@ async fn fetch_pending_handoffs(
     tx: &DatabaseTransaction,
     tenant_public_id: Uuid,
     workspace_path: Option<&str>,
+    session_id: Option<&str>,
+    pane_id: Option<&str>,
     limit: i64,
 ) -> DbResult<Vec<HandoffRecord>> {
     let ws = workspace_path.map(str::trim).filter(|s| !s.is_empty());
+    let sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+    let pid = pane_id.map(str::trim).filter(|s| !s.is_empty());
     let rows = tx
         .query_all_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -1717,12 +1842,19 @@ async fn fetch_pending_handoffs(
              LEFT JOIN users u ON u.id = h.owner_user_id
              WHERE h.status_code = $1
                AND (h.expires_at IS NULL OR h.expires_at > NOW())
-               AND ($2::text IS NULL OR h.workspace_path = '' OR h.workspace_path = $2)
+               AND (
+                   ($2::text IS NULL)
+                   OR (h.to_session_id = '' AND h.to_pane_id = '' AND h.workspace_path = $2)
+                   OR ($3::text IS NOT NULL AND h.to_session_id = $3)
+                   OR ($4::text IS NOT NULL AND h.to_pane_id = $4)
+               )
              ORDER BY h.created_at DESC
-             LIMIT $3",
+             LIMIT $5",
             [
                 RecordStatus::Active.as_i16().into(),
                 ws.map(ToString::to_string).into(),
+                sid.map(ToString::to_string).into(),
+                pid.map(ToString::to_string).into(),
                 limit.into(),
             ],
         ))
@@ -1739,9 +1871,11 @@ async fn fetch_pending_handoffs(
 async fn fetch_open_tasks_for_domains(
     tx: &DatabaseTransaction,
     tenant_public_id: Uuid,
+    workspace_path: Option<&str>,
     allowed_domains: &[i16],
     limit: i64,
 ) -> DbResult<Vec<crate::models::TaskRecord>> {
+    let ws = workspace_path.map(str::trim).filter(|s| !s.is_empty());
     let rows = tx
         .query_all_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -1753,9 +1887,14 @@ async fn fetch_open_tasks_for_domains(
              JOIN boards b ON b.id = t.board_id
              WHERE t.status_code IN (1, 2, 3, 4, 5)
                AND t.domain_code = ANY($1::smallint[])
+               AND ($2::text IS NULL OR b.workspace_path = $2)
              ORDER BY t.priority_code DESC, t.updated_at DESC
-             LIMIT $2",
-            [allowed_domains.to_vec().into(), limit.into()],
+             LIMIT $3",
+            [
+                allowed_domains.to_vec().into(),
+                ws.map(ToString::to_string).into(),
+                limit.into(),
+            ],
         ))
         .await
         .map_err(DbError::from_db_err)?;
@@ -1782,7 +1921,7 @@ async fn fetch_active_rules_for_recall(
              LEFT JOIN teams tm ON tm.id = r.team_id
              LEFT JOIN users u ON u.id = r.owner_user_id
              WHERE r.status_code = $1
-               AND ($2::text IS NULL OR r.workspace_id = '' OR r.workspace_id = $2)
+               AND ($2::text IS NULL OR r.workspace_id = $2 OR (r.scope_code = $5 AND r.workspace_id = ''))
                AND ($3::smallint IS NULL OR r.domain_code = $3)
              ORDER BY r.severity_code DESC, r.updated_at DESC
              LIMIT $4",
@@ -1791,6 +1930,7 @@ async fn fetch_active_rules_for_recall(
                 ws.map(ToString::to_string).into(),
                 domain_filter.into(),
                 limit.into(),
+                ScopeCode::Tenant.as_i16().into(),
             ],
         ))
         .await
@@ -1816,6 +1956,7 @@ fn row_to_preference(
         tenant_public_id,
         team_public_id: row.try_get("", "team_public_id")?,
         owner_user_public_id: row.try_get("", "owner_user_public_id")?,
+        workspace_path: row.try_get("", "workspace_path").unwrap_or_default(),
         scope_code: ScopeCode::try_from(scope_i16)?,
         domain_code: DomainCode::try_from(domain_i16)?,
         status_code: RecordStatus::try_from(status_i16)?,
@@ -1843,6 +1984,7 @@ fn row_to_fact(row: &sea_orm::QueryResult, tenant_public_id: Uuid) -> DbResult<F
         tenant_public_id,
         team_public_id: row.try_get("", "team_public_id")?,
         owner_user_public_id: row.try_get("", "owner_user_public_id")?,
+        workspace_path: row.try_get("", "workspace_path").unwrap_or_default(),
         scope_code: ScopeCode::try_from(scope_i16)?,
         domain_code: DomainCode::try_from(domain_i16)?,
         status_code: RecordStatus::try_from(status_i16)?,
@@ -1875,6 +2017,7 @@ fn row_to_team_lesson(
         tenant_public_id,
         team_public_id: row.try_get("", "team_public_id")?,
         owner_user_public_id: row.try_get("", "owner_user_public_id")?,
+        workspace_path: row.try_get("", "workspace_path").unwrap_or_default(),
         scope_code: ScopeCode::try_from(scope_i16)?,
         domain_code: DomainCode::try_from(domain_i16)?,
         lesson_kind: LessonKindCode::try_from(lesson_i16)?,

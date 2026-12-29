@@ -824,6 +824,15 @@ impl AppState {
 
         let hook_lower = req.hook_event.trim().to_ascii_lowercase();
         let clean_prompt = clean_prompt_for_title(&req.prompt_text);
+        let is_subagent = req
+            .metadata
+            .iter()
+            .any(|kv| kv.key == "parent_session_id" && !kv.value.trim().is_empty());
+        let invocation_num = req
+            .metadata
+            .iter()
+            .find(|kv| kv.key == "invocation_num")
+            .and_then(|kv| kv.value.trim().parse::<u64>().ok());
 
         let mut all_changed: Vec<String> = Vec::new();
         for p in &req.changed_paths {
@@ -866,15 +875,19 @@ impl AppState {
             let session_task = cached_session_task_id
                 .and_then(|tid| existing_tasks.iter().find(|t| t.public_id == tid).cloned());
 
-            let branch_assignee_task = existing_tasks
-                .iter()
-                .find(|t| {
-                    !is_plan_task(t)
-                        && effective_branch.is_some()
-                        && t.branch == effective_branch
-                        && t.assigned_to == assignee
-                })
-                .cloned();
+            let branch_assignee_task = if is_subagent {
+                None
+            } else {
+                existing_tasks
+                    .iter()
+                    .find(|t| {
+                        !is_plan_task(t)
+                            && effective_branch.is_some()
+                            && t.branch == effective_branch
+                            && t.assigned_to == assignee
+                    })
+                    .cloned()
+            };
 
             let worktree_label = if git_info.worktree_path.is_empty() {
                 git_info.workspace_root.as_str()
@@ -887,6 +900,7 @@ impl AppState {
                     hook_lower.as_str(),
                     "userpromptsubmit" | "user_prompt_submit"
                 ) || (matches!(hook_lower.as_str(), "preinvocation" | "pre_invocation")
+                    && invocation_num.is_none_or(|n| n == 0)
                     && !clean_prompt.is_empty());
 
             if is_prompt_turn_start {
@@ -952,21 +966,25 @@ impl AppState {
             } else if (hook_lower == "posttooluse" || hook_lower == "post_tool_use")
                 && !all_changed.is_empty()
             {
-                let fallback_match = session_task.or(branch_assignee_task).or_else(|| {
-                    existing_tasks
-                        .iter()
-                        .find(|t| {
-                            !is_plan_task(t)
-                                && effective_branch.is_some()
-                                && t.branch == effective_branch
-                        })
-                        .or_else(|| {
-                            existing_tasks
-                                .iter()
-                                .find(|t| !is_plan_task(t) && t.assigned_to == assignee)
-                        })
-                        .cloned()
-                });
+                let fallback_match = if is_subagent {
+                    session_task
+                } else {
+                    session_task.or(branch_assignee_task).or_else(|| {
+                        existing_tasks
+                            .iter()
+                            .find(|t| {
+                                !is_plan_task(t)
+                                    && effective_branch.is_some()
+                                    && t.branch == effective_branch
+                            })
+                            .or_else(|| {
+                                existing_tasks
+                                    .iter()
+                                    .find(|t| !is_plan_task(t) && t.assigned_to == assignee)
+                            })
+                            .cloned()
+                    })
+                };
 
                 if let Some(task) = fallback_match {
                     if let Some(key) = session_key
@@ -1063,7 +1081,9 @@ impl AppState {
             }
         }
 
-        let mut dirty_watches = db.list_doc_watches(None).await?;
+        let ws_scope = (!git_info.workspace_root.trim().is_empty())
+            .then_some(git_info.workspace_root.as_str());
+        let mut dirty_watches = db.list_doc_watches(ws_scope).await?;
         if !all_changed.is_empty() && (hook_lower == "posttooluse" || hook_lower == "post_tool_use")
         {
             let change_hash = compute_content_hash(&all_changed.join(","));
@@ -1088,7 +1108,7 @@ impl AppState {
                 }
             }
             if doc_watch_modified {
-                dirty_watches = db.list_doc_watches(None).await?;
+                dirty_watches = db.list_doc_watches(ws_scope).await?;
                 let _ = self.reload_rule_matcher(db).await;
                 self.event_bus.publish(
                     tenant_id,
@@ -1123,6 +1143,28 @@ impl AppState {
         ctx: &proto::RequestContext,
         workspace_hint: Option<&str>,
     ) -> Result<Option<TaskRecord>, DaemonError> {
+        self.complete_auto_task_for_session_with_fallback(
+            db,
+            tenant_id,
+            team_id,
+            ctx,
+            workspace_hint,
+            true,
+        )
+        .await
+    }
+
+    /// Marks the active auto-tracked session task `Done`, optionally disabling
+    /// board-level `(branch, assignee)` fallback for isolated subagent sessions.
+    pub async fn complete_auto_task_for_session_with_fallback(
+        &self,
+        db: &ScopedDb,
+        tenant_id: &str,
+        team_id: &str,
+        ctx: &proto::RequestContext,
+        workspace_hint: Option<&str>,
+        allow_board_fallback: bool,
+    ) -> Result<Option<TaskRecord>, DaemonError> {
         if !self.config_snapshot().hooks.auto_kanban {
             return Ok(None);
         }
@@ -1153,6 +1195,8 @@ impl AppState {
                 Ok(_) | Err(aa_db::DbError::NotFound(_)) => None,
                 Err(err) => return Err(err.into()),
             }
+        } else if !allow_board_fallback {
+            return Ok(None);
         } else {
             let boards = db.list_boards().await?;
             let matched_board = boards.into_iter().find(|b| {
@@ -1380,7 +1424,7 @@ impl AppState {
         Ok(updated)
     }
 
-    /// Builds a compact XML `<state_anchor>` for `PreCompact` from tasks, handoffs, and diagnostics.
+    /// Builds a compact XML `<state_anchor>` for `PreCompact` from repo-scoped tasks, handoffs, and diagnostics.
     pub async fn build_state_anchor(
         &self,
         db: &ScopedDb,
@@ -1389,13 +1433,29 @@ impl AppState {
         workspace_root: &str,
         dirty_watches: &[DocWatchRecord],
     ) -> Result<String, DaemonError> {
-        let tasks = db
-            .list_tasks(TaskFilter {
+        let ws_opt = (!workspace_root.trim().is_empty()).then_some(workspace_root.trim());
+        let board_public_id = if let Some(ws) = ws_opt {
+            db.list_boards()
+                .await?
+                .into_iter()
+                .find(|b| b.workspace_path == ws)
+                .map(|b| b.public_id)
+        } else {
+            None
+        };
+        let tasks = if board_public_id.is_some() || ws_opt.is_none() {
+            db.list_tasks(TaskFilter {
+                board_public_id,
                 status_code: Some(TaskStatusCode::InProgress),
                 ..Default::default()
             })
+            .await?
+        } else {
+            Vec::new()
+        };
+        let handoffs = db
+            .list_handoffs_scoped(ws_opt, Some(session_id), None, false)
             .await?;
-        let handoffs = db.list_handoffs(None, true).await?;
         let open_diags = self.get_session_diagnostics(tenant_id, session_id);
 
         let mut lines = Vec::new();
@@ -1454,18 +1514,146 @@ impl AppState {
         Ok(lines.join("\n"))
     }
 
-    /// Lists raw non-query memory records across `preferences`, `facts`, and `team_lessons`.
-    pub async fn list_memories_raw(
+    /// Lists active non-query memory records across `preferences`, `facts`, and `team_lessons`,
+    /// enforcing strict cross-repo isolation when `workspace_path` is `Some` (only `User+Ea` crosses).
+    pub async fn list_memories_raw_scoped(
         &self,
         db: &ScopedDb,
+        workspace_path: Option<&str>,
         kind_filter: Option<&str>,
         scope_filter: Option<ScopeCode>,
         limit: i64,
     ) -> Result<Vec<MemoryDto>, DaemonError> {
+        let backend = db.pool().get_database_backend();
         let tenant_db_id = db.scope().tenant_id;
         let kind = kind_filter.map(|s| s.trim().to_ascii_lowercase());
         let scope_val = scope_filter.map(ScopeCode::as_i16);
         let cap = limit.clamp(1, 200);
+        let ws_opt = workspace_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let user_scope = ScopeCode::User.as_i16();
+        let ea_domain = DomainCode::Ea.as_i16();
+
+        if backend == DbBackend::Sqlite {
+            let rows = db
+                .with_tx(|tx| {
+                    Box::pin(async move {
+                        let mut out = Vec::new();
+                        let include_prefs = matches!(
+                            kind.as_deref(),
+                            None | Some("" | "all" | "preference" | "preferences")
+                        );
+                        let include_facts =
+                            matches!(kind.as_deref(), None | Some("" | "all" | "fact" | "facts"));
+                        let include_lessons = matches!(
+                            kind.as_deref(),
+                            None
+                                | Some(
+                                    "" | "all"
+                                        | "lesson"
+                                        | "lessons"
+                                        | "team_lesson"
+                                        | "team_lessons"
+                                )
+                        );
+                        if include_prefs {
+                            let res = tx
+                                .query_all_raw(Statement::from_sql_and_values(
+                                    DbBackend::Sqlite,
+                                    "SELECT public_id, scope_code, domain_code, title, content,
+                                            '[]' AS tags, '[]' AS file_refs, recall_count,
+                                            created_at, updated_at
+                                     FROM preferences
+                                     WHERE tenant_id = $1 AND status_code = $2
+                                       AND ($3 IS NULL OR scope_code = $3)
+                                       AND ($4 IS NULL OR workspace_path = $4 OR (scope_code = $5 AND domain_code = $6))
+                                     ORDER BY updated_at DESC
+                                     LIMIT $7",
+                                    [
+                                        tenant_db_id.into(),
+                                        RecordStatus::Active.as_i16().into(),
+                                        scope_val.into(),
+                                        ws_opt.clone().into(),
+                                        user_scope.into(),
+                                        ea_domain.into(),
+                                        cap.into(),
+                                    ],
+                                ))
+                                .await
+                                .map_err(aa_db::DbError::from_db_err)?;
+                            for row in res {
+                                out.push(sqlite_row_to_memory_dto(&row, "preference")?);
+                            }
+                        }
+                        if include_facts {
+                            let res = tx
+                                .query_all_raw(Statement::from_sql_and_values(
+                                    DbBackend::Sqlite,
+                                    "SELECT public_id, scope_code, domain_code, title, content,
+                                            tags, file_refs, recall_count, created_at, updated_at
+                                     FROM facts
+                                     WHERE tenant_id = $1 AND status_code = $2
+                                       AND ($3 IS NULL OR scope_code = $3)
+                                       AND ($4 IS NULL OR workspace_path = $4 OR (scope_code = $5 AND domain_code = $6))
+                                     ORDER BY updated_at DESC
+                                     LIMIT $7",
+                                    [
+                                        tenant_db_id.into(),
+                                        RecordStatus::Active.as_i16().into(),
+                                        scope_val.into(),
+                                        ws_opt.clone().into(),
+                                        user_scope.into(),
+                                        ea_domain.into(),
+                                        cap.into(),
+                                    ],
+                                ))
+                                .await
+                                .map_err(aa_db::DbError::from_db_err)?;
+                            for row in res {
+                                out.push(sqlite_row_to_memory_dto(&row, "fact")?);
+                            }
+                        }
+                        if include_lessons {
+                            let res = tx
+                                .query_all_raw(Statement::from_sql_and_values(
+                                    DbBackend::Sqlite,
+                                    "SELECT public_id, scope_code, domain_code, lesson_kind,
+                                            title, content, tags, file_refs, recall_count,
+                                            created_at, updated_at
+                                     FROM team_lessons
+                                     WHERE tenant_id = $1 AND status_code = $2
+                                       AND ($3 IS NULL OR scope_code = $3)
+                                       AND ($4 IS NULL OR workspace_path = $4)
+                                     ORDER BY updated_at DESC
+                                     LIMIT $5",
+                                    [
+                                        tenant_db_id.into(),
+                                        RecordStatus::Active.as_i16().into(),
+                                        scope_val.into(),
+                                        ws_opt.into(),
+                                        cap.into(),
+                                    ],
+                                ))
+                                .await
+                                .map_err(aa_db::DbError::from_db_err)?;
+                            for row in res {
+                                let kind_code: i16 = row.try_get("", "lesson_kind")?;
+                                let parsed_kind = LessonKindCode::try_from(kind_code)
+                                    .unwrap_or(LessonKindCode::Convention);
+                                let tags_s: String = row.try_get("", "tags")?;
+                                let tags: Vec<String> = serde_json::from_str(&tags_s).unwrap_or_default();
+                                let label = lesson_kind_slug(parsed_kind, &tags);
+                                out.push(sqlite_row_to_memory_dto(&row, label)?);
+                            }
+                        }
+                        Ok(out)
+                    })
+                })
+                .await?;
+            return Ok(rows);
+        }
 
         let rows = db
             .with_tx(|tx| {
@@ -1490,8 +1678,9 @@ impl AppState {
                                    FROM preferences
                                    WHERE tenant_id = $1 AND status_code = $2
                                      AND ($3::smallint IS NULL OR scope_code = $3)
+                                     AND ($4::text IS NULL OR workspace_path = $4 OR (scope_code = $5 AND domain_code = $6))
                                    ORDER BY updated_at DESC
-                                   LIMIT $4";
+                                   LIMIT $7";
                         let res = tx
                             .query_all_raw(Statement::from_sql_and_values(
                                 DbBackend::Postgres,
@@ -1500,6 +1689,9 @@ impl AppState {
                                     tenant_db_id.into(),
                                     RecordStatus::Active.as_i16().into(),
                                     scope_val.into(),
+                                    ws_opt.clone().into(),
+                                    user_scope.into(),
+                                    ea_domain.into(),
                                     cap.into(),
                                 ],
                             ))
@@ -1515,8 +1707,9 @@ impl AppState {
                                    FROM facts
                                    WHERE tenant_id = $1 AND status_code = $2
                                      AND ($3::smallint IS NULL OR scope_code = $3)
+                                     AND ($4::text IS NULL OR workspace_path = $4 OR (scope_code = $5 AND domain_code = $6))
                                    ORDER BY updated_at DESC
-                                   LIMIT $4";
+                                   LIMIT $7";
                         let res = tx
                             .query_all_raw(Statement::from_sql_and_values(
                                 DbBackend::Postgres,
@@ -1525,6 +1718,9 @@ impl AppState {
                                     tenant_db_id.into(),
                                     RecordStatus::Active.as_i16().into(),
                                     scope_val.into(),
+                                    ws_opt.clone().into(),
+                                    user_scope.into(),
+                                    ea_domain.into(),
                                     cap.into(),
                                 ],
                             ))
@@ -1540,8 +1736,9 @@ impl AppState {
                                    FROM team_lessons
                                    WHERE tenant_id = $1 AND status_code = $2
                                      AND ($3::smallint IS NULL OR scope_code = $3)
+                                     AND ($4::text IS NULL OR workspace_path = $4)
                                    ORDER BY updated_at DESC
-                                   LIMIT $4";
+                                   LIMIT $5";
                         let res = tx
                             .query_all_raw(Statement::from_sql_and_values(
                                 DbBackend::Postgres,
@@ -1550,6 +1747,7 @@ impl AppState {
                                     tenant_db_id.into(),
                                     RecordStatus::Active.as_i16().into(),
                                     scope_val.into(),
+                                    ws_opt.into(),
                                     cap.into(),
                                 ],
                             ))
@@ -1571,6 +1769,18 @@ impl AppState {
             .await?;
 
         Ok(rows)
+    }
+
+    /// Lists raw non-query memory records across `preferences`, `facts`, and `team_lessons`.
+    pub async fn list_memories_raw(
+        &self,
+        db: &ScopedDb,
+        kind_filter: Option<&str>,
+        scope_filter: Option<ScopeCode>,
+        limit: i64,
+    ) -> Result<Vec<MemoryDto>, DaemonError> {
+        self.list_memories_raw_scoped(db, None, kind_filter, scope_filter, limit)
+            .await
     }
 
     /// Lists knowledge graph relationship edges for the active tenant.
@@ -1797,6 +2007,14 @@ impl AppState {
                 continue;
             }
 
+            let item_ws = parsed_meta
+                .as_ref()
+                .and_then(|m| m.get("workspace_path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
             let (dedup, proto_mem, rec_pub_id, rec_title) = if item.lesson_kind > 0 {
                 let lkind = LessonKindCode::try_from(item.lesson_kind as i16)
                     .unwrap_or(LessonKindCode::Convention);
@@ -1804,6 +2022,7 @@ impl AppState {
                     .create_team_lesson(CreateTeamLessonInput {
                         scope_code: Some(scope_code),
                         domain_code: Some(domain_code),
+                        workspace_path: item_ws,
                         lesson_kind: Some(lkind),
                         title,
                         content,
@@ -1850,6 +2069,7 @@ impl AppState {
                     .create_fact(CreateFactInput {
                         scope_code: Some(scope_code),
                         domain_code: Some(domain_code),
+                        workspace_path: item_ws,
                         key: (!item.external_id.trim().is_empty())
                             .then(|| item.external_id.trim().to_string()),
                         title,
@@ -1902,6 +2122,30 @@ impl AppState {
         for kv in &req.metadata {
             meta_map.insert(kv.key.clone(), Value::String(kv.value.clone()));
         }
+        let ctx_ref = req.context.as_ref();
+        let raw_ws = ctx_ref
+            .map(|c| c.workspace_root.trim())
+            .filter(|s| !s.is_empty());
+        let canonical_ws = match raw_ws {
+            Some(ws) => {
+                let gi = discover_git_info(ws).await;
+                if !gi.workspace_root.trim().is_empty() {
+                    Some(gi.workspace_root)
+                } else {
+                    Some(ws.to_string())
+                }
+            }
+            None => None,
+        };
+        let canonical_ws_opt = canonical_ws.as_deref();
+        let session_id = ctx_ref
+            .map(|c| c.session_id.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let pane_id = ctx_ref
+            .map(|c| c.pane_id.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
 
         match op.as_str() {
             "add" => {
@@ -1920,6 +2164,7 @@ impl AppState {
                     .create_fact(CreateFactInput {
                         scope_code: Some(scope_code),
                         domain_code: Some(domain_code),
+                        workspace_path: canonical_ws.clone(),
                         title,
                         content: req.content.trim().to_string(),
                         tags: req.tags.clone(),
@@ -1970,6 +2215,9 @@ impl AppState {
                         "mem0",
                         HybridRecallQuery {
                             query_text: req.query.clone(),
+                            workspace_path: canonical_ws.clone(),
+                            session_id,
+                            pane_id,
                             modes,
                             scope_filter: (req.scope_code > 0)
                                 .then(|| ScopeCode::try_from(req.scope_code as i16).ok())
@@ -2017,7 +2265,9 @@ impl AppState {
                 let scope = (req.scope_code > 0)
                     .then(|| ScopeCode::try_from(req.scope_code as i16).ok())
                     .flatten();
-                let raw = self.list_memories_raw(db, None, scope, limit).await?;
+                let raw = self
+                    .list_memories_raw_scoped(db, canonical_ws_opt, None, scope, limit)
+                    .await?;
                 let mut proto_mems = Vec::with_capacity(raw.len());
                 let mut json_items = Vec::with_capacity(raw.len());
                 for item in &raw {
@@ -2348,6 +2598,40 @@ async fn bump_table_counts(
     .await
     .map_err(aa_db::DbError::from_db_err)?;
     Ok(())
+}
+
+fn sqlite_row_to_memory_dto(row: &QueryResult, kind_label: &str) -> aa_db::DbResult<MemoryDto> {
+    let pid_s: String = row.try_get("", "public_id")?;
+    let public_id = aa_db::sqlite_vec::parse_sqlite_uuid(&pid_s)?;
+    let sc: i16 = row.try_get("", "scope_code")?;
+    let dc: i16 = row.try_get("", "domain_code")?;
+    let title: String = row.try_get("", "title")?;
+    let content: String = row.try_get("", "content")?;
+    let tags_s: String = row.try_get("", "tags")?;
+    let refs_s: String = row.try_get("", "file_refs")?;
+    let recall_count: i32 = row.try_get("", "recall_count")?;
+    let cr_s: String = row.try_get("", "created_at")?;
+    let up_s: String = row.try_get("", "updated_at")?;
+    let scope_enum = ScopeCode::try_from(sc).unwrap_or(ScopeCode::Workspace);
+    let domain_enum = DomainCode::try_from(dc).unwrap_or(DomainCode::General);
+    Ok(MemoryDto {
+        id: public_id,
+        scope: scope_slug(scope_enum).to_string(),
+        scope_code: sc,
+        domain: domain_slug(domain_enum).to_string(),
+        domain_code: dc,
+        status: "active".to_string(),
+        kind: kind_label.to_string(),
+        title,
+        content,
+        tags: serde_json::from_str(&tags_s).unwrap_or_default(),
+        file_refs: serde_json::from_str(&refs_s).unwrap_or_default(),
+        recall_count,
+        relevance_score: None,
+        sanitized: false,
+        created_at: cr_s,
+        updated_at: up_s,
+    })
 }
 
 fn row_to_memory_dto(

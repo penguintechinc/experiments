@@ -1,18 +1,20 @@
 //! Embedded SQLite implementation of core Kanban (`boards`, `tasks`, `task_notes`),
 //! `handoffs`, `doc_watches`, and `arch_rules` operations for zero-Docker local mode.
 
+use std::collections::BTreeSet;
+
 use aa_protocol::enums::{
     DomainCode, HarnessKind, NoteKindCode, PriorityCode, RecordStatus, ScopeCode, SeverityCode,
     TaskStatusCode,
 };
-use sea_orm::{ConnectionTrait, DbBackend, QueryResult, Statement};
+use sea_orm::{ConnectionTrait, DatabaseTransaction, DbBackend, QueryResult, Statement};
 use uuid::Uuid;
 
 use crate::error::{DbError, DbResult};
 use crate::models::{
     ArchRuleRecord, BoardRecord, CreateBoardInput, CreateHandoffInput, CreateTaskInput,
     CreateTaskNoteInput, DocWatchRecord, HandoffRecord, TaskFilter, TaskNoteRecord, TaskRecord,
-    UpdateTaskInput,
+    UpdateTaskInput, UpsertDocWatchInput,
 };
 use crate::scope::ScopedDb;
 use crate::sqlite_vec::{
@@ -300,6 +302,35 @@ pub(crate) async fn list_tasks(db: &ScopedDb, filter: TaskFilter) -> DbResult<Ve
     .await
 }
 
+/// Fetches a single Kanban task by UUID in SQLite.
+pub(crate) async fn get_task(db: &ScopedDb, task_public_id: Uuid) -> DbResult<TaskRecord> {
+    let tenant_id = db.scope.tenant_id;
+    let tenant_public_id = db.scope.tenant_public_id;
+    db.with_tx(|tx| {
+        Box::pin(async move {
+            let row = tx
+                .query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "SELECT t.public_id, b.public_id AS board_public_id, t.title, t.description,
+                            t.plan, t.status_code, t.priority_code, t.domain_code, t.assigned_to,
+                            t.branch, t.touched_paths, t.gh_item_id, t.gh_issue_number,
+                            t.created_at, t.updated_at
+                     FROM tasks t
+                     JOIN boards b ON b.id = t.board_id
+                     WHERE t.tenant_id = $1 AND t.public_id = $2",
+                    [tenant_id.into(), task_public_id.to_string().into()],
+                ))
+                .await
+                .map_err(DbError::from_db_err)?
+                .ok_or_else(|| DbError::NotFound(format!("task {task_public_id}")))?;
+            let bpid_str: String = row.try_get("", "board_public_id")?;
+            let bpid = parse_sqlite_uuid(&bpid_str)?;
+            sqlite_row_to_task(&row, tenant_public_id, bpid)
+        })
+    })
+    .await
+}
+
 /// Updates a Kanban task in SQLite.
 pub(crate) async fn update_task(
     db: &ScopedDb,
@@ -473,13 +504,14 @@ pub(crate) async fn list_arch_rules(
                      LEFT JOIN users u ON u.id = r.owner_user_id
                      WHERE r.tenant_id = $1
                        AND ($2 = 1 OR r.status_code = $3)
-                       AND ($4 IS NULL OR r.workspace_id = '' OR r.workspace_id = $4)
+                       AND ($4 IS NULL OR r.workspace_id = $4 OR (r.scope_code = $5 AND r.workspace_id = ''))
                      ORDER BY r.severity_code DESC, r.code ASC",
                     [
                         tenant_id.into(),
                         i32::from(include_deprecated).into(),
                         active.into(),
                         ws.into(),
+                        ScopeCode::Tenant.as_i16().into(),
                     ],
                 ))
                 .await
@@ -523,6 +555,175 @@ pub(crate) async fn list_arch_rules(
     .await
 }
 
+fn sqlite_row_to_doc_watch(row: &QueryResult, tenant_public_id: Uuid) -> DbResult<DocWatchRecord> {
+    let pid: String = row.try_get("", "public_id")?;
+    let sev: i16 = row.try_get("", "severity_code")?;
+    let st: i16 = row.try_get("", "status_code")?;
+    let globs_s: String = row.try_get("", "watched_code_globs")?;
+    let ver_s: Option<String> = row.try_get("", "last_verified_at")?;
+    let up: String = row.try_get("", "updated_at")?;
+    Ok(DocWatchRecord {
+        public_id: parse_sqlite_uuid(&pid)?,
+        tenant_public_id,
+        workspace_path: row.try_get("", "workspace_path")?,
+        title: row.try_get("", "title")?,
+        doc_path: row.try_get("", "doc_path")?,
+        watched_code_globs: decode_string_array(&globs_s),
+        expected_section: row.try_get("", "expected_section")?,
+        severity_code: SeverityCode::try_from(sev)?,
+        status_code: RecordStatus::try_from(st)?,
+        dirty_touches: row.try_get("", "dirty_touches")?,
+        last_doc_hash: row.try_get("", "last_doc_hash")?,
+        last_code_hash: row.try_get("", "last_code_hash")?,
+        last_verified_at: ver_s.as_deref().map(parse_sqlite_ts),
+        updated_at: parse_sqlite_ts(&up),
+    })
+}
+
+/// Upserts a documentation staleness watch in SQLite keyed on `(tenant_id, workspace_path, doc_path)`.
+pub(crate) async fn upsert_doc_watch(
+    db: &ScopedDb,
+    input: UpsertDocWatchInput,
+) -> DbResult<DocWatchRecord> {
+    let doc_path = input.doc_path.trim().to_string();
+    let title = input.title.trim().to_string();
+    if title.is_empty() || doc_path.is_empty() {
+        return Err(DbError::InvalidInput(
+            "doc watch title and doc_path cannot be empty".to_string(),
+        ));
+    }
+    let workspace_path = input.workspace_path.unwrap_or_default().trim().to_string();
+    let severity = input.severity_code.unwrap_or(SeverityCode::Warning);
+    let globs_json = encode_string_array(&input.watched_code_globs);
+    let tenant_id = db.scope.tenant_id;
+    let tenant_public_id = db.scope.tenant_public_id;
+    let pid = Uuid::new_v4();
+    let now = sqlite_now_rfc3339();
+
+    db.with_tx(|tx| {
+        Box::pin(async move {
+            let row = tx
+                .query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "INSERT INTO doc_watches (
+                        public_id, tenant_id, workspace_path, title, doc_path,
+                        watched_code_globs, expected_section, severity_code, status_code, updated_at
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                    ON CONFLICT (tenant_id, workspace_path, doc_path) DO UPDATE
+                       SET title = excluded.title,
+                           watched_code_globs = excluded.watched_code_globs,
+                           expected_section = excluded.expected_section,
+                           severity_code = excluded.severity_code,
+                           status_code = excluded.status_code,
+                           updated_at = excluded.updated_at
+                    RETURNING public_id, workspace_path, title, doc_path, watched_code_globs,
+                              expected_section, severity_code, status_code, dirty_touches,
+                              last_doc_hash, last_code_hash, last_verified_at, updated_at",
+                    [
+                        pid.to_string().into(),
+                        tenant_id.into(),
+                        workspace_path.into(),
+                        title.into(),
+                        doc_path.into(),
+                        globs_json.into(),
+                        input.expected_section.into(),
+                        severity.as_i16().into(),
+                        RecordStatus::Active.as_i16().into(),
+                        now.into(),
+                    ],
+                ))
+                .await
+                .map_err(DbError::from_db_err)?
+                .ok_or_else(|| DbError::NotFound("failed to upsert doc watch".to_string()))?;
+            sqlite_row_to_doc_watch(&row, tenant_public_id)
+        })
+    })
+    .await
+}
+
+/// Increments `dirty_touches` and records `last_code_hash` on a SQLite doc watch.
+pub(crate) async fn touch_doc_watch(
+    db: &ScopedDb,
+    watch_public_id: Uuid,
+    code_hash: &str,
+) -> DbResult<DocWatchRecord> {
+    let tenant_id = db.scope.tenant_id;
+    let tenant_public_id = db.scope.tenant_public_id;
+    let code_hash = code_hash.to_string();
+    let now = sqlite_now_rfc3339();
+    db.with_tx(|tx| {
+        Box::pin(async move {
+            let row = tx
+                .query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "UPDATE doc_watches
+                     SET dirty_touches = dirty_touches + 1,
+                         last_code_hash = $1,
+                         updated_at = $2
+                     WHERE tenant_id = $3 AND public_id = $4
+                     RETURNING public_id, workspace_path, title, doc_path, watched_code_globs,
+                               expected_section, severity_code, status_code, dirty_touches,
+                               last_doc_hash, last_code_hash, last_verified_at, updated_at",
+                    [
+                        code_hash.into(),
+                        now.into(),
+                        tenant_id.into(),
+                        watch_public_id.to_string().into(),
+                    ],
+                ))
+                .await
+                .map_err(DbError::from_db_err)?
+                .ok_or_else(|| DbError::NotFound(format!("doc_watch {watch_public_id}")))?;
+            sqlite_row_to_doc_watch(&row, tenant_public_id)
+        })
+    })
+    .await
+}
+
+/// Resets `dirty_touches` and stamps `last_verified_at` on a SQLite doc watch.
+pub(crate) async fn mark_doc_watch_verified(
+    db: &ScopedDb,
+    watch_public_id: Uuid,
+    doc_hash: &str,
+    code_hash: Option<&str>,
+) -> DbResult<DocWatchRecord> {
+    let tenant_id = db.scope.tenant_id;
+    let tenant_public_id = db.scope.tenant_public_id;
+    let doc_hash = doc_hash.to_string();
+    let code_hash = code_hash.map(ToString::to_string);
+    let now = sqlite_now_rfc3339();
+    db.with_tx(|tx| {
+        Box::pin(async move {
+            let row = tx
+                .query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "UPDATE doc_watches
+                     SET dirty_touches = 0,
+                         last_doc_hash = $1,
+                         last_code_hash = COALESCE($2, last_code_hash),
+                         last_verified_at = $3,
+                         updated_at = $3
+                     WHERE tenant_id = $4 AND public_id = $5
+                     RETURNING public_id, workspace_path, title, doc_path, watched_code_globs,
+                               expected_section, severity_code, status_code, dirty_touches,
+                               last_doc_hash, last_code_hash, last_verified_at, updated_at",
+                    [
+                        doc_hash.into(),
+                        code_hash.into(),
+                        now.into(),
+                        tenant_id.into(),
+                        watch_public_id.to_string().into(),
+                    ],
+                ))
+                .await
+                .map_err(DbError::from_db_err)?
+                .ok_or_else(|| DbError::NotFound(format!("doc_watch {watch_public_id}")))?;
+            sqlite_row_to_doc_watch(&row, tenant_public_id)
+        })
+    })
+    .await
+}
+
 /// Lists doc watches in SQLite.
 pub(crate) async fn list_doc_watches(
     db: &ScopedDb,
@@ -554,28 +755,7 @@ pub(crate) async fn list_doc_watches(
 
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
-                let pid: String = row.try_get("", "public_id")?;
-                let sev: i16 = row.try_get("", "severity_code")?;
-                let st: i16 = row.try_get("", "status_code")?;
-                let globs_s: String = row.try_get("", "watched_code_globs")?;
-                let ver_s: Option<String> = row.try_get("", "last_verified_at")?;
-                let up: String = row.try_get("", "updated_at")?;
-                out.push(DocWatchRecord {
-                    public_id: parse_sqlite_uuid(&pid)?,
-                    tenant_public_id,
-                    workspace_path: row.try_get("", "workspace_path")?,
-                    title: row.try_get("", "title")?,
-                    doc_path: row.try_get("", "doc_path")?,
-                    watched_code_globs: decode_string_array(&globs_s),
-                    expected_section: row.try_get("", "expected_section")?,
-                    severity_code: SeverityCode::try_from(sev)?,
-                    status_code: RecordStatus::try_from(st)?,
-                    dirty_touches: row.try_get("", "dirty_touches")?,
-                    last_doc_hash: row.try_get("", "last_doc_hash")?,
-                    last_code_hash: row.try_get("", "last_code_hash")?,
-                    last_verified_at: ver_s.as_deref().map(parse_sqlite_ts),
-                    updated_at: parse_sqlite_ts(&up),
-                });
+                out.push(sqlite_row_to_doc_watch(&row, tenant_public_id)?);
             }
             Ok(out)
         })
@@ -674,15 +854,181 @@ pub(crate) async fn create_handoff(
     .await
 }
 
-/// Lists active handoffs in SQLite.
-pub(crate) async fn list_handoffs(
+fn sqlite_row_to_handoff(row: &QueryResult, tenant_public_id: Uuid) -> DbResult<HandoffRecord> {
+    let pid: String = row.try_get("", "public_id")?;
+    let sc: i16 = row.try_get("", "scope_code")?;
+    let fh: i16 = row.try_get("", "from_harness")?;
+    let th: i16 = row.try_get("", "to_harness")?;
+    let st: i16 = row.try_get("", "status_code")?;
+    let of: String = row.try_get("", "open_files")?;
+    let ns: String = row.try_get("", "next_steps")?;
+    let bn: String = row.try_get("", "blocker_notes")?;
+    let ti: String = row.try_get("", "task_ids")?;
+    let mi: String = row.try_get("", "memory_ids")?;
+    let cr: String = row.try_get("", "created_at")?;
+    let ex: Option<String> = row.try_get("", "expires_at")?;
+    Ok(HandoffRecord {
+        public_id: parse_sqlite_uuid(&pid)?,
+        tenant_public_id,
+        team_public_id: opt_uuid(row, "team_public_id")?,
+        owner_user_public_id: opt_uuid(row, "owner_user_public_id")?,
+        scope_code: ScopeCode::try_from(sc)?,
+        workspace_path: row.try_get("", "workspace_path")?,
+        from_session_id: row.try_get("", "from_session_id")?,
+        to_session_id: row.try_get("", "to_session_id")?,
+        from_pane_id: row.try_get("", "from_pane_id")?,
+        to_pane_id: row.try_get("", "to_pane_id")?,
+        from_harness: HarnessKind::try_from(fh)?,
+        to_harness: HarnessKind::try_from(th)?,
+        status_code: RecordStatus::try_from(st)?,
+        title: row.try_get("", "title")?,
+        summary: row.try_get("", "summary")?,
+        open_files: decode_string_array(&of),
+        next_steps: decode_string_array(&ns),
+        blocker_notes: decode_string_array(&bn),
+        task_ids: decode_string_array(&ti),
+        memory_ids: decode_string_array(&mi),
+        created_at: parse_sqlite_ts(&cr),
+        expires_at: ex.as_deref().map(parse_sqlite_ts),
+    })
+}
+
+/// Fetches active non-expired handoffs scoped to `workspace_path` (unaddressed only)
+/// OR explicitly addressed to `(session_id, pane_id)` (unicast allowed cross-repo).
+pub(crate) async fn fetch_pending_handoffs_scoped(
+    tx: &DatabaseTransaction,
+    tenant_id: i64,
+    tenant_public_id: Uuid,
+    workspace_path: Option<&str>,
+    session_id: Option<&str>,
+    pane_id: Option<&str>,
+    limit: i64,
+) -> DbResult<Vec<HandoffRecord>> {
+    let ws = workspace_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let sid = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let pid = pane_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let now = sqlite_now_rfc3339();
+    let rows = tx
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT h.public_id, tm.public_id AS team_public_id, u.public_id AS owner_user_public_id,
+                    h.scope_code, h.workspace_path, h.from_session_id, h.to_session_id,
+                    h.from_pane_id, h.to_pane_id, h.from_harness, h.to_harness, h.status_code,
+                    h.title, h.summary, h.open_files, h.next_steps, h.blocker_notes,
+                    h.task_ids, h.memory_ids, h.created_at, h.expires_at
+             FROM handoffs h
+             LEFT JOIN teams tm ON tm.id = h.team_id
+             LEFT JOIN users u ON u.id = h.owner_user_id
+             WHERE h.tenant_id = $1
+               AND h.status_code = $2
+               AND (h.expires_at IS NULL OR h.expires_at > $3)
+               AND (
+                   ($4 IS NULL)
+                   OR (h.to_session_id = '' AND h.to_pane_id = '' AND h.workspace_path = $4)
+                   OR ($5 IS NOT NULL AND h.to_session_id = $5)
+                   OR ($6 IS NOT NULL AND h.to_pane_id = $6)
+               )
+             ORDER BY h.created_at DESC
+             LIMIT $7",
+            [
+                tenant_id.into(),
+                RecordStatus::Active.as_i16().into(),
+                now.into(),
+                ws.into(),
+                sid.into(),
+                pid.into(),
+                limit.clamp(1, 200).into(),
+            ],
+        ))
+        .await
+        .map_err(DbError::from_db_err)?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(sqlite_row_to_handoff(&row, tenant_public_id)?);
+    }
+    Ok(out)
+}
+
+/// Fetches open Kanban tasks strictly scoped to `workspace_path` when `Some`.
+pub(crate) async fn fetch_open_tasks_for_workspace(
+    tx: &DatabaseTransaction,
+    tenant_id: i64,
+    tenant_public_id: Uuid,
+    workspace_path: Option<&str>,
+    allowed_domains: &BTreeSet<i16>,
+    limit: i64,
+) -> DbResult<Vec<TaskRecord>> {
+    if allowed_domains.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ws = workspace_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let rows = tx
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT t.public_id, b.public_id AS board_public_id, t.title, t.description,
+                    t.plan, t.status_code, t.priority_code, t.domain_code, t.assigned_to,
+                    t.branch, t.touched_paths, t.gh_item_id, t.gh_issue_number,
+                    t.created_at, t.updated_at
+             FROM tasks t
+             JOIN boards b ON b.id = t.board_id
+             WHERE t.tenant_id = $1
+               AND t.status_code IN (1, 2, 3, 4, 5)
+               AND ($2 IS NULL OR b.workspace_path = $2)
+             ORDER BY t.priority_code DESC, t.updated_at DESC",
+            [tenant_id.into(), ws.into()],
+        ))
+        .await
+        .map_err(DbError::from_db_err)?;
+
+    let cap = usize::try_from(limit.clamp(1, 200)).unwrap_or(20);
+    let mut out = Vec::new();
+    for row in rows {
+        let dom: i16 = row.try_get("", "domain_code")?;
+        if !allowed_domains.contains(&dom) {
+            continue;
+        }
+        let bpid_str: String = row.try_get("", "board_public_id")?;
+        let bpid = parse_sqlite_uuid(&bpid_str)?;
+        out.push(sqlite_row_to_task(&row, tenant_public_id, bpid)?);
+        if out.len() >= cap {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Lists handoffs in SQLite with strict cross-repo isolation except for explicitly addressed unicast handoffs.
+pub(crate) async fn list_handoffs_scoped(
     db: &ScopedDb,
     workspace_path: Option<&str>,
+    session_id: Option<&str>,
+    pane_id: Option<&str>,
     include_expired: bool,
 ) -> DbResult<Vec<HandoffRecord>> {
     let tenant_id = db.scope.tenant_id;
     let tenant_public_id = db.scope.tenant_public_id;
     let ws = workspace_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let sid = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let pid = pane_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
@@ -702,14 +1048,22 @@ pub(crate) async fn list_handoffs(
                      LEFT JOIN teams tm ON tm.id = h.team_id
                      LEFT JOIN users u ON u.id = h.owner_user_id
                      WHERE h.tenant_id = $1
-                       AND ($2 IS NULL OR h.workspace_path = '' OR h.workspace_path = $2)
-                       AND ($3 = 1 OR h.expires_at IS NULL OR h.expires_at > $4)
+                       AND ($2 = 1 OR (h.status_code = $3 AND (h.expires_at IS NULL OR h.expires_at > $4)))
+                       AND (
+                           ($5 IS NULL)
+                           OR (h.to_session_id = '' AND h.to_pane_id = '' AND h.workspace_path = $5)
+                           OR ($6 IS NOT NULL AND h.to_session_id = $6)
+                           OR ($7 IS NOT NULL AND h.to_pane_id = $7)
+                       )
                      ORDER BY h.created_at DESC",
                     [
                         tenant_id.into(),
-                        ws.into(),
                         i32::from(include_expired).into(),
+                        RecordStatus::Active.as_i16().into(),
                         now.into(),
+                        ws.into(),
+                        sid.into(),
+                        pid.into(),
                     ],
                 ))
                 .await
@@ -717,42 +1071,7 @@ pub(crate) async fn list_handoffs(
 
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
-                let pid: String = row.try_get("", "public_id")?;
-                let sc: i16 = row.try_get("", "scope_code")?;
-                let fh: i16 = row.try_get("", "from_harness")?;
-                let th: i16 = row.try_get("", "to_harness")?;
-                let st: i16 = row.try_get("", "status_code")?;
-                let of: String = row.try_get("", "open_files")?;
-                let ns: String = row.try_get("", "next_steps")?;
-                let bn: String = row.try_get("", "blocker_notes")?;
-                let ti: String = row.try_get("", "task_ids")?;
-                let mi: String = row.try_get("", "memory_ids")?;
-                let cr: String = row.try_get("", "created_at")?;
-                let ex: Option<String> = row.try_get("", "expires_at")?;
-                out.push(HandoffRecord {
-                    public_id: parse_sqlite_uuid(&pid)?,
-                    tenant_public_id,
-                    team_public_id: opt_uuid(&row, "team_public_id")?,
-                    owner_user_public_id: opt_uuid(&row, "owner_user_public_id")?,
-                    scope_code: ScopeCode::try_from(sc)?,
-                    workspace_path: row.try_get("", "workspace_path")?,
-                    from_session_id: row.try_get("", "from_session_id")?,
-                    to_session_id: row.try_get("", "to_session_id")?,
-                    from_pane_id: row.try_get("", "from_pane_id")?,
-                    to_pane_id: row.try_get("", "to_pane_id")?,
-                    from_harness: HarnessKind::try_from(fh)?,
-                    to_harness: HarnessKind::try_from(th)?,
-                    status_code: RecordStatus::try_from(st)?,
-                    title: row.try_get("", "title")?,
-                    summary: row.try_get("", "summary")?,
-                    open_files: decode_string_array(&of),
-                    next_steps: decode_string_array(&ns),
-                    blocker_notes: decode_string_array(&bn),
-                    task_ids: decode_string_array(&ti),
-                    memory_ids: decode_string_array(&mi),
-                    created_at: parse_sqlite_ts(&cr),
-                    expires_at: ex.as_deref().map(parse_sqlite_ts),
-                });
+                out.push(sqlite_row_to_handoff(&row, tenant_public_id)?);
             }
             Ok(out)
         })

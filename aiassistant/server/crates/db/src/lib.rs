@@ -3,6 +3,7 @@
 
 pub mod entities;
 pub mod error;
+pub mod forum;
 pub mod kanban;
 pub mod memory;
 pub mod models;
@@ -15,13 +16,15 @@ pub mod sqlite_vec;
 pub use error::{DbError, DbResult};
 pub use models::{
     ArchRuleRecord, BoardRecord, CreateArchRuleInput, CreateBoardInput, CreateEntityInput,
-    CreateFactInput, CreateHandoffInput, CreatePackageInput, CreateRelationshipInput,
-    CreateRuleProposalInput, CreateTaskInput, CreateTaskNoteInput, CreateTeamLessonInput,
-    DocWatchRecord, EMBEDDING_DIM, EntityRecord, FactRecord, GithubTaskUpsert, GithubUpsertOutcome,
+    CreateFactInput, CreateForumPostInput, CreateHandoffInput, CreatePackageInput,
+    CreateRelationshipInput, CreateRuleProposalInput, CreateTaskInput, CreateTaskNoteInput,
+    CreateTeamLessonInput, DirectMessageRecord, DocWatchRecord, EMBEDDING_DIM, EntityRecord,
+    FactRecord, ForumPostRecord, ForumTopicRecord, GithubTaskUpsert, GithubUpsertOutcome,
     GraphEdgeHit, HandoffRecord, HybridRecallQuery, HybridRecallResult, MemoryKind, PackageRecord,
-    PreferenceRecord, RecalledMemory, RelationshipRecord, RuleProposalRecord, TaskFilter,
-    TaskNoteRecord, TaskRecord, TeamLessonRecord, UpdateArchRuleInput, UpdateTaskInput,
-    UpsertDocWatchInput, UpsertMemoryOutcome, UpsertPreferenceInput, unix_ms,
+    PreferenceRecord, RecalledMemory, RelationshipRecord, RuleProposalRecord,
+    SendDirectMessageInput, TaskFilter, TaskNoteRecord, TaskRecord, TeamLessonRecord,
+    UpdateArchRuleInput, UpdateTaskInput, UpsertDocWatchInput, UpsertForumTopicInput,
+    UpsertMemoryOutcome, UpsertPreferenceInput, unix_ms,
 };
 pub use pool::{DbConfig, DbEngine, connect_pool};
 pub use scope::{DEFAULT_TENANT_PUBLIC_ID, ScopeContext, ScopedDb};
@@ -250,6 +253,7 @@ mod tests {
         let _edge = db
             .create_relationship(CreateRelationshipInput {
                 scope_code: Some(ScopeCode::Workspace),
+                workspace_path: None,
                 team_public_id: None,
                 from_entity_public_id: repo.public_id,
                 to_entity_public_id: crate_ent.public_id,
@@ -334,6 +338,301 @@ mod tests {
             .expect("sqlite list_tasks");
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].public_id, task.public_id);
+    }
+
+    #[tokio::test]
+    async fn sqlite_cross_repo_isolation_forums_and_dms() {
+        use aa_protocol::enums::{AuthorKindCode, ForumPostKindCode};
+
+        let mut cfg = DbConfig::new("sqlite::memory:");
+        cfg.max_connections = 1;
+        cfg.min_connections = 1;
+        let pool = connect_pool(&cfg).await.expect("connect sqlite::memory:");
+        Migrator::up(&pool, None)
+            .await
+            .expect("apply migrations on sqlite");
+        let scope = ScopedDb::resolve_local_scope(&pool, "default", "default", true)
+            .await
+            .expect("resolve scope");
+        let db = ScopedDb::new(pool, scope);
+
+        // User+Ea preference crosses repos.
+        let ea_pref = db
+            .upsert_preference(UpsertPreferenceInput {
+                scope_code: Some(ScopeCode::User),
+                domain_code: Some(DomainCode::Ea),
+                key: "style.concise".into(),
+                title: "Concise replies".into(),
+                content: "Prefer concise bullet summaries".into(),
+                workspace_path: Some("/repo-a".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(ea_pref.record.workspace_path.is_empty());
+
+        // Repo-A workspace fact, lesson, entity, board/task, and unaddressed handoff must NOT leak to Repo-B.
+        let fact_a = db
+            .create_fact(CreateFactInput {
+                scope_code: Some(ScopeCode::Workspace),
+                domain_code: Some(DomainCode::Dev),
+                workspace_path: Some("/repo-a".into()),
+                title: "Repo A Alpha Secret".into(),
+                content: "Internal endpoint alpha-only".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let lesson_a = db
+            .create_team_lesson(CreateTeamLessonInput {
+                scope_code: Some(ScopeCode::Team),
+                domain_code: Some(DomainCode::Tpm),
+                workspace_path: Some("/repo-a".into()),
+                title: "Repo A Alpha Lesson".into(),
+                content: "Only relevant inside repo-a".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ent_a1 = db
+            .create_entity(CreateEntityInput {
+                scope_code: Some(ScopeCode::Workspace),
+                workspace_path: Some("/repo-a".into()),
+                kind: "service".into(),
+                name: "alpha-api".into(),
+                summary: "Repo A service".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ent_a2 = db
+            .create_entity(CreateEntityInput {
+                scope_code: Some(ScopeCode::Workspace),
+                workspace_path: Some("/repo-a".into()),
+                kind: "library".into(),
+                name: "alpha-lib".into(),
+                summary: "Repo A library".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        db.create_relationship(CreateRelationshipInput {
+            scope_code: Some(ScopeCode::Workspace),
+            workspace_path: Some("/repo-a".into()),
+            team_public_id: None,
+            from_entity_public_id: ent_a1.public_id,
+            to_entity_public_id: ent_a2.public_id,
+            relation: "uses_library".into(),
+            weight: Some(1.0),
+        })
+        .await
+        .unwrap();
+        let board_a = db
+            .create_board(CreateBoardInput {
+                workspace_path: Some("/repo-a".into()),
+                name: "repo-a".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let task_a = db
+            .create_task(CreateTaskInput {
+                board_public_id: board_a.public_id,
+                title: "Alpha-only task".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let unaddr_a = db
+            .create_handoff(CreateHandoffInput {
+                workspace_path: Some("/repo-a".into()),
+                from_session_id: "sess-a".into(),
+                title: "Alpha unaddressed".into(),
+                summary: "Repo A only".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let addr_to_b = db
+            .create_handoff(CreateHandoffInput {
+                workspace_path: Some("/repo-a".into()),
+                from_session_id: "sess-a".into(),
+                to_session_id: Some("sess-b".into()),
+                title: "Direct to B".into(),
+                summary: "Cross-repo unicast handoff".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let recall_b = db
+            .hybrid_recall(&HybridRecallQuery {
+                query_text: "concise alpha-api repo".into(),
+                workspace_path: Some("/repo-b".into()),
+                session_id: Some("sess-b".into()),
+                modes: ModesConfig {
+                    ea: true,
+                    tpm: true,
+                    dev: true,
+                },
+                limit: 20,
+                max_graph_hops: 2,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            recall_b
+                .memories
+                .iter()
+                .any(|m| m.public_id == ea_pref.record.public_id)
+        );
+        assert!(
+            !recall_b
+                .memories
+                .iter()
+                .any(|m| m.public_id == fact_a.record.public_id)
+        );
+        assert!(
+            !recall_b
+                .memories
+                .iter()
+                .any(|m| m.public_id == lesson_a.record.public_id)
+        );
+        assert!(recall_b.graph_edges.is_empty());
+        assert!(
+            !recall_b
+                .open_tasks
+                .iter()
+                .any(|t| t.public_id == task_a.public_id)
+        );
+        assert!(
+            !recall_b
+                .pending_handoffs
+                .iter()
+                .any(|h| h.public_id == unaddr_a.public_id)
+        );
+        assert!(
+            recall_b
+                .pending_handoffs
+                .iter()
+                .any(|h| h.public_id == addr_to_b.public_id)
+        );
+        assert!(
+            db.list_entities_for_workspace(Some("/repo-b"), None, 20)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.list_graph_edges_for_workspace(Some("/repo-b"), 20)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Intra-repo Forum CRUD: pinned directive sorts first, cross-repo topic post rejected.
+        let topic_a = db
+            .upsert_forum_topic(UpsertForumTopicInput {
+                workspace_path: "/repo-a".into(),
+                slug: "swarm".into(),
+                title: "Swarm Board".into(),
+                description: "Coordination".into(),
+                created_by: "coord".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let _normal = db
+            .create_forum_post(CreateForumPostInput {
+                topic_public_id: Some(topic_a.public_id),
+                workspace_path: "/repo-a".into(),
+                author_kind: Some(AuthorKindCode::Agent),
+                author_id: "w1".into(),
+                post_kind: Some(ForumPostKindCode::Update),
+                body: "Worker progress update".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let pinned = db
+            .create_forum_post(CreateForumPostInput {
+                topic_public_id: Some(topic_a.public_id),
+                workspace_path: "/repo-a".into(),
+                author_kind: Some(AuthorKindCode::Operator),
+                author_id: "op".into(),
+                post_kind: Some(ForumPostKindCode::OperatorDirective),
+                body: "Do not touch auth keys".into(),
+                pinned: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let err_cross = db
+            .create_forum_post(CreateForumPostInput {
+                topic_public_id: Some(topic_a.public_id),
+                workspace_path: "/repo-b".into(),
+                author_kind: Some(AuthorKindCode::Agent),
+                author_id: "intruder".into(),
+                body: "Cross-repo post".into(),
+                ..Default::default()
+            })
+            .await
+            .expect_err("cross-repo topic post must be rejected");
+        assert!(matches!(err_cross, DbError::PermissionDenied(_)));
+        let posts_a = db
+            .list_forum_posts("/repo-a", Some("swarm"), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(posts_a.len(), 2);
+        assert_eq!(posts_a[0].public_id, pinned.public_id);
+        assert!(
+            db.list_forum_posts("/repo-b", Some("swarm"), None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Unicast DM CRUD: reject broadcast, sanitize cross-repo non-operator, ack.
+        let err_bcast = db
+            .send_direct_message(SendDirectMessageInput {
+                from_session_id: "sess-a".into(),
+                subject: "Hello all".into(),
+                body: "Broadcast attempt".into(),
+                ..Default::default()
+            })
+            .await
+            .expect_err("broadcast DM must be rejected");
+        assert!(matches!(err_bcast, DbError::InvalidInput(_)));
+        let dm = db
+            .send_direct_message(SendDirectMessageInput {
+                from_session_id: "sess-a".into(),
+                from_workspace_path: Some("/repo-a".into()),
+                to_session_id: Some("sess-b".into()),
+                to_workspace_path: Some("/repo-b".into()),
+                author_kind: Some(AuthorKindCode::Agent),
+                subject: "Ping alice@example.com".into(),
+                body: "Contact alice@example.com about API contract".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(dm.cross_repo);
+        assert!(!dm.body.contains("alice@example.com"));
+        let inbox_b = db
+            .list_direct_messages(Some("sess-b"), None, true, 10)
+            .await
+            .unwrap();
+        assert_eq!(inbox_b.len(), 1);
+        let acked = db.ack_direct_message(dm.public_id).await.unwrap();
+        assert_eq!(acked.status_code, RecordStatus::Archived);
+        assert!(acked.read_at.is_some());
+        assert!(
+            db.list_direct_messages(Some("sess-b"), None, true, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -774,6 +1073,7 @@ mod tests {
 
         db.create_relationship(CreateRelationshipInput {
             scope_code: Some(ScopeCode::Workspace),
+            workspace_path: None,
             team_public_id: None,
             from_entity_public_id: e1.public_id,
             to_entity_public_id: e2.public_id,
@@ -784,6 +1084,7 @@ mod tests {
         .unwrap();
         db.create_relationship(CreateRelationshipInput {
             scope_code: Some(ScopeCode::Workspace),
+            workspace_path: None,
             team_public_id: None,
             from_entity_public_id: e2.public_id,
             to_entity_public_id: e3.public_id,

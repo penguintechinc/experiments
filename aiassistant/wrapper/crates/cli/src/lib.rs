@@ -19,10 +19,10 @@ use clap::{Parser, Subcommand};
 
 use crate::auth::{AuthCmd, load_active_bearer_token, run_auth_command};
 use crate::commands::{
-    ActionArgs, BoardCmd, ConfigCmd, DistillArgs, HandoffArgs, RuleCmd, SkillCmd, TaskCmd,
-    run_action, run_board_command, run_config_command, run_distill, run_fact, run_handoff,
-    run_healthcheck, run_lesson, run_note, run_pref, run_recall, run_rule_command,
-    run_skill_command, run_task_command,
+    ActionArgs, BoardCmd, ConfigCmd, DistillArgs, DmCmd, ForumCmd, HandoffArgs, RuleCmd, SkillCmd,
+    TaskCmd, run_action, run_board_command, run_config_command, run_distill, run_dm_command,
+    run_fact, run_forum_command, run_handoff, run_healthcheck, run_lesson, run_note, run_pref,
+    run_recall, run_rule_command, run_skill_command, run_task_command,
 };
 use crate::hook::{HookHarness, run_hook_command};
 use crate::hooks_install::{HooksInstallCmd, run_hooks_command};
@@ -191,6 +191,18 @@ pub enum Command {
         #[command(subcommand)]
         cmd: TaskCmd,
     },
+    /// Read and post to intra-repo operator-monitored forum boards (`topics`, `read`, `post`).
+    Forum {
+        /// Forum subcommand.
+        #[command(subcommand)]
+        cmd: ForumCmd,
+    },
+    /// Send, inspect, and acknowledge unicast Direct Messages (`send`, `inbox`, `ack`).
+    Dm {
+        /// Direct message subcommand.
+        #[command(subcommand)]
+        cmd: DmCmd,
+    },
     /// Inspect or update TOML configuration (`show`, `set`).
     Config {
         /// Config subcommand.
@@ -357,6 +369,14 @@ pub async fn run_cli() -> Result<i32> {
         }
         Command::Task { cmd } => {
             run_task_command(cmd, &config).await?;
+            Ok(0)
+        }
+        Command::Forum { cmd } => {
+            run_forum_command(cmd, &config).await?;
+            Ok(0)
+        }
+        Command::Dm { cmd } => {
+            run_dm_command(cmd, &config).await?;
             Ok(0)
         }
         Command::Config { cmd } => {
@@ -1034,5 +1054,324 @@ mod tests {
             offline_ctx.contains("Active Tasks:") && offline_ctx.contains("Queued task item"),
             "degraded offline response should surface Active Tasks fallback: {offline_out}"
         );
+    }
+
+    #[test]
+    fn antigravity_normalizes_camelcase_lineage_workspace_paths_and_tool_call() {
+        use crate::hook::{HookEnvOverrides, normalize_stdin_with_env};
+
+        let cfg = AssistantConfig::default();
+        let env = HookEnvOverrides {
+            orca_pane_key: Some("orca-pane-99"),
+            antigravity_conversation_id: Some("env-conv-fallback"),
+            antigravity_root_conversation_id: Some("coord-root-1"),
+            ..Default::default()
+        };
+
+        let req = normalize_stdin_with_env(
+            HookHarness::Antigravity,
+            "PreToolUse",
+            &json!({
+                "conversationId": "worker-1",
+                "parentConversationId": "coord-root-1",
+                "rootConversationId": "coord-root-1",
+                "workspacePaths": ["/ws/project"],
+                "lastUserInput": "Fix auth race",
+                "invocationNum": 2,
+                "initialNumSteps": 10,
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": {
+                        "Path": "/ws/project/src/auth.rs",
+                        "TargetFile": "/ws/project/src/token.rs"
+                    }
+                }
+            }),
+            &cfg,
+            &env,
+        );
+        assert_eq!(req.workspace_root.as_deref(), Some("/ws/project"));
+        assert_eq!(req.session_id.as_deref(), Some("worker-1"));
+        assert_eq!(
+            req.pane_id.as_deref(),
+            Some("orca-pane-99::subagent::worker-1")
+        );
+        assert_eq!(
+            req.metadata.get("parent_session_id").map(String::as_str),
+            Some("coord-root-1")
+        );
+        assert_eq!(
+            req.metadata.get("agent_id").map(String::as_str),
+            Some("worker-1")
+        );
+        assert_eq!(
+            req.metadata.get("invocation_num").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(req.prompt_text, "Fix auth race");
+        assert_eq!(req.tool_name, "edit_file");
+        assert_eq!(req.active_file_path, "/ws/project/src/auth.rs");
+        assert!(
+            req.changed_paths
+                .contains(&"/ws/project/src/token.rs".to_string())
+        );
+
+        // Without ORCA_PANE_KEY, fallback pane_id anchors on parent_sid instead of duplicating child.
+        let no_pane_env = HookEnvOverrides {
+            antigravity_root_conversation_id: Some("coord-root-1"),
+            ..Default::default()
+        };
+        let nested_req = normalize_stdin_with_env(
+            HookHarness::Antigravity,
+            "PreInvocation",
+            &json!({
+                "conversationId": "worker-2",
+                "parentConversationId": "worker-1",
+                "workerName": "verifier",
+                "workspacePaths": ["/ws/project"]
+            }),
+            &cfg,
+            &no_pane_env,
+        );
+        assert_eq!(
+            nested_req
+                .metadata
+                .get("parent_session_id")
+                .map(String::as_str),
+            Some("worker-1")
+        );
+        assert_eq!(
+            nested_req
+                .metadata
+                .get("root_session_id")
+                .map(String::as_str),
+            Some("coord-root-1")
+        );
+        assert_eq!(
+            nested_req.pane_id.as_deref(),
+            Some("antigravity:worker-1::subagent::verifier")
+        );
+
+        // Nested rootConversationId fallback when parentConversationId is absent.
+        let root_fallback = normalize_stdin_with_env(
+            HookHarness::Antigravity,
+            "PreInvocation",
+            &json!({
+                "conversationId": "worker-3",
+                "rootConversationId": "coord-root-1",
+                "workspacePaths": ["/ws/project"]
+            }),
+            &cfg,
+            &HookEnvOverrides::default(),
+        );
+        assert_eq!(
+            root_fallback
+                .metadata
+                .get("parent_session_id")
+                .map(String::as_str),
+            Some("coord-root-1")
+        );
+        assert_eq!(
+            root_fallback.pane_id.as_deref(),
+            Some("antigravity:coord-root-1::subagent::worker-3")
+        );
+
+        // run_command CommandLine + error field extraction.
+        let cmd_req = normalize_stdin_with_env(
+            HookHarness::Antigravity,
+            "PostToolUse",
+            &json!({
+                "conversationId": "worker-1",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": { "CommandLine": "cargo test --lib" }
+                },
+                "error": "exit status 1"
+            }),
+            &cfg,
+            &HookEnvOverrides::default(),
+        );
+        assert_eq!(cmd_req.command_line, "cargo test --lib");
+        assert_eq!(cmd_req.tool_output_summary, "exit status 1");
+
+        // Swarm/send_message/post_message tool call summaries.
+        let msg_req = normalize_stdin_with_env(
+            HookHarness::Antigravity,
+            "PostToolUse",
+            &json!({
+                "conversationId": "worker-1",
+                "toolCall": {
+                    "name": "send_message",
+                    "args": { "Recipient": "coord-root-1", "Message": "Tests green" }
+                }
+            }),
+            &cfg,
+            &HookEnvOverrides::default(),
+        );
+        assert_eq!(msg_req.tool_output_summary, "[to coord-root-1] Tests green");
+
+        let swarm_req = normalize_stdin_with_env(
+            HookHarness::Antigravity,
+            "PostToolUse",
+            &json!({
+                "conversationId": "coord-root-1",
+                "toolCall": {
+                    "name": "swarm",
+                    "args": { "action": "add", "name": "worker-1", "brief": "Audit hooks" }
+                }
+            }),
+            &cfg,
+            &HookEnvOverrides::default(),
+        );
+        assert_eq!(
+            swarm_req.tool_output_summary,
+            "[swarm add worker-1] Audit hooks"
+        );
+
+        let post_msg_req = normalize_stdin_with_env(
+            HookHarness::Antigravity,
+            "PostToolUse",
+            &json!({
+                "conversationId": "worker-1",
+                "toolCall": {
+                    "name": "post_message",
+                    "args": { "message": "Patch ready for review" }
+                }
+            }),
+            &cfg,
+            &HookEnvOverrides::default(),
+        );
+        assert_eq!(post_msg_req.tool_output_summary, "Patch ready for review");
+    }
+
+    #[test]
+    fn antigravity_transcript_tail_extracts_swarm_messages_and_outputs() {
+        use crate::hook::{HookEnvOverrides, normalize_stdin_with_env};
+
+        let temp = TempDir::new().unwrap();
+        let transcript = temp.path().join("transcript.jsonl");
+        let lines = [
+            json!({
+                "step_index": 0,
+                "source": "SYSTEM_SDK",
+                "type": "SYSTEM_MESSAGE",
+                "content": "The following is a <SYSTEM_MESSAGE>\n<assistant_context>stale</assistant_context>"
+            }),
+            json!({
+                "step_index": 1,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>\nInitial brief for worker\n</USER_REQUEST>\n<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA>"
+            }),
+            json!({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "Turn 1 response",
+                "tool_calls": [{
+                    "name": "post_message",
+                    "args": { "message": "\"Board update turn 1\"" }
+                }]
+            }),
+            json!({
+                "step_index": 3,
+                "source": "SWARM",
+                "type": "SYSTEM_MESSAGE",
+                "content": "Fresh @worker-1 brief from board"
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&transcript, format!("{body}\n")).unwrap();
+
+        let cfg = AssistantConfig::default();
+        // PreInvocation with stale lastUserInput picks up fresh swarm message after last model step.
+        let pre = normalize_stdin_with_env(
+            HookHarness::Antigravity,
+            "PreInvocation",
+            &json!({
+                "conversationId": "worker-1",
+                "parentConversationId": "coord-1",
+                "invocationNum": 0,
+                "lastUserInput": "Initial brief for worker",
+                "transcriptPath": transcript.to_string_lossy()
+            }),
+            &cfg,
+            &HookEnvOverrides::default(),
+        );
+        assert_eq!(pre.prompt_text, "Fresh @worker-1 brief from board");
+
+        // PreInvocation with empty lastUserInput ignores SYSTEM_SDK hook injections.
+        let pre_empty = normalize_stdin_with_env(
+            HookHarness::Antigravity,
+            "PreInvocation",
+            &json!({
+                "conversationId": "worker-1",
+                "parentConversationId": "coord-1",
+                "invocationNum": 0,
+                "transcriptPath": transcript.to_string_lossy()
+            }),
+            &cfg,
+            &HookEnvOverrides::default(),
+        );
+        assert_eq!(pre_empty.prompt_text, "Fresh @worker-1 brief from board");
+
+        // PostInvocation with initialNumSteps reads current model response + messaging tool_calls.
+        let post = normalize_stdin_with_env(
+            HookHarness::Antigravity,
+            "PostInvocation",
+            &json!({
+                "conversationId": "worker-1",
+                "parentConversationId": "coord-1",
+                "initialNumSteps": 2,
+                "transcriptPath": transcript.to_string_lossy()
+            }),
+            &cfg,
+            &HookEnvOverrides::default(),
+        );
+        assert!(post.tool_output_summary.contains("Turn 1 response"));
+        assert!(post.tool_output_summary.contains("Board update turn 1"));
+
+        // Large transcript (> 64 KiB) with multi-byte UTF-8 boundary seeks safely.
+        let big_transcript = temp.path().join("big-transcript.jsonl");
+        let pad_line = json!({
+            "step_index": 0,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "content": format!("{}🦀", "x".repeat(4_000))
+        })
+        .to_string();
+        let mut big = String::new();
+        for _ in 0..20 {
+            big.push_str(&pad_line);
+            big.push('\n');
+        }
+        big.push_str(
+            &json!({
+                "step_index": 21,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "Final big tail answer"
+            })
+            .to_string(),
+        );
+        big.push('\n');
+        std::fs::write(&big_transcript, big).unwrap();
+
+        let big_stop = normalize_stdin_with_env(
+            HookHarness::Antigravity,
+            "Stop",
+            &json!({
+                "conversationId": "worker-1",
+                "parentConversationId": "coord-1",
+                "transcriptPath": big_transcript.to_string_lossy()
+            }),
+            &cfg,
+            &HookEnvOverrides::default(),
+        );
+        assert_eq!(big_stop.tool_output_summary, "Final big tail answer");
     }
 }

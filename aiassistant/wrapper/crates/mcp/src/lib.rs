@@ -717,6 +717,10 @@ mod tests {
         assert!(disc_text.contains("/api/v1/utcp"));
         assert!(disc_text.contains("\"resource\":\"graph\""));
 
+        let full_catalog = crate::tools::discover_catalog(None).to_string();
+        assert!(full_catalog.contains("\"resource\":\"forum\""));
+        assert!(full_catalog.contains("\"resource\":\"dm\""));
+
         assert_eq!(lines[2]["result"]["isError"], false);
         assert_eq!(mock.actions.lock().await.len(), 2);
     }

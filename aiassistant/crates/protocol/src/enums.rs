@@ -297,6 +297,42 @@ define_i16_enum! {
 }
 
 define_i16_enum! {
+    /// Originator classification for intra-repo forum posts and direct messages.
+    pub enum AuthorKindCode {
+        /// Primary agent session.
+        Agent = 1 => "agent",
+        /// Child subagent or swarm worker session.
+        Subagent = 2 => "subagent",
+        /// Human operator injecting guidance or directives.
+        Operator = 3 => "operator",
+        /// Automated sidecar or lifecycle system event.
+        System = 4 => "system",
+    }
+}
+
+define_i16_enum! {
+    /// Semantic category for posts published to an intra-repo forum topic.
+    pub enum ForumPostKindCode {
+        /// Progress update or status report.
+        Update = 1 => "update",
+        /// Question seeking input from peers or operators.
+        Question = 2 => "question",
+        /// Architectural, scoping, or implementation decision.
+        Decision = 3 => "decision",
+        /// Blocker or risk requiring attention.
+        Blocker = 4 => "blocker",
+        /// Shared repository context or note.
+        Context = 5 => "context",
+        /// Implementation or coordination plan.
+        Plan = 6 => "plan",
+        /// Operator-injected directive pinned or prioritized for agents.
+        OperatorDirective = 7 => "operator_directive",
+        /// Subagent or peer handoff summary.
+        Handoff = 8 => "handoff",
+    }
+}
+
+define_i16_enum! {
     /// Review status for candidate rule proposals produced by distillation.
     pub enum ProposalStatusCode {
         /// Awaiting human or maintainer review.
@@ -391,6 +427,8 @@ mod tests {
         assert_enum_roundtrip(SeverityCode::ALL);
         assert_enum_roundtrip(ProposalStatusCode::ALL);
         assert_enum_roundtrip(HarnessKind::ALL);
+        assert_enum_roundtrip(AuthorKindCode::ALL);
+        assert_enum_roundtrip(ForumPostKindCode::ALL);
     }
 
     #[test]

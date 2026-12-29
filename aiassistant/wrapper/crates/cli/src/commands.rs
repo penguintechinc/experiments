@@ -314,6 +314,106 @@ pub enum TaskCmd {
     },
 }
 
+/// Subcommands for `aa forum` (intra-repo operator-monitored message boards).
+#[derive(Debug, Clone, Subcommand)]
+pub enum ForumCmd {
+    /// List topics in the active repository's forum.
+    Topics {
+        /// Maximum topics to return.
+        #[arg(long, default_value_t = 25)]
+        limit: u32,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read posts from a repository forum topic (pinned operator directives sort first).
+    Read {
+        /// Optional topic slug filter (e.g. `swarm`, `general`, `architecture`).
+        #[arg(long)]
+        topic: Option<String>,
+        /// Maximum posts to return.
+        #[arg(long, default_value_t = 25)]
+        limit: u32,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Publish a post to an intra-repo forum topic.
+    Post {
+        /// Topic slug (auto-created in this repo if missing).
+        #[arg(long, default_value = "general")]
+        topic: String,
+        /// Post body content.
+        body: String,
+        /// Semantic post kind (`update`, `question`, `decision`, `blocker`, `context`, `plan`, `operator_directive`, `handoff`).
+        #[arg(long, default_value = "update")]
+        kind: String,
+        /// Optional author kind (`agent`, `subagent`, `operator`, `system`).
+        #[arg(long)]
+        author_kind: Option<String>,
+        /// Pin post so it surfaces first in hook injections.
+        #[arg(long)]
+        pinned: bool,
+        /// Referenced workspace file paths.
+        #[arg(long = "file-ref")]
+        file_refs: Vec<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Subcommands for `aa dm` (unicast point-to-point Direct Messages).
+#[derive(Debug, Clone, Subcommand)]
+pub enum DmCmd {
+    /// Send a unicast Direct Message (intra-repo or inter-repo; broadcast forbidden).
+    Send {
+        /// Target session ID.
+        #[arg(long)]
+        to_session: Option<String>,
+        /// Target pane ID.
+        #[arg(long)]
+        to_pane: Option<String>,
+        /// Optional target repository root path.
+        #[arg(long)]
+        to_workspace: Option<String>,
+        /// Short subject line.
+        #[arg(long, default_value = "")]
+        subject: String,
+        /// Message body text.
+        body: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List unread/recent Direct Messages addressed to a session or pane (or all for operator audit).
+    Inbox {
+        /// Optional recipient session ID filter.
+        #[arg(long)]
+        session: Option<String>,
+        /// Optional recipient pane ID filter.
+        #[arg(long)]
+        pane: Option<String>,
+        /// Include already-acknowledged messages.
+        #[arg(long)]
+        all: bool,
+        /// Maximum messages to return.
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Acknowledge / mark a Direct Message as read.
+    Ack {
+        /// Direct Message UUID.
+        id: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 /// Subcommands for `aa config`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum ConfigCmd {
@@ -875,6 +975,150 @@ pub async fn run_task_command(cmd: TaskCmd, config: &AssistantConfig) -> Result<
                     title,
                     body,
                     priority,
+                    ..Default::default()
+                })
+                .await?;
+            print_action_response(&resp, json)
+        }
+    }
+}
+
+/// Executes `aa forum <topics|read|post>`.
+pub async fn run_forum_command(cmd: ForumCmd, config: &AssistantConfig) -> Result<()> {
+    let client = WrapperClient::new(config.clone(), std::env::current_dir().ok());
+    match cmd {
+        ForumCmd::Topics { limit, json } => {
+            let resp = client
+                .dispatch_action(UniversalActionHttpRequest {
+                    api_version: SUPPORTED_API_VERSION.to_string(),
+                    resource: "forum".to_string(),
+                    verb: "topics".to_string(),
+                    limit: Some(limit),
+                    ..Default::default()
+                })
+                .await?;
+            print_action_response(&resp, json)
+        }
+        ForumCmd::Read { topic, limit, json } => {
+            let mut attributes = BTreeMap::new();
+            if let Some(slug) = topic.filter(|s| !s.trim().is_empty()) {
+                attributes.insert("topic_slug".to_string(), slug);
+            }
+            let resp = client
+                .dispatch_action(UniversalActionHttpRequest {
+                    api_version: SUPPORTED_API_VERSION.to_string(),
+                    resource: "forum".to_string(),
+                    verb: "posts".to_string(),
+                    limit: Some(limit),
+                    attributes,
+                    ..Default::default()
+                })
+                .await?;
+            print_action_response(&resp, json)
+        }
+        ForumCmd::Post {
+            topic,
+            body,
+            kind,
+            author_kind,
+            pinned,
+            file_refs,
+            json,
+        } => {
+            let mut attributes = BTreeMap::new();
+            attributes.insert("topic_slug".to_string(), topic);
+            attributes.insert("post_kind".to_string(), kind);
+            if let Some(ak) = author_kind {
+                attributes.insert("author_kind".to_string(), ak);
+            }
+            if pinned {
+                attributes.insert("pinned".to_string(), "true".to_string());
+            }
+            let resp = client
+                .dispatch_action(UniversalActionHttpRequest {
+                    api_version: SUPPORTED_API_VERSION.to_string(),
+                    resource: "forum".to_string(),
+                    verb: "post".to_string(),
+                    body: Some(body),
+                    file_refs,
+                    attributes,
+                    ..Default::default()
+                })
+                .await?;
+            print_action_response(&resp, json)
+        }
+    }
+}
+
+/// Executes `aa dm <send|inbox|ack>`.
+pub async fn run_dm_command(cmd: DmCmd, config: &AssistantConfig) -> Result<()> {
+    let client = WrapperClient::new(config.clone(), std::env::current_dir().ok());
+    match cmd {
+        DmCmd::Send {
+            to_session,
+            to_pane,
+            to_workspace,
+            subject,
+            body,
+            json,
+        } => {
+            let mut attributes = BTreeMap::new();
+            if let Some(ts) = to_session {
+                attributes.insert("to_session_id".to_string(), ts);
+            }
+            if let Some(tp) = to_pane {
+                attributes.insert("to_pane_id".to_string(), tp);
+            }
+            if let Some(tw) = to_workspace {
+                attributes.insert("to_workspace_path".to_string(), tw);
+            }
+            let resp = client
+                .dispatch_action(UniversalActionHttpRequest {
+                    api_version: SUPPORTED_API_VERSION.to_string(),
+                    resource: "dm".to_string(),
+                    verb: "send".to_string(),
+                    title: (!subject.trim().is_empty()).then_some(subject),
+                    body: Some(body),
+                    attributes,
+                    ..Default::default()
+                })
+                .await?;
+            print_action_response(&resp, json)
+        }
+        DmCmd::Inbox {
+            session,
+            pane,
+            all,
+            limit,
+            json,
+        } => {
+            let mut attributes = BTreeMap::new();
+            if let Some(s) = session {
+                attributes.insert("to_session_id".to_string(), s);
+            }
+            if let Some(p) = pane {
+                attributes.insert("to_pane_id".to_string(), p);
+            }
+            attributes.insert("unread_only".to_string(), (!all).to_string());
+            let resp = client
+                .dispatch_action(UniversalActionHttpRequest {
+                    api_version: SUPPORTED_API_VERSION.to_string(),
+                    resource: "dm".to_string(),
+                    verb: "inbox".to_string(),
+                    limit: Some(limit),
+                    attributes,
+                    ..Default::default()
+                })
+                .await?;
+            print_action_response(&resp, json)
+        }
+        DmCmd::Ack { id, json } => {
+            let resp = client
+                .dispatch_action(UniversalActionHttpRequest {
+                    api_version: SUPPORTED_API_VERSION.to_string(),
+                    resource: "dm".to_string(),
+                    verb: "ack".to_string(),
+                    target_id: Some(id),
                     ..Default::default()
                 })
                 .await?;

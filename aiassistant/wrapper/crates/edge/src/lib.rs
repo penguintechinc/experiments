@@ -435,4 +435,95 @@ mod tests {
         let _ = tx.send(true);
         let _ = server_task.await;
     }
+
+    #[tokio::test]
+    async fn edge_extracts_pascalcase_antigravity_args_and_spools_invocations() {
+        let req = HookHttpRequest {
+            harness: Some("antigravity".to_string()),
+            session_id: Some("worker-1".to_string()),
+            pane_id: Some("pane-1::subagent::worker-1".to_string()),
+            hook_event: "PreToolUse".to_string(),
+            tool_name: "run_command".to_string(),
+            tool_input: Some(serde_json::json!({
+                "CommandLine": "cargo clippy --workspace",
+                "Path": "src/main.rs",
+                "TargetFile": "src/lib.rs",
+                "AbsolutePath": "/ws/src/abs.rs",
+                "ScriptPath": "/ws/scripts/run.sh"
+            })),
+            ..Default::default()
+        };
+        let proto = req.into_proto(aa_protocol::enums::HarnessKind::GeminiCli);
+        assert_eq!(proto.command_line, "cargo clippy --workspace");
+        assert!(proto.changed_paths.contains(&"src/main.rs".to_string()));
+        assert!(proto.changed_paths.contains(&"src/lib.rs".to_string()));
+        assert!(proto.changed_paths.contains(&"/ws/src/abs.rs".to_string()));
+        assert!(
+            proto
+                .changed_paths
+                .contains(&"/ws/scripts/run.sh".to_string())
+        );
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let sock_path = temp.path().join("edge.sock");
+        let spool_path = temp.path().join("spool.jsonl");
+        let cache = Arc::new(EdgeCache::new(true, true));
+        let digests = Arc::new(SessionDigestTracker::new());
+        let spool = Arc::new(OfflineSpool::new(spool_path).unwrap());
+        let wcfg = WrapperConfig {
+            server_endpoint: "http://127.0.0.1:1".to_string(),
+            ..Default::default()
+        };
+        let engine = Arc::new(EdgeEngine::new(
+            Arc::clone(&cache),
+            digests,
+            Arc::clone(&spool),
+            &wcfg,
+            None,
+            250,
+        ));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let server_task = tokio::spawn({
+            let s = sock_path.clone();
+            async move { serve_unix_http(&s, engine, rx).await }
+        });
+        for _ in 0..20 {
+            if sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        for ev in ["PreInvocation", "SubagentStart", "SubagentStop"] {
+            let before = spool.pending_count();
+            let _: HookHttpResponse = edge_uds_post_json(
+                &sock_path,
+                "/v1/hook",
+                &HookHttpRequest {
+                    harness: Some("antigravity".to_string()),
+                    session_id: Some("worker-1".to_string()),
+                    pane_id: Some("pane-1::subagent::worker-1".to_string()),
+                    hook_event: ev.to_string(),
+                    prompt_text: format!("event {ev}"),
+                    ..Default::default()
+                },
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            assert_eq!(spool.pending_count(), before + 1, "expected {ev} to spool");
+        }
+
+        let snap = cache.snapshot().await;
+        assert!(
+            snap.recent_activities
+                .iter()
+                .any(|a| a.pane_id == "pane-1::subagent::worker-1"
+                    && a.activity_kind == "preinvocation"),
+            "expected offline L1 radar to track PreInvocation"
+        );
+
+        let _ = tx.send(true);
+        let _ = server_task.await;
+    }
 }

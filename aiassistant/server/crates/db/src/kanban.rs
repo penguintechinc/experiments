@@ -303,6 +303,9 @@ impl ScopedDb {
     /// Fetches a single Kanban task by its external UUID `public_id`.
     #[tracing::instrument(name = "aa_db.get_task", skip(self))]
     pub async fn get_task(&self, task_public_id: Uuid) -> DbResult<TaskRecord> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::get_task(self, task_public_id).await;
+        }
         let tenant_public_id = self.scope.tenant_public_id;
         self.with_tx(|tx| {
             Box::pin(async move {
@@ -847,11 +850,40 @@ impl ScopedDb {
         workspace_path: Option<&str>,
         active_only: bool,
     ) -> DbResult<Vec<HandoffRecord>> {
+        self.list_handoffs_scoped(workspace_path, None, None, !active_only)
+            .await
+    }
+
+    /// Lists handoffs with strict cross-repo isolation: unaddressed handoffs must match
+    /// `workspace_path`, while explicitly addressed unicast handoffs may cross repos.
+    #[tracing::instrument(name = "aa_db.list_handoffs_scoped", skip(self))]
+    pub async fn list_handoffs_scoped(
+        &self,
+        workspace_path: Option<&str>,
+        session_id: Option<&str>,
+        pane_id: Option<&str>,
+        include_expired: bool,
+    ) -> DbResult<Vec<HandoffRecord>> {
         if self.pool().get_database_backend() == DbBackend::Sqlite {
-            return crate::sqlite_kanban::list_handoffs(self, workspace_path, !active_only).await;
+            return crate::sqlite_kanban::list_handoffs_scoped(
+                self,
+                workspace_path,
+                session_id,
+                pane_id,
+                include_expired,
+            )
+            .await;
         }
         let tenant_public_id = self.scope.tenant_public_id;
         let ws = workspace_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let sid = session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let pid = pane_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
@@ -869,10 +901,21 @@ impl ScopedDb {
                          FROM handoffs h
                          LEFT JOIN teams tm ON tm.id = h.team_id
                          LEFT JOIN users u ON u.id = h.owner_user_id
-                         WHERE ($1::text IS NULL OR h.workspace_path = '' OR h.workspace_path = $1)
-                           AND ($2::boolean = false OR (h.status_code = $3 AND (h.expires_at IS NULL OR h.expires_at > NOW())))
+                         WHERE ($1::boolean = true OR (h.status_code = $2 AND (h.expires_at IS NULL OR h.expires_at > NOW())))
+                           AND (
+                               ($3::text IS NULL)
+                               OR (h.to_session_id = '' AND h.to_pane_id = '' AND h.workspace_path = $3)
+                               OR ($4::text IS NOT NULL AND h.to_session_id = $4)
+                               OR ($5::text IS NOT NULL AND h.to_pane_id = $5)
+                           )
                          ORDER BY h.created_at DESC, h.id DESC",
-                        [ws.into(), active_only.into(), RecordStatus::Active.as_i16().into()],
+                        [
+                            include_expired.into(),
+                            RecordStatus::Active.as_i16().into(),
+                            ws.into(),
+                            sid.into(),
+                            pid.into(),
+                        ],
                     ))
                     .await
                     .map_err(DbError::from_db_err)?;
@@ -924,6 +967,9 @@ impl ScopedDb {
     /// Creates or updates a documentation staleness watch keyed on `(tenant, workspace_path, doc_path)`.
     #[tracing::instrument(name = "aa_db.upsert_doc_watch", skip(self, input))]
     pub async fn upsert_doc_watch(&self, input: UpsertDocWatchInput) -> DbResult<DocWatchRecord> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::upsert_doc_watch(self, input).await;
+        }
         let doc_path = input.doc_path.trim().to_string();
         if input.title.trim().is_empty() || doc_path.is_empty() {
             return Err(DbError::InvalidInput(
@@ -1024,6 +1070,9 @@ impl ScopedDb {
         watch_public_id: Uuid,
         code_hash: &str,
     ) -> DbResult<DocWatchRecord> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::touch_doc_watch(self, watch_public_id, code_hash).await;
+        }
         let tenant_public_id = self.scope.tenant_public_id;
         let code_hash = code_hash.to_string();
         self.with_tx(|tx| {
@@ -1059,6 +1108,15 @@ impl ScopedDb {
         doc_hash: &str,
         code_hash: Option<&str>,
     ) -> DbResult<DocWatchRecord> {
+        if self.pool().get_database_backend() == DbBackend::Sqlite {
+            return crate::sqlite_kanban::mark_doc_watch_verified(
+                self,
+                watch_public_id,
+                doc_hash,
+                code_hash,
+            )
+            .await;
+        }
         let tenant_public_id = self.scope.tenant_public_id;
         let doc_hash = doc_hash.to_string();
         let code_hash = code_hash.map(ToString::to_string);
@@ -1249,13 +1307,14 @@ impl ScopedDb {
                          FROM arch_rules r
                          LEFT JOIN teams tm ON tm.id = r.team_id
                          LEFT JOIN users u ON u.id = r.owner_user_id
-                         WHERE ($1::text IS NULL OR r.workspace_id = '' OR r.workspace_id = $1)
+                         WHERE ($1::text IS NULL OR r.workspace_id = $1 OR (r.scope_code = $4 AND r.workspace_id = ''))
                            AND ($2::boolean = false OR r.status_code = $3)
                          ORDER BY r.severity_code DESC, r.code ASC",
                         [
                             ws.into(),
                             active_only.into(),
                             RecordStatus::Active.as_i16().into(),
+                            ScopeCode::Tenant.as_i16().into(),
                         ],
                     ))
                     .await
