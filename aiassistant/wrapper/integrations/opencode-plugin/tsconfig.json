@@ -24,8 +24,8 @@
         "./node_modules/@types/node/crypto.d.ts",
         "./types/node-builtins.d.ts"
       ],
-      "node:http": [
-        "./node_modules/@types/node/http.d.ts",
+      "node:fs": [
+        "./node_modules/@types/node/fs.d.ts",
         "./types/node-builtins.d.ts"
       ],
       "node:os": [
@@ -42,6 +42,14 @@
       ],
       "node:timers": [
         "./node_modules/@types/node/timers.d.ts",
+        "./types/node-builtins.d.ts"
+      ],
+      "node:tls": [
+        "./node_modules/@types/node/tls.d.ts",
+        "./types/node-builtins.d.ts"
+      ],
+      "node:url": [
+        "./node_modules/@types/node/url.d.ts",
         "./types/node-builtins.d.ts"
       ]
     }

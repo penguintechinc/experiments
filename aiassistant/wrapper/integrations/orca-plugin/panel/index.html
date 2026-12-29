@@ -937,7 +937,7 @@
           <div class="toolbar-group">
             <button id="ea-pill" class="pill" type="button" title="Toggle EA mode">EA: ?</button>
             <button id="tpm-pill" class="pill" type="button" title="Toggle TPM mode">TPM: ?</button>
-            <span id="edge-pill" class="pill" title="aa edge UDS status">Edge: ?</span>
+            <span id="edge-pill" class="pill" title="aia edge WSS status">Edge: ?</span>
           </div>
           <div class="toolbar-group">
             <button id="start-btn" class="primary hidden" type="button">Start Server &amp; Edge</button>
@@ -972,10 +972,10 @@
         <!-- Offline View -->
         <div id="offline-view" class="empty">
           <h2>Agentic Assistant server is not running</h2>
-          <p id="status-msg">Checking connection to aa-server (127.0.0.1:3847)…</p>
+          <p id="status-msg">Checking connection to aia serve (127.0.0.1:3847)…</p>
           <div id="error-box" class="error-box hidden"></div>
           <button id="empty-start-btn" class="primary" type="button">
-            Start aa-server &amp; aa edge
+            Start aia serve &amp; aia edge
           </button>
         </div>
 
@@ -1331,6 +1331,12 @@
           error: null,
           branch: null,
           displayName: null,
+          workspacePath: null,
+          repoName: null,
+          repoSlug: null,
+          workspaceKey: null,
+          boardPinned: false,
+          autoMatchedBoardId: null,
           done_retention_secs: 300,
           boards: [],
           activeBoardId: null,
@@ -1340,6 +1346,8 @@
           fetchedAtMs: Date.now(),
         },
         selectedBoardId: null,
+        manualBoardId: null,
+        lastSnapshotSeq: 0,
         lastDisplayName: null,
         lastBoardsSig: '',
         lastAssigneesSig: '',
@@ -1592,12 +1600,21 @@
         edgePill.className = 'pill' + (edgeRunning ? ' edge-on' : '')
 
         if (snap.branch) {
+          const ctxLabel = snap.repoName || snap.displayName || ''
           branchBadge.textContent = '⎇ ' + snap.branch
-          branchBadge.title = 'Branch: ' + snap.branch
+          branchBadge.title = ctxLabel
+            ? ctxLabel + ' · Branch: ' + snap.branch
+            : 'Branch: ' + snap.branch
           branchBadge.classList.remove('hidden')
         } else {
           branchBadge.classList.add('hidden')
         }
+
+        boardSelect.title = snap.boardPinned
+          ? 'Pinned board (auto-switches on workspace change)'
+          : snap.repoName
+            ? 'Auto-matched to repo: ' + snap.repoName
+            : 'Select Kanban board'
 
         const boards = Array.isArray(snap.boards) ? snap.boards : []
         const activeId = state.selectedBoardId || snap.activeBoardId || (boards[0] ? boards[0].id : '')
@@ -1682,9 +1699,9 @@
           viewPlan.classList.add('hidden')
           viewHandoffs.classList.add('hidden')
           statusMsg.textContent =
-            'Could not reach aa-server at ' +
+            'Could not reach aia serve at ' +
             url +
-            '. Start aa-server or configure AGENTIC_ASSISTANT_URL.'
+            '. Start aia serve or configure AGENTIC_ASSISTANT_URL.'
           const errText = snap.error || snap.message || ''
           if (errText) {
             errorBox.textContent = errText
@@ -2005,7 +2022,7 @@
             '" />' +
             '</div>' +
             '<div class="field">' +
-            '<label for="plan-md-input">Markdown Plan (persisted in aa-server DB across worktrees)</label>' +
+            '<label for="plan-md-input">Markdown Plan (persisted in Agentic Assistant DB across worktrees)</label>' +
             '<textarea id="plan-md-input" class="textarea mono" rows="12" placeholder="# Shared Plan&#10;- [ ] Step 1&#10;- [ ] Step 2">' +
             escHtml(state.planDraftContent) +
             '</textarea>' +
@@ -2263,6 +2280,12 @@
 
       function applySnapshot(nextSnap) {
         if (!nextSnap || typeof nextSnap !== 'object') return
+        if (typeof nextSnap.seq === 'number') {
+          if (nextSnap.seq < state.lastSnapshotSeq) {
+            return
+          }
+          state.lastSnapshotSeq = nextSnap.seq
+        }
         const prev = state.snapshot
         const merged = {
           url: nextSnap.url || prev.url || DEFAULT_URL,
@@ -2273,6 +2296,18 @@
           error: nextSnap.error || nextSnap.message || null,
           branch: nextSnap.branch !== undefined ? nextSnap.branch : prev.branch,
           displayName: nextSnap.displayName !== undefined ? nextSnap.displayName : prev.displayName,
+          workspacePath:
+            nextSnap.workspacePath !== undefined ? nextSnap.workspacePath : prev.workspacePath,
+          repoName: nextSnap.repoName !== undefined ? nextSnap.repoName : prev.repoName,
+          repoSlug: nextSnap.repoSlug !== undefined ? nextSnap.repoSlug : prev.repoSlug,
+          workspaceKey:
+            nextSnap.workspaceKey !== undefined ? nextSnap.workspaceKey : prev.workspaceKey,
+          boardPinned:
+            nextSnap.boardPinned !== undefined ? Boolean(nextSnap.boardPinned) : prev.boardPinned,
+          autoMatchedBoardId:
+            nextSnap.autoMatchedBoardId !== undefined
+              ? nextSnap.autoMatchedBoardId
+              : prev.autoMatchedBoardId,
           done_retention_secs:
             typeof nextSnap.done_retention_secs === 'number'
               ? nextSnap.done_retention_secs
@@ -2286,19 +2321,20 @@
           fetchedAtMs:
             typeof nextSnap.fetchedAtMs === 'number' ? nextSnap.fetchedAtMs : Date.now(),
         }
-        const nextBoards = merged.boards
-        const workspaceSwitched =
-          merged.displayName &&
-          state.lastDisplayName &&
-          merged.displayName !== state.lastDisplayName
         if (merged.displayName) {
           state.lastDisplayName = merged.displayName
         }
-        const selectedStillExists =
-          state.selectedBoardId && nextBoards.some(b => b.id === state.selectedBoardId)
-        if (nextSnap.activeBoardId && (workspaceSwitched || !selectedStillExists)) {
-          state.selectedBoardId = nextSnap.activeBoardId
-          state.planDirty = false
+        if (Array.isArray(nextSnap.boards)) {
+          state.manualBoardId =
+            nextSnap.boardPinned && nextSnap.activeBoardId ? nextSnap.activeBoardId : null
+          if (nextSnap.activeBoardId && merged.boards.some(b => b.id === nextSnap.activeBoardId)) {
+            if (state.selectedBoardId !== nextSnap.activeBoardId) {
+              state.selectedBoardId = nextSnap.activeBoardId
+              state.planDirty = false
+            }
+          } else if (!nextSnap.activeBoardId) {
+            state.selectedBoardId = merged.boards[0] ? merged.boards[0].id : null
+          }
         }
         state.snapshot = merged
         renderAll()
@@ -2449,9 +2485,9 @@
 
       function openNewBoardModal() {
         newBoardError.classList.add('hidden')
-        nbName.value = state.snapshot.displayName || ''
-        nbPath.value = ''
-        nbRepo.value = ''
+        nbName.value = state.snapshot.repoName || state.snapshot.displayName || ''
+        nbPath.value = state.snapshot.workspacePath || ''
+        nbRepo.value = state.snapshot.repoSlug || ''
         newBoardBackdrop.classList.remove('hidden')
         nbName.focus()
       }
@@ -2480,12 +2516,12 @@
       async function startServer() {
         startBtn.disabled = true
         emptyStartBtn.disabled = true
-        statusMsg.textContent = 'Starting aa-server and aa edge…'
+        statusMsg.textContent = 'Starting aia serve and aia edge…'
         errorBox.classList.add('hidden')
         try {
           const res = await orca.plugin.request('startServer')
           applySnapshot(res)
-          await refreshSnapshot(state.selectedBoardId)
+          await refreshSnapshot()
         } catch (err) {
           applySnapshot({
             url: state.snapshot.url || DEFAULT_URL,
@@ -2503,7 +2539,7 @@
         tpmPill.disabled = true
         try {
           await orca.plugin.request('toggleMode', { mode })
-          await refreshSnapshot(state.selectedBoardId)
+          await refreshSnapshot()
         } catch (err) {
           showBanner(err && err.message ? err.message : String(err), 'error')
         } finally {
@@ -2549,7 +2585,7 @@
       syncBtn.addEventListener('click', () => void syncTodoPlan())
       newTaskBtn.addEventListener('click', () => openNewTaskModal('todo'))
       newBoardBtn.addEventListener('click', () => openNewBoardModal())
-      reloadBtn.addEventListener('click', () => void refreshSnapshot(state.selectedBoardId))
+      reloadBtn.addEventListener('click', () => void refreshSnapshot())
       bannerClose.addEventListener('click', hideBanner)
 
       openBtn.addEventListener('click', () => {
@@ -2560,6 +2596,7 @@
 
       boardSelect.addEventListener('change', () => {
         const nextId = boardSelect.value || null
+        state.manualBoardId = nextId
         state.selectedBoardId = nextId
         state.planDirty = false
         renderAll()
@@ -2682,7 +2719,7 @@
               res = await orca.plugin.request('createTask', {
                 board_id: state.selectedBoardId || state.snapshot.activeBoardId || undefined,
                 title,
-                description: 'Shared .PLAN document persisted in aa-server across worktrees.',
+                description: 'Shared .PLAN document persisted in Agentic Assistant across worktrees.',
                 plan,
                 status: 'in_progress',
                 priority: 'high',
@@ -2752,7 +2789,7 @@
             to_pane_id: toPaneInput && toPaneInput.value.trim() ? toPaneInput.value.trim() : undefined,
           })
           state.handoffFormOpen = false
-          await refreshSnapshot(state.selectedBoardId)
+          await refreshSnapshot()
           showBanner('Dropped handoff package.', 'success')
         } catch (err) {
           showBanner(err && err.message ? err.message : String(err), 'error')
@@ -2906,6 +2943,7 @@
           })
           if (res && res.board && res.board.id) {
             state.selectedBoardId = res.board.id
+            state.manualBoardId = res.board.id
           }
           if (res && res.snapshot) applySnapshot(res.snapshot)
           closeNewBoardModal()
@@ -2977,6 +3015,31 @@
           }
         })
       }
+
+      if (typeof orca.on === 'function') {
+        try {
+          orca.on('workspace.changed', () => {
+            void refreshSnapshot()
+          })
+        } catch {
+          // Ignore if this Orca version does not expose workspace.changed to panels.
+        }
+      }
+
+      let focusRefreshTimer = null
+      function scheduleFocusRefresh() {
+        if (focusRefreshTimer) clearTimeout(focusRefreshTimer)
+        focusRefreshTimer = setTimeout(() => {
+          focusRefreshTimer = null
+          void refreshSnapshot()
+        }, 150)
+      }
+      window.addEventListener('focus', scheduleFocusRefresh)
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          scheduleFocusRefresh()
+        }
+      })
 
       void refreshSnapshot()
     </script>

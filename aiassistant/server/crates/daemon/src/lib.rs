@@ -16,6 +16,7 @@ pub mod tls;
 pub mod todo_plan;
 pub mod vsock;
 
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -47,14 +48,26 @@ pub fn ensure_rustls_provider() {
 
 /// Dispatches the parsed CLI subcommand using the loaded `AssistantConfig`.
 pub async fn run_cli(cli: Cli) -> Result<(), DaemonError> {
+    run_cli_with_workspace(cli, None).await
+}
+
+/// Dispatches the parsed CLI subcommand with an optional explicit workspace root
+/// layered beneath `--config` overrides, deferring edge bind validation until
+/// CLI flags like `--no-edge` and `--edge-allow-non-loopback` are applied.
+pub async fn run_cli_with_workspace(
+    cli: Cli,
+    workspace_root: Option<PathBuf>,
+) -> Result<(), DaemonError> {
     ensure_rustls_provider();
-    let config = AssistantConfig::load(cli.config.as_deref())?;
+    let config =
+        AssistantConfig::load_unvalidated(cli.config.as_deref(), workspace_root.as_deref())?;
     match cli
         .command
         .unwrap_or_else(|| Command::Serve(ServeArgs::default()))
     {
-        Command::Serve(args) => run_serve(config, args).await,
+        Command::Serve(args) => run_serve_with_workspace(config, args, workspace_root).await,
         Command::Migrate(args) => {
+            config.validate_with_options(false)?;
             let outcome = migrate::run_migrate_command(&config, &args).await?;
             println!(
                 "migrate {:?}: applied={} pending={}",
@@ -62,16 +75,39 @@ pub async fn run_cli(cli: Cli) -> Result<(), DaemonError> {
             );
             Ok(())
         }
-        Command::Distill(args) => run_distill(config, args).await,
-        Command::SyncAll => run_sync_all(config).await,
-        Command::Healthcheck(args) => run_healthcheck(&config, &args).await,
+        Command::Distill(args) => {
+            config.validate_with_options(false)?;
+            run_distill(config, args).await
+        }
+        Command::SyncAll => {
+            config.validate_with_options(false)?;
+            run_sync_all(config).await
+        }
+        Command::Healthcheck(args) => {
+            config.validate_with_options(false)?;
+            run_healthcheck(&config, &args).await
+        }
     }
 }
 
 /// Boots telemetry, verifies schema readiness (never auto-migrating), seeds auth, and runs servers.
-pub async fn run_serve(mut config: AssistantConfig, args: ServeArgs) -> Result<(), DaemonError> {
+pub async fn run_serve(config: AssistantConfig, args: ServeArgs) -> Result<(), DaemonError> {
+    run_serve_with_workspace(config, args, None).await
+}
+
+/// Boots telemetry, verifies schema readiness (never auto-migrating), seeds auth, and runs
+/// the server plus optional embedded `aia edge` listener with an explicit workspace root.
+pub async fn run_serve_with_workspace(
+    mut config: AssistantConfig,
+    args: ServeArgs,
+    workspace_root: Option<PathBuf>,
+) -> Result<(), DaemonError> {
     ensure_rustls_provider();
     apply_serve_overrides(&mut config, &args);
+
+    let edge_enabled =
+        !args.no_edge && !env_bool("AA_SERVER_NO_EDGE") && !env_bool("AA_SERVER_DISABLE_EDGE");
+    config.validate_with_options(edge_enabled)?;
 
     if let Some(vsock_port) = args.vsock_port.or_else(|| env_u32("AA_VSOCK_PORT")) {
         vsock::bind_vsock_incoming(vsock_port)?;
@@ -120,13 +156,114 @@ pub async fn run_serve(mut config: AssistantConfig, args: ServeArgs) -> Result<(
         config.server.tls_cert_path.as_deref(),
         config.server.tls_key_path.as_deref(),
         config.server.tls_ca_path.as_deref(),
-        shutdown_rx,
+        shutdown_rx.clone(),
     )?;
     info!(%grpc_addr, "gRPC listener bound");
 
-    wait_for_shutdown_signal().await;
+    let mut edge_handle: Option<tokio::task::JoinHandle<Result<(), aa_edge::EdgeError>>> =
+        if edge_enabled {
+            let mut edge_config = config.clone();
+            let loopback_grpc = if grpc_addr.ip().is_unspecified() {
+                if grpc_addr.is_ipv4() {
+                    std::net::SocketAddr::new(
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        grpc_addr.port(),
+                    )
+                } else {
+                    std::net::SocketAddr::new(
+                        std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                        grpc_addr.port(),
+                    )
+                }
+            } else {
+                grpc_addr
+            };
+            let grpc_tls_enabled =
+                config.server.tls_cert_path.is_some() && config.server.tls_key_path.is_some();
+            if grpc_tls_enabled {
+                if !edge_config
+                    .wrapper
+                    .server_endpoint
+                    .trim()
+                    .starts_with("https://")
+                {
+                    edge_config.wrapper.server_endpoint = format!("https://{loopback_grpc}");
+                }
+            } else {
+                edge_config.wrapper.server_endpoint = format!("http://{loopback_grpc}");
+            }
+            if config.server.unix_socket_path.is_some() {
+                edge_config.wrapper.unix_socket_path = config.server.unix_socket_path.clone();
+            }
+            let edge_workspace_root = workspace_root
+                .or_else(|| {
+                    std::env::var("AA_WORKSPACE_ROOT")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                })
+                .or_else(|| std::env::current_dir().ok());
+            let edge_opts = aa_edge::EdgeDaemonOptions {
+                bind_addr: args.edge_bind.clone(),
+                tls_cert_path: args.edge_tls_cert.clone(),
+                tls_key_path: args.edge_tls_key.clone(),
+                tls_ca_path: args.edge_tls_ca.clone(),
+                allow_non_loopback: args.edge_allow_non_loopback,
+                spool_path: args.edge_spool.clone(),
+                workspace_root: edge_workspace_root,
+                bearer_token: aa_edge::load_grpc_bearer_token(config.auth.mode),
+            };
+            let edge_shutdown_rx = shutdown_rx.clone();
+            Some(tokio::spawn(async move {
+                aa_edge::run_edge_daemon(edge_config, edge_opts, edge_shutdown_rx).await
+            }))
+        } else {
+            None
+        };
+
+    let mut early_edge_err: Option<DaemonError> = None;
+    if let Some(ref mut handle) = edge_handle {
+        tokio::select! {
+            () = wait_for_shutdown_signal() => {}
+            res = handle => {
+                edge_handle = None;
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        early_edge_err = Some(DaemonError::Internal(format!("embedded edge failed: {err}")));
+                    }
+                    Err(join_err) => {
+                        early_edge_err = Some(DaemonError::Internal(format!("embedded edge task failed: {join_err}")));
+                    }
+                }
+            }
+        }
+    } else {
+        wait_for_shutdown_signal().await;
+    }
+
     info!("shutdown signal received; draining active requests");
     let _ = shutdown_tx.send(true);
+    if let Some(handle) = edge_handle {
+        match handle.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                if early_edge_err.is_none() {
+                    early_edge_err = Some(DaemonError::Internal(format!(
+                        "embedded edge failed: {err}"
+                    )));
+                }
+            }
+            Err(join_err) => {
+                if early_edge_err.is_none() {
+                    early_edge_err = Some(DaemonError::Internal(format!(
+                        "embedded edge task failed: {join_err}"
+                    )));
+                }
+            }
+        }
+    }
     state.shutdown().await;
 
     match http_handle.await {
@@ -143,10 +280,14 @@ pub async fn run_serve(mut config: AssistantConfig, args: ServeArgs) -> Result<(
         }
     }
 
+    if let Some(err) = early_edge_err {
+        return Err(err);
+    }
+
     Ok(())
 }
 
-/// Executes skill and rule distillation explicitly via CLI (`aa-server distill`).
+/// Executes skill and rule distillation explicitly via CLI (`aia server distill`).
 pub async fn run_distill(config: AssistantConfig, args: DistillArgs) -> Result<(), DaemonError> {
     ensure_rustls_provider();
     let db_cfg = DbConfig::from_env(&config.server.database_url_env)?;
@@ -198,7 +339,7 @@ pub async fn run_distill(config: AssistantConfig, args: DistillArgs) -> Result<(
     Ok(())
 }
 
-/// Synchronizes all GitHub Projects v2 linked Kanban boards via CLI (`aa-server sync-all`).
+/// Synchronizes all GitHub Projects v2 linked Kanban boards via CLI (`aia server sync-all`).
 pub async fn run_sync_all(config: AssistantConfig) -> Result<(), DaemonError> {
     ensure_rustls_provider();
     let db_cfg = DbConfig::from_env(&config.server.database_url_env)?;
@@ -306,7 +447,14 @@ pub fn resolve_healthcheck_url(config: &AssistantConfig, args: &HealthcheckArgs)
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| config.server.http_bind_addr.clone());
-    let loopback = addr.replacen("0.0.0.0:", "127.0.0.1:", 1);
+    format_healthcheck_url_for_bind_addr(&addr)
+}
+
+fn format_healthcheck_url_for_bind_addr(addr: &str) -> String {
+    let trimmed = addr.trim();
+    let loopback = trimmed
+        .replacen("0.0.0.0:", "127.0.0.1:", 1)
+        .replacen("[::]:", "[::1]:", 1);
     format!("http://{loopback}/api/v1/health")
 }
 
@@ -330,10 +478,26 @@ fn apply_serve_overrides(config: &mut AssistantConfig, args: &ServeArgs) {
     if let Some(ref unix_sock) = args.unix_socket {
         config.server.unix_socket_path = Some(unix_sock.clone());
     }
+
+    if let Some(ref edge_bind) = args.edge_bind {
+        config.wrapper.edge_bind_addr = edge_bind.clone();
+    }
+    if args.edge_allow_non_loopback {
+        config.wrapper.edge_allow_non_loopback = true;
+    }
 }
 
 fn env_u32(name: &str) -> Option<u32> {
     std::env::var(name).ok()?.trim().parse::<u32>().ok()
+}
+
+fn env_bool(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 async fn wait_for_shutdown_signal() {
@@ -355,5 +519,48 @@ async fn wait_for_shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_healthcheck_url_rewrites_ipv4_and_ipv6_unspecified_binds() {
+        assert_eq!(
+            format_healthcheck_url_for_bind_addr("0.0.0.0:3847"),
+            "http://127.0.0.1:3847/api/v1/health"
+        );
+        assert_eq!(
+            format_healthcheck_url_for_bind_addr("[::]:3847"),
+            "http://[::1]:3847/api/v1/health"
+        );
+        assert_eq!(
+            format_healthcheck_url_for_bind_addr("127.0.0.1:4847"),
+            "http://127.0.0.1:4847/api/v1/health"
+        );
+    }
+
+    #[test]
+    fn serve_overrides_and_deferred_validation_support_no_edge_and_non_loopback() {
+        let mut cfg = AssistantConfig::default();
+        cfg.wrapper.edge_bind_addr = "0.0.0.0:3848".to_string();
+
+        // When edge is disabled (`--no-edge`), non-loopback edge_bind_addr does not block serve.
+        let no_edge_args = ServeArgs {
+            no_edge: true,
+            ..Default::default()
+        };
+        apply_serve_overrides(&mut cfg, &no_edge_args);
+        cfg.validate_with_options(false).unwrap();
+
+        // Enabling `--edge-allow-non-loopback` allows validation when edge is enabled.
+        let allow_args = ServeArgs {
+            edge_allow_non_loopback: true,
+            ..Default::default()
+        };
+        apply_serve_overrides(&mut cfg, &allow_args);
+        cfg.validate_with_options(true).unwrap();
     }
 }

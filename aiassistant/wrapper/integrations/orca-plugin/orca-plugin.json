@@ -3,7 +3,7 @@
   "id": "agentic-assistant",
   "name": "Agentic Assistant (EA + TPM)",
   "version": "0.1.0",
-  "description": "Agentic Assistant (EA + TPM) sidebar panel, aa-server/aa-edge auto-launcher, status bar indicator, and Orca agent lifecycle hooks.",
+  "description": "Agentic Assistant (EA + TPM) sidebar panel, unified aia serve + Edge WSS auto-launcher, status bar indicator, and Orca agent lifecycle hooks.",
   "engines": {
     "orca": ">=1.4.248"
   },

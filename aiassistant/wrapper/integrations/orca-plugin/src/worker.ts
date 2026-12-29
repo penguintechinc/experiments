@@ -1,11 +1,14 @@
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
-import http from 'node:http'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { createHash, randomBytes } from 'node:crypto'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import process from 'node:process'
 import { clearInterval, clearTimeout, setInterval, setTimeout } from 'node:timers'
+import tls from 'node:tls'
+import { URL } from 'node:url'
 
 const DEFAULT_URL = 'http://127.0.0.1:3847'
 const STATUS_BAR_ITEM_ID = 'agentic-assistant-status'
@@ -111,6 +114,64 @@ export type ActivityItem = {
   occurred_at_unix_ms?: number
 }
 
+export type GitRepoIdentity = {
+  canonicalRepoRoot: string | null
+  worktreePath: string | null
+  repoSlug: string | null
+  repoName: string | null
+}
+
+export type NormalizedOrcaWorkspace = {
+  id: string | null
+  projectId: string | null
+  path: string | null
+  repoPath: string | null
+  projectPath: string | null
+  repoName: string | null
+  projectName: string | null
+  branch: string | null
+  displayName: string | null
+  terminalIds: string[]
+}
+
+export type NormalizedOrcaProject = {
+  id: string | null
+  name: string | null
+  path: string | null
+  repo: string | null
+}
+
+export type WorkspaceContext = {
+  workspaceId: string | null
+  projectId: string | null
+  workspacePath: string | null
+  projectPath: string | null
+  canonicalRepoRoot: string | null
+  repoSlug: string | null
+  repoName: string | null
+  projectName: string | null
+  branch: string | null
+  displayName: string | null
+  workspaceKey: string | null
+  terminalIds: string[]
+}
+
+export type BoardMatchContext = {
+  displayName?: string | null
+  workspacePath?: string | null
+  projectPath?: string | null
+  canonicalRepoRoot?: string | null
+  repoSlug?: string | null
+  repoName?: string | null
+  projectName?: string | null
+  branch?: string | null
+}
+
+export type BoardMatchResult = {
+  boardId: string | null
+  matched: boolean
+}
+
 export type PanelSnapshot = {
   url: string
   running: boolean
@@ -120,6 +181,13 @@ export type PanelSnapshot = {
   error: string | null
   branch: string | null
   displayName: string | null
+  workspacePath?: string | null
+  repoName?: string | null
+  repoSlug?: string | null
+  workspaceKey?: string | null
+  boardPinned?: boolean
+  autoMatchedBoardId?: string | null
+  seq?: number
   done_retention_secs: number
   boards: BoardItem[]
   activeBoardId: string | null
@@ -136,12 +204,26 @@ type EdgeHookResponse = {
   warnings?: string[]
 }
 
+const HOST_LIST_CACHE_TTL_MS = 2_000
+const GENERIC_BRANCH_NAMES = new Set(['main', 'master', 'develop', 'dev', 'trunk', 'head'])
+
 let statusPollTimer: ReturnType<typeof setInterval> | null = null
 let lastHookErrorLogAt = 0
 let workerActive = false
-let rememberedBoardId: string | null = null
+let manualBoardId: string | null = null
+let manualBoardWorkspaceKey: string | null = null
 let lastAutoBoardId: string | null = null
-let lastWorkspaceDisplayName: string | null = null
+let lastWorkspaceKey: string | null = null
+let lastResolvedWorkspaceCtx: WorkspaceContext | null = null
+let lastHookWorkspaceId: string | null = null
+let lastHookTerminalId: string | null = null
+let snapshotSeq = 0
+let cachedHostLists: {
+  fetchedAtMs: number
+  workspaces: NormalizedOrcaWorkspace[]
+  projects: NormalizedOrcaProject[]
+} | null = null
+let workspaceEventDisposable: { dispose(): void } | null = null
 let backgroundRefreshInFlight: Promise<void> | null = null
 let backgroundRefreshQueued = false
 const inFlightControllers = new Set<AbortController>()
@@ -160,91 +242,569 @@ function resolveBaseUrl(settingsUrl?: unknown): string {
   return DEFAULT_URL
 }
 
+const DEFAULT_EDGE_ENDPOINT = 'wss://127.0.0.1:3848/v1/ws'
+const SANDBOX_EDGE_CA_PATH = '/etc/agentic-assistant/edge-ca.pem'
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+const MAX_WS_HEADER_BYTES = 64 * 1024
+const TOKEN_REFRESH_LEEWAY_MS = 60_000
+const TOKEN_CMD_TIMEOUT_MS = 1_500
+
+let cachedEdgeToken: string | null = null
+let cachedEdgeExpMs = 0
+let inFlightEdgeToken: Promise<string> | null = null
+let edgeTokenGeneration = 0
+let edgeReqSeq = 0
+
 /**
- * Resolves the Unix Domain Socket path for the local `aa edge` daemon,
- * checking `AA_EDGE_SOCKET`, then `$XDG_RUNTIME_DIR/agentic-assistant-edge.sock`.
+ * Auth/security error returned by `aia edge` (`401`/`403` HTTP or `4401`/`4403` WS).
  */
-export function resolveEdgeSocketPath(): string {
-  const explicit = process.env.AA_EDGE_SOCKET?.trim()
-  if (explicit) {
-    return explicit
+export class EdgeAuthError extends Error {
+  readonly status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.name = 'EdgeAuthError'
+    this.status = status
   }
-  const runtimeDir = process.env.XDG_RUNTIME_DIR?.trim()
-  if (runtimeDir) {
-    return join(runtimeDir, 'agentic-assistant-edge.sock')
-  }
-  const uid = typeof process.getuid === 'function' ? String(process.getuid()) : 'user'
-  return join(tmpdir(), `agentic-assistant-${uid}-edge.sock`)
 }
 
 /**
- * Sends a JSON HTTP request over the `aa edge` Unix Domain Socket (`node:http`).
+ * Resolves the `aia` CLI binary name/path, checking `AIA_BIN`, then `AA_BIN`, defaulting to `'aia'`.
  */
-export async function requestEdgeUds<T>(
-  method: 'GET' | 'POST',
-  path: string,
-  body?: unknown,
-  timeoutMs = EDGE_TIMEOUT_MS,
-): Promise<T> {
-  const socketPath = resolveEdgeSocketPath()
-  const payload = body === undefined ? null : Buffer.from(JSON.stringify(body), 'utf8')
-  const headers: Record<string, string> = {
-    accept: 'application/json',
-  }
-  if (payload !== null) {
-    headers['content-type'] = 'application/json'
-    headers['content-length'] = String(payload.byteLength)
-  }
+function resolveCliBin(): string {
+  return process.env.AIA_BIN?.trim() || process.env.AA_BIN?.trim() || 'aia'
+}
 
-  return new Promise<T>((resolvePromise, rejectPromise) => {
+/**
+ * Resolves the authenticated `wss://` endpoint URL for `aia edge`, checking
+ * `AA_EDGE_URL` and defaulting to `wss://127.0.0.1:3848/v1/ws`. Rejects non-`wss://`.
+ */
+export function resolveEdgeEndpoint(): string {
+  const raw = process.env.AA_EDGE_URL?.trim() || DEFAULT_EDGE_ENDPOINT
+  let parsed: URL
+  try {
+    parsed = new URL(raw)
+  } catch (err) {
+    throw new Error(`Invalid AA_EDGE_URL '${raw}': ${String(err)}`)
+  }
+  if (parsed.protocol !== 'wss:') {
+    throw new Error(`aia edge requires wss:// TLS WebSocket URL; got '${parsed.protocol}'`)
+  }
+  if (!parsed.pathname || parsed.pathname === '/') {
+    parsed.pathname = '/v1/ws'
+  }
+  return parsed.toString()
+}
+
+/**
+ * Resolves the trusted local CA PEM path for `aia edge`, checking `AA_EDGE_TLS_CA`,
+ * `$XDG_STATE_HOME/agentic-assistant/tls/edge-ca.pem`, `~/.local/state/agentic-assistant/tls/edge-ca.pem`,
+ * and `/etc/agentic-assistant/edge-ca.pem`.
+ */
+export function resolveEdgeCaPath(): string {
+  const explicit = process.env.AA_EDGE_TLS_CA?.trim()
+  if (explicit) {
+    return explicit
+  }
+  const stateHome = process.env.XDG_STATE_HOME?.trim() || join(homedir(), '.local', 'state')
+  const userCa = join(stateHome, 'agentic-assistant', 'tls', 'edge-ca.pem')
+  if (existsSync(userCa)) {
+    return userCa
+  }
+  if (existsSync(SANDBOX_EDGE_CA_PATH)) {
+    return SANDBOX_EDGE_CA_PATH
+  }
+  return userCa
+}
+
+function isIpLiteral(host: string): boolean {
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+    return true
+  }
+  return host.includes(':')
+}
+
+function decodeJwtExpMs(jwt: string): number {
+  const parts = jwt.split('.')
+  const payloadB64Url = parts[1]
+  if (!payloadB64Url) {
+    return 0
+  }
+  try {
+    const padLen = (4 - (payloadB64Url.length % 4)) % 4
+    const b64 = payloadB64Url.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat(padLen)
+    const decoded = Buffer.from(b64, 'base64').toString('utf8')
+    const parsed = JSON.parse(decoded) as { exp?: unknown }
+    return typeof parsed.exp === 'number' && Number.isFinite(parsed.exp) ? parsed.exp * 1000 : 0
+  } catch {
+    return 0
+  }
+}
+
+async function fetchEdgeTokenViaCli(): Promise<string> {
+  const cliBin = resolveCliBin()
+  return new Promise<string>((resolvePromise, rejectPromise) => {
     let settled = false
     const finish = (fn: () => void) => {
       if (!settled) {
         settled = true
+        clearTimeout(timer)
         fn()
       }
     }
 
-    const req = http.request({ socketPath, path, method, headers }, res => {
-      const chunks: Buffer[] = []
-      res.on('data', (chunk: Buffer) => chunks.push(chunk))
-      res.on('end', () => {
-        const text = Buffer.concat(chunks).toString('utf8')
-        const status = res.statusCode ?? 0
-        if (status < 200 || status >= 300) {
-          finish(() => rejectPromise(new Error(`aa edge ${path} HTTP ${status}: ${text}`)))
+    const child = spawn(cliBin, ['auth', 'edge-token', '--raw'], {
+      detached: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: process.env,
+    })
+
+    const stdoutChunks: Buffer[] = []
+    const stderrChunks: Buffer[] = []
+    child.stdout?.on('data', chunk => stdoutChunks.push(chunk))
+    child.stderr?.on('data', chunk => stderrChunks.push(chunk))
+
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM')
+      finish(() => rejectPromise(new Error('aia auth edge-token timed out')))
+    }, TOKEN_CMD_TIMEOUT_MS)
+
+    child.on('error', err => {
+      finish(() => rejectPromise(new Error(`aia auth edge-token spawn failed: ${err.message}`)))
+    })
+
+    child.on('close', code => {
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8').trim()
+      const stderr = Buffer.concat(stderrChunks).toString('utf8').trim()
+      if (code === 0 && stdout.length > 0) {
+        finish(() => resolvePromise(stdout))
+        return
+      }
+      finish(() =>
+        rejectPromise(
+          new Error(`aia auth edge-token exited ${String(code)}: ${stderr || 'no active token'}`),
+        ),
+      )
+    })
+  })
+}
+
+async function resolveEdgeBearerToken(forceRefresh = false): Promise<{ token: string; fromEnv: boolean }> {
+  const envJwt = process.env.AA_EDGE_JWT?.trim()
+  if (envJwt) {
+    return { token: envJwt, fromEnv: true }
+  }
+
+  if (
+    !forceRefresh &&
+    cachedEdgeToken &&
+    (cachedEdgeExpMs === 0 || Date.now() < cachedEdgeExpMs - TOKEN_REFRESH_LEEWAY_MS)
+  ) {
+    return { token: cachedEdgeToken, fromEnv: false }
+  }
+
+  const pending =
+    forceRefresh || !inFlightEdgeToken
+      ? (() => {
+          const gen = ++edgeTokenGeneration
+          let fetchPromise: Promise<string>
+          fetchPromise = fetchEdgeTokenViaCli()
+            .then(tok => {
+              if (gen === edgeTokenGeneration) {
+                cachedEdgeToken = tok
+                cachedEdgeExpMs = decodeJwtExpMs(tok)
+              }
+              return tok
+            })
+            .finally(() => {
+              if (inFlightEdgeToken === fetchPromise) {
+                inFlightEdgeToken = null
+              }
+            })
+          inFlightEdgeToken = fetchPromise
+          return fetchPromise
+        })()
+      : inFlightEdgeToken
+
+  const token = await pending
+  return { token, fromEnv: false }
+}
+
+function encodeClientWsFrame(opcode: number, payload: Buffer): Buffer {
+  const len = payload.byteLength
+  const mask = randomBytes(4)
+  let headerLen = 2
+  if (len >= 126 && len <= 65535) {
+    headerLen = 4
+  } else if (len > 65535) {
+    headerLen = 10
+  }
+
+  const frame = Buffer.allocUnsafe(headerLen + 4 + len)
+  frame[0] = 0x80 | (opcode & 0x0f)
+  if (len < 126) {
+    frame[1] = 0x80 | len
+  } else if (len <= 65535) {
+    frame[1] = 0x80 | 126
+    frame.writeUInt16BE(len, 2)
+  } else {
+    frame[1] = 0x80 | 127
+    frame.writeUInt32BE(0, 2)
+    frame.writeUInt32BE(len, 6)
+  }
+
+  frame[headerLen] = mask[0] ?? 0
+  frame[headerLen + 1] = mask[1] ?? 0
+  frame[headerLen + 2] = mask[2] ?? 0
+  frame[headerLen + 3] = mask[3] ?? 0
+
+  const payloadOffset = headerLen + 4
+  for (let i = 0; i < len; i += 1) {
+    frame[payloadOffset + i] = (payload[i] ?? 0) ^ (mask[i % 4] ?? 0)
+  }
+  return frame
+}
+
+function findHeaderEnd(buf: Buffer): number {
+  for (let i = 0; i + 3 < buf.length; i += 1) {
+    if (buf[i] === 13 && buf[i + 1] === 10 && buf[i + 2] === 13 && buf[i + 3] === 10) {
+      return i
+    }
+  }
+  return -1
+}
+
+async function requestEdgeWsOnce<T>(
+  route: string,
+  body: unknown,
+  token: string,
+  timeoutMs: number,
+): Promise<T> {
+  const endpoint = resolveEdgeEndpoint()
+  const parsed = new URL(endpoint)
+  const rawHost = parsed.hostname
+  const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost
+  const port = parsed.port ? Number(parsed.port) : 443
+  const path = `${parsed.pathname || '/v1/ws'}${parsed.search || ''}`
+
+  const explicitCa = process.env.AA_EDGE_TLS_CA?.trim()
+  const caPath = resolveEdgeCaPath()
+  if (explicitCa && !existsSync(caPath)) {
+    throw new Error(`Configured AA_EDGE_TLS_CA does not exist: ${caPath}`)
+  }
+  const ca = existsSync(caPath) ? readFileSync(caPath) : undefined
+
+  const reqId = `orca-${++edgeReqSeq}-${Date.now()}`
+  const wsKey = randomBytes(16).toString('base64')
+  const expectedAccept = createHash('sha1').update(`${wsKey}${WS_GUID}`).digest('base64')
+  const hostHeader = host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`
+
+  const connectOpts: {
+    host: string
+    port: number
+    ca?: Buffer
+    servername?: string
+    minVersion: string
+    rejectUnauthorized: boolean
+  } = {
+    host,
+    port,
+    minVersion: 'TLSv1.2',
+    rejectUnauthorized: true,
+  }
+  if (ca !== undefined) {
+    connectOpts.ca = ca
+  }
+  if (!isIpLiteral(host)) {
+    connectOpts.servername = host
+  }
+
+  return new Promise<T>((resolvePromise, rejectPromise) => {
+    let settled = false
+    let upgraded = false
+    let recvBuf = Buffer.alloc(0)
+    const fragmentedChunks: Buffer[] = []
+    const socket = tls.connect(connectOpts)
+
+    const finish = (fn: () => void) => {
+      if (!settled) {
+        settled = true
+        socket.removeAllListeners()
+        socket.destroy()
+        fn()
+      }
+    }
+
+    socket.setTimeout(timeoutMs, () => {
+      finish(() => rejectPromise(new Error(`aia edge ${route} timed out after ${timeoutMs}ms`)))
+    })
+
+    socket.on('error', err => finish(() => rejectPromise(err)))
+
+    socket.on('close', () => {
+      if (!settled) {
+        finish(() => rejectPromise(new Error(`aia edge ${route} closed before response`)))
+      }
+    })
+
+    socket.on('secureConnect', () => {
+      if (!socket.authorized) {
+        finish(() =>
+          rejectPromise(
+            socket.authorizationError || new Error(`TLS certificate verification failed for ${endpoint}`),
+          ),
+        )
+        return
+      }
+      const upgradeReq =
+        `GET ${path} HTTP/1.1\r\n` +
+        `Host: ${hostHeader}\r\n` +
+        `Upgrade: websocket\r\n` +
+        `Connection: Upgrade\r\n` +
+        `Sec-WebSocket-Key: ${wsKey}\r\n` +
+        `Sec-WebSocket-Version: 13\r\n` +
+        `Authorization: Bearer ${token}\r\n\r\n`
+      socket.write(upgradeReq)
+    })
+
+    const processFrames = () => {
+      while (!settled) {
+        if (recvBuf.length < 2) {
           return
         }
-        try {
-          finish(() => resolvePromise(JSON.parse(text || '{}') as T))
-        } catch (err) {
-          finish(() => rejectPromise(new Error(`Invalid JSON from aa edge ${path}: ${String(err)}`)))
+        const b0 = recvBuf[0] ?? 0
+        const b1 = recvBuf[1] ?? 0
+        const fin = (b0 & 0x80) !== 0
+        const opcode = b0 & 0x0f
+        const masked = (b1 & 0x80) !== 0
+        let payloadLen = b1 & 0x7f
+        let offset = 2
+
+        if (payloadLen === 126) {
+          if (recvBuf.length < offset + 2) return
+          payloadLen = recvBuf.readUInt16BE(offset)
+          offset += 2
+        } else if (payloadLen === 127) {
+          if (recvBuf.length < offset + 8) return
+          const hi =
+            ((recvBuf[offset] ?? 0) << 24) |
+            ((recvBuf[offset + 1] ?? 0) << 16) |
+            ((recvBuf[offset + 2] ?? 0) << 8) |
+            (recvBuf[offset + 3] ?? 0)
+          const lo =
+            (((recvBuf[offset + 4] ?? 0) << 24) >>> 0) +
+            (((recvBuf[offset + 5] ?? 0) << 16) |
+              ((recvBuf[offset + 6] ?? 0) << 8) |
+              (recvBuf[offset + 7] ?? 0))
+          if (hi !== 0 || lo > 16 * 1024 * 1024) {
+            finish(() => rejectPromise(new Error(`aia edge ${route} frame exceeded size limit`)))
+            return
+          }
+          payloadLen = lo
+          offset += 8
         }
-      })
-    })
 
-    req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`aa edge ${path} timed out after ${timeoutMs}ms`))
-    })
-    req.on('error', err => finish(() => rejectPromise(err)))
+        let maskKey: Buffer | null = null
+        if (masked) {
+          if (recvBuf.length < offset + 4) return
+          maskKey = recvBuf.subarray(offset, offset + 4)
+          offset += 4
+        }
 
-    if (payload !== null) {
-      req.write(payload)
+        if (recvBuf.length < offset + payloadLen) {
+          return
+        }
+
+        const rawPayload = recvBuf.subarray(offset, offset + payloadLen)
+        recvBuf = recvBuf.subarray(offset + payloadLen)
+
+        let payload = rawPayload
+        if (maskKey) {
+          payload = Buffer.allocUnsafe(payloadLen)
+          for (let i = 0; i < payloadLen; i += 1) {
+            payload[i] = (rawPayload[i] ?? 0) ^ (maskKey[i % 4] ?? 0)
+          }
+        }
+
+        if (opcode === 0x9) {
+          socket.write(encodeClientWsFrame(0xA, payload))
+          continue
+        }
+        if (opcode === 0xA) {
+          continue
+        }
+        if (opcode === 0x8) {
+          const closeCode = payload.length >= 2 ? payload.readUInt16BE(0) : 1000
+          const closeReason = payload.length > 2 ? payload.subarray(2).toString('utf8') : ''
+          if (closeCode === 4401 || closeCode === 4403) {
+            finish(() =>
+              rejectPromise(
+                new EdgeAuthError(
+                  closeCode === 4401 ? 401 : 403,
+                  `aia edge closed (${closeCode}): ${closeReason || 'unauthorized'}`,
+                ),
+              ),
+            )
+          } else {
+            finish(() =>
+              rejectPromise(
+                new Error(`aia edge closed (${closeCode}): ${closeReason || 'unexpected close'}`),
+              ),
+            )
+          }
+          return
+        }
+
+        if (opcode === 0x1 || opcode === 0x0) {
+          fragmentedChunks.push(payload)
+          if (!fin) {
+            continue
+          }
+          const fullText = Buffer.concat(fragmentedChunks.splice(0)).toString('utf8')
+          let parsedMsg: { id?: string; status?: number; data?: unknown; error?: string }
+          try {
+            parsedMsg = JSON.parse(fullText) as {
+              id?: string
+              status?: number
+              data?: unknown
+              error?: string
+            }
+          } catch (err) {
+            finish(() =>
+              rejectPromise(new Error(`Invalid JSON from aia edge ${route}: ${String(err)}`)),
+            )
+            return
+          }
+          if (parsedMsg.id && parsedMsg.id !== reqId) {
+            continue
+          }
+          const status = parsedMsg.status ?? 0
+          const closeCodeBuf = Buffer.allocUnsafe(2)
+          closeCodeBuf.writeUInt16BE(1000, 0)
+          socket.write(encodeClientWsFrame(0x8, closeCodeBuf))
+          if (status >= 200 && status < 300) {
+            finish(() => resolvePromise((parsedMsg.data ?? {}) as T))
+          } else if (status === 401 || status === 403) {
+            const errMsg = parsedMsg.error ?? `HTTP ${status}`
+            finish(() => rejectPromise(new EdgeAuthError(status, `aia edge ${route} ${errMsg}`)))
+          } else {
+            const errMsg = parsedMsg.error ?? JSON.stringify(parsedMsg.data ?? {})
+            finish(() => rejectPromise(new Error(`aia edge ${route} status ${status}: ${errMsg}`)))
+          }
+          return
+        }
+      }
     }
-    req.end()
+
+    socket.on('data', chunk => {
+      if (settled) return
+      recvBuf = Buffer.concat([recvBuf, chunk])
+      if (!upgraded) {
+        const hdrEnd = findHeaderEnd(recvBuf)
+        if (hdrEnd === -1) {
+          if (recvBuf.length > MAX_WS_HEADER_BYTES) {
+            finish(() => rejectPromise(new Error('aia edge WebSocket upgrade header too large')))
+          }
+          return
+        }
+        const headerText = recvBuf.subarray(0, hdrEnd).toString('utf8')
+        recvBuf = recvBuf.subarray(hdrEnd + 4)
+        const lines = headerText.split('\r\n')
+        const statusLine = lines[0] ?? ''
+        const statusMatch = /^HTTP\/\d+\.\d+\s+(\d{3})/.exec(statusLine)
+        const statusCode = statusMatch?.[1] ? Number(statusMatch[1]) : 0
+        if (statusCode !== 101) {
+          if (statusCode === 401 || statusCode === 403) {
+            finish(() =>
+              rejectPromise(new EdgeAuthError(statusCode, `aia edge ${route} HTTP ${statusCode}`)),
+            )
+          } else {
+            finish(() =>
+              rejectPromise(new Error(`aia edge ${route} upgrade failed: ${statusLine}`)),
+            )
+          }
+          return
+        }
+        let acceptHeader = ''
+        for (let i = 1; i < lines.length; i += 1) {
+          const line = lines[i] ?? ''
+          const colon = line.indexOf(':')
+          if (colon > 0 && line.slice(0, colon).trim().toLowerCase() === 'sec-websocket-accept') {
+            acceptHeader = line.slice(colon + 1).trim()
+          }
+        }
+        if (acceptHeader !== expectedAccept) {
+          finish(() => rejectPromise(new Error('aia edge returned invalid Sec-WebSocket-Accept')))
+          return
+        }
+        upgraded = true
+        const framePayload = Buffer.from(
+          JSON.stringify({ id: reqId, route, payload: body ?? {} }),
+          'utf8',
+        )
+        socket.write(encodeClientWsFrame(0x1, framePayload))
+      }
+      processFrames()
+    })
   })
 }
 
 /**
- * Checks whether `aa edge` is actively serving its Unix Domain Socket by calling `GET /v1/health`.
+ * Sends a JSON request to `aia edge` over authenticated `wss://` TLS WebSocket.
+ */
+export async function requestEdgeWs<T>(
+  route: string,
+  body?: unknown,
+  timeoutMs = EDGE_TIMEOUT_MS,
+): Promise<T> {
+  const { token, fromEnv } = await resolveEdgeBearerToken(false)
+  try {
+    return await requestEdgeWsOnce<T>(route, body, token, timeoutMs)
+  } catch (err) {
+    if (err instanceof EdgeAuthError && err.status === 401 && !fromEnv) {
+      cachedEdgeToken = null
+      cachedEdgeExpMs = 0
+      const refreshed = await resolveEdgeBearerToken(true)
+      return requestEdgeWsOnce<T>(route, body, refreshed.token, timeoutMs)
+    }
+    throw err
+  }
+}
+
+type EdgeProbeResult = {
+  running: boolean
+  listening: boolean
+  authError: string | null
+}
+
+async function probeEdgeStatus(): Promise<EdgeProbeResult> {
+  try {
+    const data = await requestEdgeWs<{ status?: unknown }>('health', undefined, 800)
+    return {
+      running: data?.status === 'ok',
+      listening: true,
+      authError: null,
+    }
+  } catch (err) {
+    if (err instanceof EdgeAuthError) {
+      return {
+        running: false,
+        listening: true,
+        authError: err.message,
+      }
+    }
+    return {
+      running: false,
+      listening: false,
+      authError: null,
+    }
+  }
+}
+
+/**
+ * Checks whether `aia edge` is actively serving its authenticated TLS WebSocket endpoint.
  */
 export async function isEdgeRunning(): Promise<boolean> {
-  try {
-    const data = await requestEdgeUds<{ status?: unknown }>('GET', '/v1/health', undefined, 800)
-    return data?.status === 'ok'
-  } catch {
-    return false
-  }
+  return (await probeEdgeStatus()).running
 }
 
 async function requestServerJson<T>(
@@ -382,7 +942,7 @@ export async function checkServerHealth(baseUrl: string): Promise<ServerHealth> 
 }
 
 /**
- * Verifies `aa-server` readiness strictly via `GET /api/v1/health` with `data?.status === 'ok'`.
+ * Verifies `aia serve` readiness strictly via `GET /api/v1/health` with `data?.status === 'ok'`.
  */
 export async function isServerRunning(baseUrl: string): Promise<boolean> {
   const health = await checkServerHealth(baseUrl)
@@ -403,50 +963,608 @@ function extractArrayField<T>(payload: unknown, key: string): T[] {
 }
 
 /**
- * Resolves the active board ID by honoring an explicit request when valid, matching the
- * focused Orca workspace name/repo suffix/path basename, or falling back to the first board.
+ * Normalizes a filesystem path for cross-platform comparisons by converting backslashes
+ * to forward slashes, lowercasing Windows drive letters, and trimming trailing slashes.
  */
-export function selectActiveBoardId(
-  boards: readonly BoardItem[],
-  displayName: string | null,
-  requestedBoardId?: string | null,
-): string | null {
-  const reqId = typeof requestedBoardId === 'string' ? requestedBoardId.trim() : ''
-  if (reqId && boards.some(b => b.id === reqId)) {
-    return reqId
+export function normalizePathForCompare(raw: string): string {
+  let normalized = raw.trim().replace(/\\/g, '/')
+  if (/^[A-Za-z]:/.test(normalized)) {
+    normalized = normalized.slice(0, 1).toLowerCase() + normalized.slice(1)
+  }
+  while (normalized.length > 1 && normalized.endsWith('/')) {
+    if (/^[a-z]:\/$/.test(normalized)) {
+      break
+    }
+    normalized = normalized.slice(0, -1)
+  }
+  return normalized
+}
+
+/**
+ * Extracts the final non-empty path segment across POSIX and Windows separators.
+ */
+export function pathLeaf(raw: string): string {
+  const segments = raw
+    .trim()
+    .split(/[/\\]+/)
+    .filter(seg => seg.length > 0)
+  return segments[segments.length - 1] ?? ''
+}
+
+/**
+ * Parses SSH or HTTP(S) git remote URLs into sanitized `{ owner, repo, slug }`
+ * metadata without preserving credentials, query strings, fragments, or `.git`.
+ */
+export function parseGitRemoteSlug(
+  rawUrl: string,
+): { owner: string; repo: string; slug: string } | null {
+  const trimmed = rawUrl.trim().replace(/\/+$/, '')
+  if (!trimmed) {
+    return null
   }
 
-  const target = typeof displayName === 'string' ? displayName.trim().toLowerCase() : ''
-  if (target) {
-    const exactName = boards.find(b => b.name.trim().toLowerCase() === target)
-    if (exactName) {
-      return exactName.id
+  let pathPart = ''
+  const schemeIdx = trimmed.indexOf('://')
+  if (schemeIdx !== -1) {
+    const afterScheme = trimmed.slice(schemeIdx + 3)
+    const slashIdx = afterScheme.indexOf('/')
+    if (slashIdx === -1) {
+      return null
     }
+    pathPart = afterScheme.slice(slashIdx + 1)
+  } else {
+    const atIdx = trimmed.indexOf('@')
+    const colonIdx = trimmed.indexOf(':')
+    if (atIdx !== -1 && colonIdx > atIdx) {
+      pathPart = trimmed.slice(colonIdx + 1)
+    } else {
+      return null
+    }
+  }
 
-    const repoMatch = boards.find(b => {
-      const repo = typeof b.repo === 'string' ? b.repo.trim().toLowerCase() : ''
-      if (!repo) return false
-      const suffix = repo.split('/').pop() ?? ''
-      return repo === target || suffix === target
+  const beforeQuery = pathPart.split(/[?#]/, 1)[0] ?? ''
+  const cleaned = beforeQuery.replace(/^\/+/, '').replace(/\.git$/i, '')
+  const segments = cleaned
+    .split('/')
+    .map(seg => seg.trim())
+    .filter(seg => seg.length > 0)
+  const owner = segments[0]
+  const repo = segments[1]
+  if (!owner || !repo) {
+    return null
+  }
+  return { owner, repo, slug: `${owner}/${repo}` }
+}
+
+function extractStructuralRepoRoot(rawPath: string): string | null {
+  const worktreeMatch = /^(.+?)[/\\]\.worktrees[/\\][^/\\]+/.exec(rawPath)
+  if (worktreeMatch?.[1]) {
+    return worktreeMatch[1]
+  }
+  const gitWorktreeMatch = /^(.+?)[/\\]\.git[/\\]worktrees[/\\][^/\\]+/.exec(rawPath)
+  if (gitWorktreeMatch?.[1]) {
+    return gitWorktreeMatch[1]
+  }
+  return null
+}
+
+function isLinkedWorktreePath(rawPath: string): boolean {
+  return extractStructuralRepoRoot(rawPath) !== null
+}
+
+function readOriginRemoteFromGitConfig(commonGitDir: string): {
+  owner: string
+  repo: string
+  slug: string
+} | null {
+  const configPath = join(commonGitDir, 'config')
+  if (!existsSync(configPath)) {
+    return null
+  }
+  const text = readFileSync(configPath, 'utf8')
+  const lines = text.split(/\r?\n/)
+  let inOriginSection = false
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? ''
+    const sectionMatch = /^\s*\[([^\]]+)\]\s*$/.exec(line)
+    if (sectionMatch?.[1]) {
+      inOriginSection = /^remote\s+"origin"$/i.test(sectionMatch[1].trim())
+      continue
+    }
+    if (!inOriginSection) {
+      continue
+    }
+    const urlMatch = /^\s*url\s*=\s*(.+?)\s*$/i.exec(line)
+    if (urlMatch?.[1]) {
+      return parseGitRemoteSlug(urlMatch[1])
+    }
+  }
+  return null
+}
+
+/**
+ * Resolves canonical repository root, linked worktree path, and `owner/repo` slug
+ * for a local checkout or worktree path, falling back to structural worktree parsing
+ * when the path does not exist locally (for example on remote SSH hosts).
+ */
+export function resolveGitRepoIdentity(
+  rawPath: string | null | undefined,
+): GitRepoIdentity | null {
+  const trimmed = typeof rawPath === 'string' ? rawPath.trim() : ''
+  if (!trimmed) {
+    return null
+  }
+
+  const structuralRepoRoot = extractStructuralRepoRoot(trimmed)
+  let canonicalRepoRoot: string | null = null
+  let worktreePath: string | null = null
+  let parsedRemote: { owner: string; repo: string; slug: string } | null = null
+
+  try {
+    const candidate = isAbsolute(trimmed) ? trimmed : resolve(trimmed)
+    if (existsSync(candidate)) {
+      const targetStat = statSync(candidate)
+      let current = targetStat.isDirectory() ? candidate : dirname(candidate)
+      let commonGitDir: string | null = null
+
+      for (let depth = 0; depth <= 12; depth += 1) {
+        const dotGit = join(current, '.git')
+        if (existsSync(dotGit)) {
+          const gitStat = statSync(dotGit)
+          if (gitStat.isDirectory()) {
+            commonGitDir = dotGit
+            canonicalRepoRoot = current
+            worktreePath = current
+          } else if (gitStat.isFile()) {
+            const gitFile = readFileSync(dotGit, 'utf8')
+            const gitDirMatch = /^\s*gitdir:\s*(.+?)\s*$/m.exec(gitFile)
+            if (gitDirMatch?.[1]) {
+              const rawGitDir = gitDirMatch[1].trim()
+              const gitDir = isAbsolute(rawGitDir) ? rawGitDir : resolve(current, rawGitDir)
+              const commonDirFile = join(gitDir, 'commondir')
+              if (existsSync(commonDirFile)) {
+                const rawCommon = readFileSync(commonDirFile, 'utf8').trim()
+                if (rawCommon) {
+                  commonGitDir = isAbsolute(rawCommon) ? rawCommon : resolve(gitDir, rawCommon)
+                }
+              } else {
+                const worktreeGitMatch = /^(.+[/\\]\.git)[/\\]worktrees[/\\]/.exec(gitDir)
+                if (worktreeGitMatch?.[1]) {
+                  commonGitDir = worktreeGitMatch[1]
+                }
+              }
+              if (commonGitDir && basename(commonGitDir) === '.git') {
+                canonicalRepoRoot = dirname(commonGitDir)
+              }
+              worktreePath = current
+            }
+          }
+          break
+        }
+        const parent = dirname(current)
+        if (parent === current) {
+          break
+        }
+        current = parent
+      }
+
+      if (commonGitDir) {
+        parsedRemote = readOriginRemoteFromGitConfig(commonGitDir)
+      }
+    }
+  } catch {
+    // Non-fatal: fall back to structural path parsing when local FS inspection fails.
+  }
+
+  const effectiveRepoRoot = canonicalRepoRoot ?? structuralRepoRoot
+  const leafName = effectiveRepoRoot ? pathLeaf(effectiveRepoRoot) : ''
+  const effectiveRepoName = parsedRemote?.repo ?? (leafName || null)
+
+  return {
+    canonicalRepoRoot: effectiveRepoRoot,
+    worktreePath: worktreePath ?? trimmed,
+    repoSlug: parsedRemote?.slug ?? null,
+    repoName: effectiveRepoName,
+  }
+}
+
+function pickFirstString(
+  obj: Record<string, unknown>,
+  keys: readonly string[],
+): string | null {
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i]
+    if (!key) continue
+    const val = optionalTrimmedString(obj[key])
+    if (val) {
+      return val
+    }
+  }
+  return null
+}
+
+function extractTerminalIds(obj: Record<string, unknown>): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  const addId = (raw: unknown) => {
+    const id = optionalTrimmedString(raw)
+    if (id && !seen.has(id)) {
+      seen.add(id)
+      out.push(id)
+    }
+  }
+
+  if (Array.isArray(obj.terminals)) {
+    for (let i = 0; i < obj.terminals.length; i += 1) {
+      const entry = obj.terminals[i]
+      if (typeof entry === 'string') {
+        addId(entry)
+      } else if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        addId((entry as Record<string, unknown>).id)
+      }
+    }
+  }
+  if (Array.isArray(obj.terminalIds)) {
+    for (let i = 0; i < obj.terminalIds.length; i += 1) {
+      addId(obj.terminalIds[i])
+    }
+  }
+  return out
+}
+
+function extractListItems(raw: unknown, keys: readonly string[]): unknown[] {
+  if (Array.isArray(raw)) {
+    return raw
+  }
+  if (!raw || typeof raw !== 'object') {
+    return []
+  }
+  const obj = raw as Record<string, unknown>
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i]
+    if (!key) continue
+    const val = obj[key]
+    if (Array.isArray(val)) {
+      return val
+    }
+  }
+  return []
+}
+
+/**
+ * Normalizes raw `workspace.list` payloads (arrays or wrapped objects) into a
+ * consistent list of workspace entries with defensive field aliases.
+ */
+export function normalizeWorkspaceList(raw: unknown): NormalizedOrcaWorkspace[] {
+  const items = extractListItems(raw, ['workspaces', 'items', 'data'])
+  const out: NormalizedOrcaWorkspace[] = []
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      continue
+    }
+    const obj = item as Record<string, unknown>
+    out.push({
+      id: pickFirstString(obj, ['id', 'workspaceId']),
+      projectId: pickFirstString(obj, ['projectId', 'repoId']),
+      path: pickFirstString(obj, ['path', 'worktreePath', 'workspacePath', 'cwd', 'rootPath']),
+      repoPath: pickFirstString(obj, ['repoPath']),
+      projectPath: pickFirstString(obj, ['projectPath']),
+      repoName: pickFirstString(obj, ['repoName', 'repo']),
+      projectName: pickFirstString(obj, ['projectName']),
+      branch: pickFirstString(obj, ['branch']),
+      displayName: pickFirstString(obj, ['displayName', 'name']),
+      terminalIds: extractTerminalIds(obj),
     })
-    if (repoMatch) {
-      return repoMatch.id
-    }
+  }
+  return out
+}
 
-    const pathMatch = boards.find(b => {
-      const wp =
-        typeof b.workspace_path === 'string'
-          ? b.workspace_path.trim().replace(/\/+$/, '').toLowerCase()
-          : ''
+/**
+ * Normalizes raw `project.list` payloads (arrays or wrapped objects) into a
+ * consistent list of project entries with defensive field aliases.
+ */
+export function normalizeProjectList(raw: unknown): NormalizedOrcaProject[] {
+  const items = extractListItems(raw, ['projects', 'items', 'data'])
+  const out: NormalizedOrcaProject[] = []
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      continue
+    }
+    const obj = item as Record<string, unknown>
+    out.push({
+      id: pickFirstString(obj, ['id', 'projectId', 'repoId']),
+      name: pickFirstString(obj, ['name', 'displayName', 'repoName']),
+      path: pickFirstString(obj, ['path', 'repoPath', 'projectPath', 'rootPath']),
+      repo: pickFirstString(obj, ['repo', 'slug']),
+    })
+  }
+  return out
+}
+
+function tieBreakWorkspaceCandidates(
+  candidates: readonly NormalizedOrcaWorkspace[],
+  hookHint?: { workspaceId?: string | null; terminalId?: string | null } | null,
+): NormalizedOrcaWorkspace | null {
+  if (candidates.length === 0) {
+    return null
+  }
+  if (candidates.length === 1) {
+    return candidates[0] ?? null
+  }
+  const hintWsId = optionalTrimmedString(hookHint?.workspaceId)
+  if (hintWsId) {
+    const byWs = candidates.find(w => w.id === hintWsId)
+    if (byWs) {
+      return byWs
+    }
+  }
+  const hintTermId = optionalTrimmedString(hookHint?.terminalId)
+  if (hintTermId) {
+    const byTerm = candidates.find(w => w.terminalIds.includes(hintTermId))
+    if (byTerm) {
+      return byTerm
+    }
+  }
+  return null
+}
+
+/**
+ * Matches the focused `workspace.readContext` metadata against `workspace.list`
+ * entries using ID, path, terminal overlap, display name, branch, and optional
+ * hook tie-breakers without letting background hooks override a matched context.
+ */
+export function matchWorkspaceEntry(
+  workspaces: readonly NormalizedOrcaWorkspace[],
+  ctx: {
+    workspaceId?: string | null
+    workspacePath?: string | null
+    displayName?: string | null
+    branch?: string | null
+    terminalIds?: readonly string[]
+  },
+  hookHint?: { workspaceId?: string | null; terminalId?: string | null } | null,
+): NormalizedOrcaWorkspace | null {
+  if (workspaces.length === 0) {
+    return null
+  }
+
+  const wsId = optionalTrimmedString(ctx.workspaceId) ?? null
+  if (wsId) {
+    const byId = workspaces.find(w => w.id === wsId)
+    if (byId) {
+      return byId
+    }
+  }
+
+  const wsPath = optionalTrimmedString(ctx.workspacePath) ?? null
+  if (wsPath) {
+    const normWsPath = normalizePathForCompare(wsPath)
+    const byPath = workspaces.find(
+      w => w.path !== null && normalizePathForCompare(w.path) === normWsPath,
+    )
+    if (byPath) {
+      return byPath
+    }
+  }
+
+  let pool: readonly NormalizedOrcaWorkspace[] = workspaces
+  const termIds = ctx.terminalIds ?? []
+  if (termIds.length > 0) {
+    const termSet = new Set(termIds)
+    const termMatches = workspaces.filter(w => w.terminalIds.some(tid => termSet.has(tid)))
+    if (termMatches.length === 1) {
+      return termMatches[0] ?? null
+    }
+    if (termMatches.length > 1) {
+      pool = termMatches
+    }
+  }
+
+  const targetDisplay = optionalTrimmedString(ctx.displayName)?.toLowerCase() ?? null
+  const targetBranch = optionalTrimmedString(ctx.branch)?.toLowerCase() ?? null
+
+  if (targetDisplay && targetBranch) {
+    const bothMatches = pool.filter(
+      w =>
+        w.displayName !== null &&
+        w.branch !== null &&
+        w.displayName.toLowerCase() === targetDisplay &&
+        w.branch.toLowerCase() === targetBranch,
+    )
+    if (bothMatches.length === 1) {
+      return bothMatches[0] ?? null
+    }
+    if (bothMatches.length > 1) {
+      const tied = tieBreakWorkspaceCandidates(bothMatches, hookHint)
+      if (tied) {
+        return tied
+      }
+      const firstProjectId = bothMatches[0]?.projectId ?? null
+      if (firstProjectId && bothMatches.every(w => w.projectId === firstProjectId)) {
+        return bothMatches[0] ?? null
+      }
+    }
+  }
+
+  if (targetDisplay) {
+    const nameMatches = pool.filter(
+      w => w.displayName !== null && w.displayName.toLowerCase() === targetDisplay,
+    )
+    const resolved = tieBreakWorkspaceCandidates(nameMatches, hookHint)
+    if (resolved) {
+      return resolved
+    }
+  }
+
+  if (targetBranch) {
+    const branchMatches = pool.filter(
+      w => w.branch !== null && w.branch.toLowerCase() === targetBranch,
+    )
+    const resolved = tieBreakWorkspaceCandidates(branchMatches, hookHint)
+    if (resolved) {
+      return resolved
+    }
+  }
+
+  if (!wsId && !wsPath && !targetDisplay && !targetBranch) {
+    const hintWsId = optionalTrimmedString(hookHint?.workspaceId)
+    if (hintWsId) {
+      const byHintWs = workspaces.find(w => w.id === hintWsId)
+      if (byHintWs) {
+        return byHintWs
+      }
+    }
+    const hintTermId = optionalTrimmedString(hookHint?.terminalId)
+    if (hintTermId) {
+      const byHintTerm = workspaces.find(w => w.terminalIds.includes(hintTermId))
+      if (byHintTerm) {
+        return byHintTerm
+      }
+    }
+  }
+
+  return null
+}
+
+function findMatchingProject(
+  projects: readonly NormalizedOrcaProject[],
+  projectId: string | null,
+  candidatePaths: readonly string[],
+): NormalizedOrcaProject | null {
+  if (projectId) {
+    const byId = projects.find(p => p.id === projectId)
+    if (byId) {
+      return byId
+    }
+  }
+
+  let best: NormalizedOrcaProject | null = null
+  let bestLen = -1
+  for (let i = 0; i < candidatePaths.length; i += 1) {
+    const rawCandidate = candidatePaths[i]
+    if (!rawCandidate) continue
+    const normCand = normalizePathForCompare(rawCandidate)
+    for (let j = 0; j < projects.length; j += 1) {
+      const proj = projects[j]
+      if (!proj?.path) continue
+      const normProj = normalizePathForCompare(proj.path)
+      if (!normProj || normProj === '/' || /^[a-z]:\/?$/.test(normProj)) {
+        continue
+      }
+      if (normCand === normProj || normCand.startsWith(`${normProj}/`)) {
+        if (normProj.length > bestLen) {
+          best = proj
+          bestLen = normProj.length
+        }
+      }
+    }
+  }
+  return best
+}
+
+function matchExactWorkspacePath(
+  boards: readonly BoardItem[],
+  rawPath: string | null | undefined,
+): BoardItem | null {
+  const clean = optionalTrimmedString(rawPath)
+  if (!clean) {
+    return null
+  }
+  const target = normalizePathForCompare(clean)
+  return (
+    boards.find(b => {
+      const wp = optionalTrimmedString(b.workspace_path)
+      return wp !== undefined && normalizePathForCompare(wp) === target
+    }) ?? null
+  )
+}
+
+function matchLongestPrefixBoard(
+  boards: readonly BoardItem[],
+  candidatePaths: readonly string[],
+): BoardItem | null {
+  let best: BoardItem | null = null
+  let bestLen = -1
+  for (let i = 0; i < candidatePaths.length; i += 1) {
+    const rawCandidate = candidatePaths[i]
+    if (!rawCandidate) continue
+    const candNorm = normalizePathForCompare(rawCandidate)
+    for (let j = 0; j < boards.length; j += 1) {
+      const board = boards[j]
+      const wp = board ? optionalTrimmedString(board.workspace_path) : undefined
+      if (!board || !wp) continue
+      const boardNorm = normalizePathForCompare(wp)
+      if (!boardNorm || boardNorm === '/' || /^[a-z]:\/?$/.test(boardNorm)) {
+        continue
+      }
+      if (candNorm.startsWith(`${boardNorm}/`) && boardNorm.length > bestLen) {
+        best = board
+        bestLen = boardNorm.length
+      }
+    }
+  }
+  return best
+}
+
+function matchBoardByName(
+  boards: readonly BoardItem[],
+  rawName: string | null | undefined,
+): BoardItem | null {
+  const target = optionalTrimmedString(rawName)?.toLowerCase() ?? ''
+  if (!target) {
+    return null
+  }
+
+  const exactName = boards.find(b => b.name.trim().toLowerCase() === target)
+  if (exactName) {
+    return exactName
+  }
+
+  const repoMatch = boards.find(b => {
+    const repo = typeof b.repo === 'string' ? b.repo.trim().toLowerCase() : ''
+    if (!repo) return false
+    const suffix = repo.split('/').pop() ?? ''
+    return repo === target || suffix === target
+  })
+  if (repoMatch) {
+    return repoMatch
+  }
+
+  return (
+    boards.find(b => {
+      const wp = optionalTrimmedString(b.workspace_path)
       if (!wp) return false
-      const base = wp.split('/').pop() ?? ''
-      return base === target
-    })
-    if (pathMatch) {
-      return pathMatch.id
-    }
+      return pathLeaf(wp).toLowerCase() === target
+    }) ?? null
+  )
+}
 
-    const prefixMatch = boards.find(b => {
+function matchBoardByDisplayToken(
+  boards: readonly BoardItem[],
+  rawDisplay: string,
+): BoardItem | null {
+  const target = rawDisplay.trim().toLowerCase()
+  if (!target) {
+    return null
+  }
+
+  const tokens = target
+    .split(/\s+[·•—–-]\s+|:\s*|[/\\]/)
+    .map(tok => tok.trim())
+    .filter(tok => tok.length > 0)
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]
+    if (!tok) continue
+    const tokenMatch = matchBoardByName(boards, tok)
+    if (tokenMatch) {
+      return tokenMatch
+    }
+  }
+
+  return (
+    boards.find(b => {
       const bName = b.name.trim().toLowerCase()
       const repoSuffix =
         typeof b.repo === 'string' ? (b.repo.trim().toLowerCase().split('/').pop() ?? '') : ''
@@ -454,17 +1572,189 @@ export function selectActiveBoardId(
         (bName.length >= 2 &&
           (target.startsWith(`${bName} `) ||
             target.startsWith(`${bName}/`) ||
-            target.includes(`(${bName})`))) ||
+            target.startsWith(`${bName}:`) ||
+            target.startsWith(`${bName}-`) ||
+            target.includes(`(${bName})`) ||
+            target.includes(`[${bName}]`))) ||
         (repoSuffix.length >= 2 &&
-          (target.startsWith(`${repoSuffix} `) || target.includes(repoSuffix)))
+          (target.startsWith(`${repoSuffix} `) ||
+            target.startsWith(`${repoSuffix}/`) ||
+            target.startsWith(`${repoSuffix}:`) ||
+            target.startsWith(`${repoSuffix}-`) ||
+            target.includes(`(${repoSuffix})`) ||
+            target.includes(`[${repoSuffix}]`) ||
+            target.includes(repoSuffix)))
       )
-    })
-    if (prefixMatch) {
-      return prefixMatch.id
+    }) ?? null
+  )
+}
+
+/**
+ * Matches the focused repository/worktree context against available Kanban boards
+ * using exact path, ancestor prefix, `owner/repo` slug, repo/project name, and
+ * display-name token heuristics.
+ */
+export function matchActiveBoard(
+  boards: readonly BoardItem[],
+  ctx: BoardMatchContext,
+): BoardMatchResult {
+  if (boards.length === 0) {
+    return { boardId: null, matched: false }
+  }
+
+  const wsPath = optionalTrimmedString(ctx.workspacePath) ?? null
+  const canonicalRoot = optionalTrimmedString(ctx.canonicalRepoRoot) ?? null
+  const projectPath = optionalTrimmedString(ctx.projectPath) ?? null
+
+  if (wsPath && !isLinkedWorktreePath(wsPath)) {
+    const exactWs = matchExactWorkspacePath(boards, wsPath)
+    if (exactWs) {
+      return { boardId: exactWs.id, matched: true }
+    }
+  }
+  const exactCanonical = matchExactWorkspacePath(boards, canonicalRoot)
+  if (exactCanonical) {
+    return { boardId: exactCanonical.id, matched: true }
+  }
+  const exactProject = matchExactWorkspacePath(boards, projectPath)
+  if (exactProject) {
+    return { boardId: exactProject.id, matched: true }
+  }
+  if (wsPath) {
+    const exactLinked = matchExactWorkspacePath(boards, wsPath)
+    if (exactLinked) {
+      return { boardId: exactLinked.id, matched: true }
     }
   }
 
-  return boards[0]?.id ?? null
+  const candidatePaths = [wsPath, canonicalRoot, projectPath].filter(
+    (p): p is string => p !== null,
+  )
+  const prefixMatch = matchLongestPrefixBoard(boards, candidatePaths)
+  if (prefixMatch) {
+    return { boardId: prefixMatch.id, matched: true }
+  }
+
+  const slugLower = optionalTrimmedString(ctx.repoSlug)?.toLowerCase() ?? ''
+  if (slugLower) {
+    const slugMatch = boards.find(
+      b => typeof b.repo === 'string' && b.repo.trim().toLowerCase() === slugLower,
+    )
+    if (slugMatch) {
+      return { boardId: slugMatch.id, matched: true }
+    }
+  }
+
+  const rawNames = [
+    optionalTrimmedString(ctx.repoName) ?? '',
+    optionalTrimmedString(ctx.projectName) ?? '',
+    canonicalRoot ? pathLeaf(canonicalRoot) : '',
+    projectPath ? pathLeaf(projectPath) : '',
+  ]
+  const seenNames = new Set<string>()
+  for (let i = 0; i < rawNames.length; i += 1) {
+    const name = rawNames[i]
+    if (!name) continue
+    const key = name.toLowerCase()
+    if (seenNames.has(key)) continue
+    seenNames.add(key)
+    const nameMatch = matchBoardByName(boards, name)
+    if (nameMatch) {
+      return { boardId: nameMatch.id, matched: true }
+    }
+  }
+
+  const displayName = optionalTrimmedString(ctx.displayName)
+  if (displayName) {
+    const exactDisplay = matchBoardByName(boards, displayName)
+    if (exactDisplay) {
+      return { boardId: exactDisplay.id, matched: true }
+    }
+    const tokenDisplay = matchBoardByDisplayToken(boards, displayName)
+    if (tokenDisplay) {
+      return { boardId: tokenDisplay.id, matched: true }
+    }
+  }
+
+  return { boardId: boards[0]?.id ?? null, matched: false }
+}
+
+/**
+ * Resolves the active board ID by honoring an explicit request when valid, matching the
+ * focused Orca workspace/worktree context or display name, or falling back to the first board.
+ */
+export function selectActiveBoardId(
+  boards: readonly BoardItem[],
+  displayNameOrCtx: string | null | BoardMatchContext,
+  requestedBoardId?: string | null,
+): string | null {
+  const reqId = typeof requestedBoardId === 'string' ? requestedBoardId.trim() : ''
+  if (reqId && boards.some(b => b.id === reqId)) {
+    return reqId
+  }
+
+  const ctx: BoardMatchContext =
+    typeof displayNameOrCtx === 'string' || displayNameOrCtx === null
+      ? { displayName: displayNameOrCtx }
+      : displayNameOrCtx
+  return matchActiveBoard(boards, ctx).boardId
+}
+
+/**
+ * Returns true for empty or generic default branch names that should not be used to
+ * infer a repository board from task branch metadata.
+ */
+export function isGenericBranch(branch: string | null | undefined): boolean {
+  const clean = optionalTrimmedString(branch)?.toLowerCase() ?? ''
+  return !clean || GENERIC_BRANCH_NAMES.has(clean)
+}
+
+/**
+ * Infers a board ID from tasks sharing a non-generic active branch name, preferring
+ * non-done tasks and the most recently updated matching task when multiple boards match.
+ */
+export function selectBoardIdByBranch(
+  boards: readonly BoardItem[],
+  tasks: readonly TaskItem[],
+  branch: string | null | undefined,
+): string | null {
+  if (isGenericBranch(branch)) {
+    return null
+  }
+  const targetBranch = optionalTrimmedString(branch)?.toLowerCase() ?? ''
+  const boardIds = new Set(boards.map(b => b.id))
+  const matches = tasks.filter(t => {
+    const tb = optionalTrimmedString(t.branch)?.toLowerCase() ?? ''
+    return tb === targetBranch && boardIds.has(t.board_id)
+  })
+  if (matches.length === 0) {
+    return null
+  }
+
+  const activeMatches = matches.filter(t => {
+    const st = typeof t.status === 'string' ? t.status.trim().toLowerCase() : ''
+    return st !== 'done' && st !== 'completed' && st !== 'cancelled'
+  })
+  const pool = activeMatches.length > 0 ? activeMatches : matches
+  const uniqueBoardIds = new Set(pool.map(t => t.board_id))
+  if (uniqueBoardIds.size === 1) {
+    return pool[0]?.board_id ?? null
+  }
+
+  let bestTask: TaskItem | null = null
+  let bestTs = -1
+  for (let i = 0; i < pool.length; i += 1) {
+    const task = pool[i]
+    if (!task) continue
+    const rawTs = optionalTrimmedString(task.updated_at) ?? optionalTrimmedString(task.created_at)
+    const parsed = rawTs ? Date.parse(rawTs) : NaN
+    const ts = Number.isFinite(parsed) ? parsed : 0
+    if (ts > bestTs) {
+      bestTs = ts
+      bestTask = task
+    }
+  }
+  return bestTask?.board_id ?? null
 }
 
 /**
@@ -511,54 +1801,265 @@ export function filterActiveTasks(
   })
 }
 
-async function readWorkspaceContext(orca: OrcaWorkerApi): Promise<{
-  workspaceId: string | null
-  branch: string | null
-  displayName: string | null
-  terminalIds: string[]
-}> {
-  if (!orca.host.has('workspace.readContext')) {
-    return { workspaceId: null, branch: null, displayName: null, terminalIds: [] }
+async function callHostOptional(orca: OrcaWorkerApi, method: string): Promise<unknown> {
+  if (!orca.host.has(method)) {
+    return null
   }
+  const callFn = orca.host.call as unknown as (
+    m: string,
+    params?: Record<string, unknown>,
+  ) => Promise<unknown>
   try {
-    const ctx = await orca.host.call('workspace.readContext', {})
-    if (!ctx) {
-      return { workspaceId: null, branch: null, displayName: null, terminalIds: [] }
-    }
-    return {
-      workspaceId:
-        typeof ctx.workspaceId === 'string' && ctx.workspaceId.trim() ? ctx.workspaceId.trim() : null,
-      branch: typeof ctx.branch === 'string' && ctx.branch.trim() ? ctx.branch.trim() : null,
-      displayName:
-        typeof ctx.displayName === 'string' && ctx.displayName.trim() ? ctx.displayName.trim() : null,
-      terminalIds: Array.isArray(ctx.terminals) ? ctx.terminals.map(t => t.id) : [],
-    }
+    return await callFn(method, {})
   } catch (err) {
-    orca.log(`workspace.readContext failed: ${String(err)}`)
-    return { workspaceId: null, branch: null, displayName: null, terminalIds: [] }
+    const msg = err instanceof Error ? err.message : String(err)
+    if (/invalid_params/i.test(msg)) {
+      try {
+        return await callFn(method)
+      } catch {
+        return null
+      }
+    }
+    return null
   }
 }
 
-/**
- * Fetches `/api/v1/health`, `/api/v1/boards`, `/api/v1/tasks`, `/api/v1/handoffs`,
- * and `/api/v1/activities` concurrently from `aa-server`, resolving active board context
- * and applying `done_retention_secs` filtering.
- */
-export async function fetchPanelSnapshot(
+async function fetchHostLists(
   orca: OrcaWorkerApi,
-  baseUrl: string,
-  requestedBoardId?: string | null,
-): Promise<PanelSnapshot> {
-  const [health, edgeRunning, wsCtx, boardsRaw] = await Promise.all([
-    checkServerHealth(baseUrl),
-    isEdgeRunning(),
-    readWorkspaceContext(orca),
-    requestServerJson<unknown>(`${baseUrl}/api/v1/boards`, {
-      timeoutMs: SNAPSHOT_TIMEOUT_MS,
-    }).catch(() => null),
+  allowCached: boolean,
+): Promise<{
+  workspaces: NormalizedOrcaWorkspace[]
+  projects: NormalizedOrcaProject[]
+}> {
+  const now = Date.now()
+  if (allowCached && cachedHostLists && now - cachedHostLists.fetchedAtMs < HOST_LIST_CACHE_TTL_MS) {
+    return {
+      workspaces: cachedHostLists.workspaces,
+      projects: cachedHostLists.projects,
+    }
+  }
+  const [wsRaw, projRaw] = await Promise.all([
+    callHostOptional(orca, 'workspace.list'),
+    callHostOptional(orca, 'project.list'),
   ])
+  const workspaces = normalizeWorkspaceList(wsRaw)
+  const projects = normalizeProjectList(projRaw)
+  cachedHostLists = { fetchedAtMs: now, workspaces, projects }
+  return { workspaces, projects }
+}
 
+function emptyWorkspaceContext(): WorkspaceContext {
+  return {
+    workspaceId: null,
+    projectId: null,
+    workspacePath: null,
+    projectPath: null,
+    canonicalRepoRoot: null,
+    repoSlug: null,
+    repoName: null,
+    projectName: null,
+    branch: null,
+    displayName: null,
+    workspaceKey: null,
+    terminalIds: [],
+  }
+}
+
+function computeWorkspaceKey(fields: {
+  workspaceId: string | null
+  workspacePath: string | null
+  canonicalRepoRoot: string | null
+  displayName: string | null
+  branch: string | null
+}): string | null {
+  if (fields.workspaceId) {
+    return `id:${fields.workspaceId}`
+  }
+  if (fields.workspacePath) {
+    return `path:${normalizePathForCompare(fields.workspacePath)}`
+  }
+  if (fields.canonicalRepoRoot) {
+    return `repo:${normalizePathForCompare(fields.canonicalRepoRoot)}|${(fields.branch ?? '').toLowerCase()}`
+  }
+  if (fields.displayName || fields.branch) {
+    return `ctx:${(fields.displayName ?? '').toLowerCase()}|${(fields.branch ?? '').toLowerCase()}`
+  }
+  return null
+}
+
+async function readWorkspaceContext(
+  orca: OrcaWorkerApi,
+  options: { allowCachedLists?: boolean } = {},
+): Promise<WorkspaceContext> {
+  let rawCtx: Record<string, unknown> | null = null
+  if (orca.host.has('workspace.readContext')) {
+    try {
+      const ctx = await orca.host.call('workspace.readContext', {})
+      if (ctx && typeof ctx === 'object') {
+        rawCtx = ctx as unknown as Record<string, unknown>
+      }
+    } catch (err) {
+      orca.log(`workspace.readContext failed: ${String(err)}`)
+    }
+  }
+
+  const baseWorkspaceId = rawCtx ? pickFirstString(rawCtx, ['id', 'workspaceId']) : null
+  const baseProjectId = rawCtx ? pickFirstString(rawCtx, ['projectId', 'repoId']) : null
+  const baseWorkspacePath = rawCtx
+    ? pickFirstString(rawCtx, ['path', 'worktreePath', 'workspacePath', 'cwd', 'rootPath'])
+    : null
+  const baseRepoPath = rawCtx ? pickFirstString(rawCtx, ['repoPath']) : null
+  const baseProjectPath = rawCtx ? pickFirstString(rawCtx, ['projectPath']) : null
+  const baseRepoName = rawCtx ? pickFirstString(rawCtx, ['repoName']) : null
+  const baseProjectName = rawCtx ? pickFirstString(rawCtx, ['projectName']) : null
+  const baseBranch = rawCtx ? pickFirstString(rawCtx, ['branch']) : null
+  const baseDisplayName = rawCtx ? pickFirstString(rawCtx, ['displayName', 'name']) : null
+  const baseTerminalIds = rawCtx ? extractTerminalIds(rawCtx) : []
+
+  const { workspaces, projects } = await fetchHostLists(orca, options.allowCachedLists === true)
+  const matchedWs = matchWorkspaceEntry(
+    workspaces,
+    {
+      workspaceId: baseWorkspaceId,
+      workspacePath: baseWorkspacePath,
+      displayName: baseDisplayName,
+      branch: baseBranch,
+      terminalIds: baseTerminalIds,
+    },
+    { workspaceId: lastHookWorkspaceId, terminalId: lastHookTerminalId },
+  )
+
+  const workspaceId = baseWorkspaceId ?? matchedWs?.id ?? null
+  const projectId = baseProjectId ?? matchedWs?.projectId ?? null
+  const workspacePath = baseWorkspacePath ?? matchedWs?.path ?? null
+  const directRepoPath = baseRepoPath ?? matchedWs?.repoPath ?? null
+  const directProjectPath = baseProjectPath ?? matchedWs?.projectPath ?? null
+  const branch = baseBranch ?? matchedWs?.branch ?? null
+  const displayName = baseDisplayName ?? matchedWs?.displayName ?? null
+  const terminalIds = baseTerminalIds.length > 0 ? baseTerminalIds : (matchedWs?.terminalIds ?? [])
+
+  const candidatePaths = [workspacePath, directRepoPath, directProjectPath].filter(
+    (p): p is string => p !== null,
+  )
+  const matchedProject = findMatchingProject(projects, projectId, candidatePaths)
+
+  const projectPath = directProjectPath ?? directRepoPath ?? matchedProject?.path ?? null
+  const gitIdentity = resolveGitRepoIdentity(workspacePath ?? projectPath)
+  const canonicalRepoRoot = gitIdentity?.canonicalRepoRoot ?? directRepoPath ?? null
+
+  const rawRepoSlug =
+    gitIdentity?.repoSlug ??
+    (matchedProject?.repo && matchedProject.repo.includes('/') ? matchedProject.repo : null) ??
+    (matchedWs?.repoName && matchedWs.repoName.includes('/') ? matchedWs.repoName : null)
+  const parsedProjRepoLeaf = matchedProject?.repo ? pathLeaf(matchedProject.repo) : null
+  const projectName = baseProjectName ?? matchedWs?.projectName ?? matchedProject?.name ?? null
+  const repoName =
+    gitIdentity?.repoName ??
+    baseRepoName ??
+    (matchedWs?.repoName ? pathLeaf(matchedWs.repoName) : null) ??
+    parsedProjRepoLeaf ??
+    projectName ??
+    null
+
+  const workspaceKey = computeWorkspaceKey({
+    workspaceId,
+    workspacePath,
+    canonicalRepoRoot,
+    displayName,
+    branch,
+  })
+
+  const resolved: WorkspaceContext =
+    workspaceId ||
+    workspacePath ||
+    projectPath ||
+    canonicalRepoRoot ||
+    repoSlugOrNull(rawRepoSlug) ||
+    repoName ||
+    displayName ||
+    branch
+      ? {
+          workspaceId,
+          projectId: projectId ?? matchedProject?.id ?? null,
+          workspacePath,
+          projectPath,
+          canonicalRepoRoot,
+          repoSlug: rawRepoSlug,
+          repoName,
+          projectName,
+          branch,
+          displayName,
+          workspaceKey,
+          terminalIds,
+        }
+      : emptyWorkspaceContext()
+
+  lastResolvedWorkspaceCtx = resolved
+  return resolved
+}
+
+function repoSlugOrNull(value: string | null): string | null {
+  return value && value.trim().length > 0 ? value.trim() : null
+}
+
+function resolveHookWorkspaceFields(
+  hookWorkspaceId: string | null,
+  hookTerminalId: string | null,
+): { workspaceRoot: string | null; gitBranch: string | null } {
+  const cleanWsId = optionalTrimmedString(hookWorkspaceId) ?? null
+  const cleanTermId = optionalTrimmedString(hookTerminalId) ?? null
+
+  if (cachedHostLists && Date.now() - cachedHostLists.fetchedAtMs < HOST_LIST_CACHE_TTL_MS) {
+    let matched: NormalizedOrcaWorkspace | null = null
+    if (cleanWsId) {
+      matched = cachedHostLists.workspaces.find(w => w.id === cleanWsId) ?? null
+    }
+    if (!matched && cleanTermId) {
+      matched = cachedHostLists.workspaces.find(w => w.terminalIds.includes(cleanTermId)) ?? null
+    }
+    if (matched) {
+      const targetPath = matched.path ?? matched.repoPath ?? matched.projectPath ?? null
+      const gitId = resolveGitRepoIdentity(targetPath)
+      return {
+        workspaceRoot: gitId?.canonicalRepoRoot ?? targetPath,
+        gitBranch: matched.branch ?? null,
+      }
+    }
+  }
+
+  if (lastResolvedWorkspaceCtx) {
+    const wsOk = !cleanWsId || lastResolvedWorkspaceCtx.workspaceId === cleanWsId
+    const termOk = !cleanTermId || lastResolvedWorkspaceCtx.terminalIds.includes(cleanTermId)
+    if (wsOk && termOk) {
+      return {
+        workspaceRoot:
+          lastResolvedWorkspaceCtx.canonicalRepoRoot ??
+          lastResolvedWorkspaceCtx.workspacePath ??
+          lastResolvedWorkspaceCtx.projectPath ??
+          null,
+        gitBranch: lastResolvedWorkspaceCtx.branch ?? null,
+      }
+    }
+  }
+
+  return { workspaceRoot: null, gitBranch: null }
+}
+
+async function buildPanelSnapshot(params: {
+  baseUrl: string
+  health: ServerHealth
+  edgeRunning: boolean
+  wsCtx: WorkspaceContext
+  boards: BoardItem[]
+  pinnedBoardId: string | null
+  autoMatch: BoardMatchResult
+  seq: number
+}): Promise<PanelSnapshot> {
+  const { baseUrl, health, edgeRunning, wsCtx, boards, pinnedBoardId, autoMatch, seq } = params
   const fetchedAtMs = Date.now()
+  const displayWorkspacePath = wsCtx.canonicalRepoRoot ?? wsCtx.workspacePath ?? wsCtx.projectPath
+  const displayRepoName = wsCtx.repoName ?? wsCtx.projectName
+
   if (!health.running) {
     return {
       url: baseUrl,
@@ -569,6 +2070,13 @@ export async function fetchPanelSnapshot(
       error: health.error,
       branch: wsCtx.branch,
       displayName: wsCtx.displayName,
+      workspacePath: displayWorkspacePath,
+      repoName: displayRepoName,
+      repoSlug: wsCtx.repoSlug,
+      workspaceKey: wsCtx.workspaceKey,
+      boardPinned: false,
+      autoMatchedBoardId: null,
+      seq,
       done_retention_secs: DEFAULT_DONE_RETENTION_SECS,
       boards: [],
       activeBoardId: null,
@@ -579,11 +2087,13 @@ export async function fetchPanelSnapshot(
     }
   }
 
-  const boards = extractArrayField<BoardItem>(boardsRaw, 'boards')
-  const activeBoardId = selectActiveBoardId(boards, wsCtx.displayName, requestedBoardId)
-  const tasksUrl = activeBoardId
-    ? `${baseUrl}/api/v1/tasks?board_id=${encodeURIComponent(activeBoardId)}`
-    : `${baseUrl}/api/v1/tasks`
+  const shouldTryBranchFallback =
+    !pinnedBoardId && !autoMatch.matched && !isGenericBranch(wsCtx.branch)
+  let activeBoardId = pinnedBoardId ?? autoMatch.boardId
+  const tasksUrl =
+    shouldTryBranchFallback || !activeBoardId
+      ? `${baseUrl}/api/v1/tasks`
+      : `${baseUrl}/api/v1/tasks?board_id=${encodeURIComponent(activeBoardId)}`
 
   const [tasksRaw, handoffsRaw, activitiesRaw] = await Promise.all([
     requestServerJson<unknown>(tasksUrl, {
@@ -607,6 +2117,15 @@ export async function fetchPanelSnapshot(
       : DEFAULT_DONE_RETENTION_SECS
 
   const rawTasks = extractArrayField<TaskItem>(tasksRaw, 'tasks')
+  let branchBoardId: string | null = null
+  if (shouldTryBranchFallback) {
+    branchBoardId = selectBoardIdByBranch(boards, rawTasks, wsCtx.branch)
+    if (branchBoardId) {
+      activeBoardId = branchBoardId
+    }
+  }
+
+  const autoMatchedBoardId = autoMatch.matched ? autoMatch.boardId : branchBoardId
   const boardScopedTasks = activeBoardId
     ? rawTasks.filter(t => !t.board_id || t.board_id === activeBoardId)
     : rawTasks
@@ -623,6 +2142,13 @@ export async function fetchPanelSnapshot(
     error: null,
     branch: wsCtx.branch,
     displayName: wsCtx.displayName,
+    workspacePath: displayWorkspacePath,
+    repoName: displayRepoName,
+    repoSlug: wsCtx.repoSlug,
+    workspaceKey: wsCtx.workspaceKey,
+    boardPinned: pinnedBoardId !== null,
+    autoMatchedBoardId,
+    seq,
     done_retention_secs: doneRetentionSecs,
     boards,
     activeBoardId,
@@ -631,6 +2157,42 @@ export async function fetchPanelSnapshot(
     activities,
     fetchedAtMs,
   }
+}
+
+/**
+ * Fetches `/api/v1/health`, `/api/v1/boards`, `/api/v1/tasks`, `/api/v1/handoffs`,
+ * and `/api/v1/activities` concurrently from `aia serve`, resolving active board context
+ * from repo/worktree metadata and applying `done_retention_secs` filtering.
+ */
+export async function fetchPanelSnapshot(
+  orca: OrcaWorkerApi,
+  baseUrl: string,
+  requestedBoardId?: string | null,
+): Promise<PanelSnapshot> {
+  const [health, edgeRunning, wsCtx, boardsRaw] = await Promise.all([
+    checkServerHealth(baseUrl),
+    isEdgeRunning(),
+    readWorkspaceContext(orca),
+    requestServerJson<unknown>(`${baseUrl}/api/v1/boards`, {
+      timeoutMs: SNAPSHOT_TIMEOUT_MS,
+    }).catch(() => null),
+  ])
+
+  const boards = extractArrayField<BoardItem>(boardsRaw, 'boards')
+  const autoMatch = matchActiveBoard(boards, wsCtx)
+  const reqId = optionalTrimmedString(requestedBoardId) ?? null
+  const pinnedBoardId = reqId && boards.some(b => b.id === reqId) ? reqId : null
+
+  return buildPanelSnapshot({
+    baseUrl,
+    health,
+    edgeRunning,
+    wsCtx,
+    boards,
+    pinnedBoardId,
+    autoMatch,
+    seq: snapshotSeq,
+  })
 }
 
 /**
@@ -660,12 +2222,26 @@ function spawnDetached(bin: string, args: string[], orca: OrcaWorkerApi): void {
   child.unref()
 }
 
+function quoteShellArg(arg: string): string {
+  if (/^[a-zA-Z0-9_./:-]+$/.test(arg)) {
+    return arg
+  }
+  if (process.platform === 'win32') {
+    return `"${arg.replace(/"/g, '\\"')}"`
+  }
+  return `'${arg.replace(/'/g, `'\\''`)}'`
+}
+
 async function startAssistantServices(
   orca: OrcaWorkerApi,
   baseUrl: string,
 ): Promise<ServiceStartResult> {
-  const initialHealth = await checkServerHealth(baseUrl)
-  const initialEdge = await isEdgeRunning()
+  const [initialHealth, initialEdgeProbe] = await Promise.all([
+    checkServerHealth(baseUrl),
+    probeEdgeStatus(),
+  ])
+  const initialEdge = initialEdgeProbe.running
+  const edgeAlreadyBound = initialEdgeProbe.listening
 
   if (initialHealth.running && initialEdge) {
     return {
@@ -675,14 +2251,29 @@ async function startAssistantServices(
       ea_enabled: initialHealth.ea_enabled,
       tpm_enabled: initialHealth.tpm_enabled,
       method: 'existing',
-      message: `Agentic Assistant server (${baseUrl}) and aa edge are already running`,
+      message: `Agentic Assistant server (${baseUrl}) and aia edge are already running`,
     }
   }
 
+  if (initialHealth.running && !initialEdge && edgeAlreadyBound) {
+    return {
+      started: false,
+      running: true,
+      edgeRunning: false,
+      ea_enabled: initialHealth.ea_enabled,
+      tpm_enabled: initialHealth.tpm_enabled,
+      method: 'existing',
+      message: `aia edge is already listening but rejected authentication (${initialEdgeProbe.authError ?? 'unauthorized'})`,
+    }
+  }
+
+  const cliBin = resolveCliBin()
   let method = 'existing'
   let serverStarted = false
+  let edgeStarted = false
 
   if (!initialHealth.running) {
+    const serveArgs = edgeAlreadyBound ? ['serve', '--no-edge'] : ['serve']
     method = 'spawn'
     try {
       if (orca.host.has('workspace.readContext') && orca.host.has('terminal.create')) {
@@ -691,7 +2282,7 @@ async function startAssistantServices(
           await orca.host.call('terminal.create', {
             workspaceId: ctx.workspaceId,
             title: 'Agentic Assistant Server',
-            command: 'aa-server',
+            command: [cliBin, ...serveArgs].map(quoteShellArg).join(' '),
           })
           method = 'terminal'
         }
@@ -701,13 +2292,13 @@ async function startAssistantServices(
     }
 
     if (method === 'spawn') {
-      spawnDetached('aa-server', [], orca)
+      spawnDetached(cliBin, serveArgs, orca)
     }
     serverStarted = true
-  }
-
-  if (!initialEdge) {
-    spawnDetached('aa', ['edge'], orca)
+  } else if (!edgeAlreadyBound) {
+    method = 'spawn'
+    spawnDetached(cliBin, ['edge'], orca)
+    edgeStarted = true
   }
 
   let latestHealth = initialHealth
@@ -718,6 +2309,11 @@ async function startAssistantServices(
     latestHealth = await checkServerHealth(baseUrl)
     latestEdge = await isEdgeRunning()
     if (latestHealth.running && latestEdge) {
+      const launchDesc = serverStarted
+        ? `aia serve at ${baseUrl} + Edge WSS`
+        : edgeStarted
+          ? `aia edge WSS (server at ${baseUrl})`
+          : `Agentic Assistant at ${baseUrl}`
       return {
         started: true,
         running: true,
@@ -725,11 +2321,12 @@ async function startAssistantServices(
         ea_enabled: latestHealth.ea_enabled,
         tpm_enabled: latestHealth.tpm_enabled,
         method,
-        message: `Agentic Assistant running (${method}) at ${baseUrl} + aa edge UDS`,
+        message: `Agentic Assistant running (${method}) via ${launchDesc}`,
       }
     }
   }
 
+  const launchedTarget = serverStarted ? 'aia serve' : 'aia edge'
   return {
     started: true,
     running: latestHealth.running,
@@ -737,7 +2334,7 @@ async function startAssistantServices(
     ea_enabled: latestHealth.ea_enabled,
     tpm_enabled: latestHealth.tpm_enabled,
     method,
-    message: `Launched aa-server (${latestHealth.running ? 'up' : 'waiting'}) and aa edge (${latestEdge ? 'up' : 'waiting'})`,
+    message: `Launched ${launchedTarget} (${latestHealth.running ? 'server up' : 'server waiting'}, Edge WSS ${latestEdge ? 'up' : 'waiting'})`,
   }
 }
 
@@ -766,7 +2363,7 @@ async function applyStatusBarState(
         text = 'AA: paused'
         tone = 'neutral'
       }
-      tooltip = `Agentic Assistant (${baseUrl}) · Edge UDS: ${edgeRunning ? 'connected' : 'offline'}`
+      tooltip = `Agentic Assistant (${baseUrl}) · Edge WSS: ${edgeRunning ? 'connected' : 'offline'}`
     }
 
     try {
@@ -801,34 +2398,92 @@ async function updateStatusBar(orca: OrcaWorkerApi, baseUrl: string): Promise<{
   return { health, edgeRunning }
 }
 
+type BroadcastSnapshotOptions = {
+  explicitBoardId?: string | null
+  followWorkspace?: boolean
+}
+
 async function broadcastSnapshot(
   orca: OrcaWorkerApi,
   baseUrl: string,
-  requestedBoardId?: string | null,
+  options: BroadcastSnapshotOptions = {},
 ): Promise<PanelSnapshot> {
-  const effectiveRequestedBoardId = requestedBoardId ?? rememberedBoardId
-  const snap = await fetchPanelSnapshot(orca, baseUrl, effectiveRequestedBoardId)
-  if (snap.displayName !== lastWorkspaceDisplayName) {
-    const workspaceChanged = lastWorkspaceDisplayName !== null
-    lastWorkspaceDisplayName = snap.displayName
-    if (workspaceChanged && requestedBoardId === undefined) {
-      rememberedBoardId = null
-      snap.activeBoardId = selectActiveBoardId(snap.boards, snap.displayName, null)
+  const seq = ++snapshotSeq
+  const [health, edgeRunning, wsCtx, boardsRaw] = await Promise.all([
+    checkServerHealth(baseUrl),
+    isEdgeRunning(),
+    readWorkspaceContext(orca),
+    requestServerJson<unknown>(`${baseUrl}/api/v1/boards`, {
+      timeoutMs: SNAPSHOT_TIMEOUT_MS,
+    }).catch(() => null),
+  ])
+
+  const boards = extractArrayField<BoardItem>(boardsRaw, 'boards')
+  const explicitId = optionalTrimmedString(options.explicitBoardId) ?? null
+  const workspaceChanged =
+    wsCtx.workspaceKey !== null &&
+    lastWorkspaceKey !== null &&
+    wsCtx.workspaceKey !== lastWorkspaceKey
+
+  if (
+    options.followWorkspace ||
+    (!explicitId &&
+      (workspaceChanged ||
+        (manualBoardId !== null &&
+          wsCtx.workspaceKey !== null &&
+          manualBoardWorkspaceKey !== wsCtx.workspaceKey)))
+  ) {
+    manualBoardId = null
+    manualBoardWorkspaceKey = null
+  }
+
+  const autoMatch = matchActiveBoard(boards, wsCtx)
+  if (explicitId && boards.some(b => b.id === explicitId)) {
+    if (autoMatch.matched && explicitId === autoMatch.boardId) {
+      manualBoardId = null
+      manualBoardWorkspaceKey = null
+    } else {
+      manualBoardId = explicitId
+      manualBoardWorkspaceKey = wsCtx.workspaceKey
     }
   }
-  lastAutoBoardId = snap.activeBoardId
-  await applyStatusBarState(
-    orca,
+
+  if (wsCtx.workspaceKey !== null) {
+    lastWorkspaceKey = wsCtx.workspaceKey
+  }
+
+  if (manualBoardId !== null && !boards.some(b => b.id === manualBoardId)) {
+    manualBoardId = null
+    manualBoardWorkspaceKey = null
+  }
+
+  const effectivePinnedId = manualBoardId
+  const snap = await buildPanelSnapshot({
     baseUrl,
-    {
-      running: snap.running,
-      ea_enabled: snap.ea_enabled,
-      tpm_enabled: snap.tpm_enabled,
-      error: snap.error,
-    },
-    snap.edgeRunning,
-  )
-  orca.panels.post('snapshot.updated', snap as unknown as JsonValue)
+    health,
+    edgeRunning,
+    wsCtx,
+    boards,
+    pinnedBoardId: effectivePinnedId,
+    autoMatch,
+    seq,
+  })
+
+  if (seq === snapshotSeq) {
+    lastAutoBoardId = snap.activeBoardId
+    await applyStatusBarState(
+      orca,
+      baseUrl,
+      {
+        running: snap.running,
+        ea_enabled: snap.ea_enabled,
+        tpm_enabled: snap.tpm_enabled,
+        error: snap.error,
+      },
+      snap.edgeRunning,
+    )
+    orca.panels.post('snapshot.updated', snap as unknown as JsonValue)
+  }
   return snap
 }
 
@@ -875,7 +2530,7 @@ async function toggleMode(
       ok: false,
       ea_enabled: false,
       tpm_enabled: false,
-      message: `Cannot toggle ${mode.toUpperCase()}: aa-server is offline at ${baseUrl}`,
+      message: `Cannot toggle ${mode.toUpperCase()}: aia serve is offline at ${baseUrl}`,
     }
   }
 
@@ -889,14 +2544,14 @@ async function toggleMode(
     timeoutMs: MUTATION_TIMEOUT_MS,
   })
 
-  // Keep edge daemon cache synchronized when UDS is active.
+  // Keep edge daemon cache synchronized when WSS edge is active.
   try {
-    await requestEdgeUds('POST', '/v1/modes', body, 800)
+    await requestEdgeWs('modes.update', body, 800)
   } catch {
     // Non-fatal if edge daemon is offline while HTTP bridge accepted the update.
   }
 
-  const snap = await broadcastSnapshot(orca, baseUrl, rememberedBoardId)
+  const snap = await broadcastSnapshot(orca, baseUrl)
   const label = `${mode.toUpperCase()} ${mode === 'ea' ? (snap.ea_enabled ? 'ON' : 'OFF') : snap.tpm_enabled ? 'ON' : 'OFF'}`
   return {
     ok: true,
@@ -962,8 +2617,8 @@ async function createContextHandoff(
 
   let message: string
   try {
-    await requestEdgeUds('POST', '/v1/handoffs', payload, 1_500)
-    message = `Created handoff via aa edge: ${payload.title}`
+    await requestEdgeWs('handoffs', payload, 1_500)
+    message = `Created handoff via aia edge: ${payload.title}`
   } catch (edgeErr) {
     try {
       await requestServerJson(`${baseUrl}/api/v1/handoffs`, {
@@ -980,7 +2635,7 @@ async function createContextHandoff(
   }
 
   if (workerActive) {
-    void broadcastSnapshot(orca, baseUrl, rememberedBoardId).catch(() => {})
+    void broadcastSnapshot(orca, baseUrl).catch(() => {})
   }
   return { ok: true, message }
 }
@@ -1019,20 +2674,34 @@ function logHookErrorRateLimited(orca: OrcaWorkerApi, eventName: string, err: un
   if (now - lastHookErrorLogAt >= 30_000) {
     lastHookErrorLogAt = now
     orca.log(
-      `aa edge ${eventName} hook failed: ${err instanceof Error ? err.message : String(err)}`,
+      `aia edge ${eventName} hook failed: ${err instanceof Error ? err.message : String(err)}`,
     )
   }
 }
 
 /**
  * Activates the Agentic Assistant Orca worker: registers panel RPC handlers, commands,
- * Orca agent hooks forwarding `ORCA_PANE_KEY` over UDS, status bar updates, and auto-start.
+ * Orca agent hooks forwarding `ORCA_PANE_KEY` over authenticated WSS, status bar updates, and auto-start.
  */
 export default function activate(orca: OrcaWorkerApi): void {
   workerActive = true
-  rememberedBoardId = null
+  manualBoardId = null
+  manualBoardWorkspaceKey = null
   lastAutoBoardId = null
-  lastWorkspaceDisplayName = null
+  lastWorkspaceKey = null
+  lastResolvedWorkspaceCtx = null
+  lastHookWorkspaceId = null
+  lastHookTerminalId = null
+  snapshotSeq = 0
+  cachedHostLists = null
+  if (workspaceEventDisposable) {
+    try {
+      workspaceEventDisposable.dispose()
+    } catch {
+      // Ignore dispose errors during reactivation.
+    }
+    workspaceEventDisposable = null
+  }
 
   const getSettings = async (): Promise<{ url: string; autoStart: boolean }> => {
     try {
@@ -1068,17 +2737,18 @@ export default function activate(orca: OrcaWorkerApi): void {
     const url = await getBaseUrl()
     const obj = asInputObject(input)
     const explicitBoardId = optionalTrimmedString(obj.boardId)
-    if (explicitBoardId) {
-      rememberedBoardId = explicitBoardId
-    }
-    const snap = await broadcastSnapshot(orca, url, explicitBoardId ?? rememberedBoardId)
+    const followWorkspace = obj.followWorkspace === true
+    const snap = await broadcastSnapshot(orca, url, {
+      explicitBoardId,
+      followWorkspace,
+    })
     return snap
   })
 
   orca.panels.handle('startServer', async () => {
     const url = await getBaseUrl()
     const result = await startAssistantServices(orca, url)
-    await broadcastSnapshot(orca, url, rememberedBoardId)
+    await broadcastSnapshot(orca, url)
     return { url, ...result }
   })
 
@@ -1112,10 +2782,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       },
       timeoutMs: MUTATION_TIMEOUT_MS,
     })
-    if (resData?.board?.id) {
-      rememberedBoardId = resData.board.id
-    }
-    const snapshot = await broadcastSnapshot(orca, url, rememberedBoardId)
+    const snapshot = await broadcastSnapshot(orca, url, {
+      explicitBoardId: resData?.board?.id ?? null,
+    })
     return { ok: true, board: resData?.board ?? null, snapshot }
   })
 
@@ -1123,8 +2792,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const url = await getBaseUrl()
     const obj = asInputObject(input)
     const title = requireNonEmptyString(obj.title, 'title')
-    const boardId =
-      optionalTrimmedString(obj.board_id) ?? rememberedBoardId ?? lastAutoBoardId ?? undefined
+    const explicitTaskBoardId = optionalTrimmedString(obj.board_id)
+    const boardId = explicitTaskBoardId ?? manualBoardId ?? lastAutoBoardId ?? undefined
     const description = typeof obj.description === 'string' ? obj.description : undefined
     const plan = typeof obj.plan === 'string' ? obj.plan : undefined
     const status = optionalTrimmedString(obj.status)
@@ -1148,7 +2817,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       },
       timeoutMs: MUTATION_TIMEOUT_MS,
     })
-    const snapshot = await broadcastSnapshot(orca, url, boardId ?? rememberedBoardId)
+    const snapshot = await broadcastSnapshot(
+      orca,
+      url,
+      explicitTaskBoardId ? { explicitBoardId: explicitTaskBoardId } : {},
+    )
     return { ok: true, task: resData?.task ?? null, snapshot }
   })
 
@@ -1183,7 +2856,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         timeoutMs: MUTATION_TIMEOUT_MS,
       },
     )
-    const snapshot = await broadcastSnapshot(orca, url, rememberedBoardId)
+    const snapshot = await broadcastSnapshot(orca, url)
     return { ok: true, task: resData?.task ?? null, snapshot }
   })
 
@@ -1195,7 +2868,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       method: 'DELETE',
       timeoutMs: MUTATION_TIMEOUT_MS,
     })
-    const snapshot = await broadcastSnapshot(orca, url, rememberedBoardId)
+    const snapshot = await broadcastSnapshot(orca, url)
     return { ok: true, id, snapshot }
   })
 
@@ -1233,8 +2906,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('importTodoPlan', async input => {
     const url = await getBaseUrl()
     const obj = asInputObject(input)
-    const boardId = requireNonEmptyString(obj.board_id ?? rememberedBoardId, 'board_id')
-    rememberedBoardId = boardId
+    const explicitImportBoardId = optionalTrimmedString(obj.board_id)
+    const boardId = requireNonEmptyString(
+      explicitImportBoardId ?? manualBoardId ?? lastAutoBoardId,
+      'board_id',
+    )
     const resData = await requestServerJson<Record<string, unknown>>(
       `${url}/api/v1/boards/${encodeURIComponent(boardId)}/import-todo-plan`,
       {
@@ -1243,7 +2919,11 @@ export default function activate(orca: OrcaWorkerApi): void {
         timeoutMs: MUTATION_TIMEOUT_MS,
       },
     )
-    const snapshot = await broadcastSnapshot(orca, url, boardId)
+    const snapshot = await broadcastSnapshot(
+      orca,
+      url,
+      explicitImportBoardId ? { explicitBoardId: boardId } : {},
+    )
     return { ok: true, ...resData, snapshot }
   })
 
@@ -1264,14 +2944,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         timeoutMs: MUTATION_TIMEOUT_MS,
       },
     )
-    const snapshot = await broadcastSnapshot(orca, url, rememberedBoardId)
+    const snapshot = await broadcastSnapshot(orca, url)
     return { ok: true, handoff: resData?.handoff ?? null, snapshot }
   })
 
   orca.commands.register('agentic-assistant.start-server', async () => {
     const url = await getBaseUrl()
     const result = await startAssistantServices(orca, url)
-    await broadcastSnapshot(orca, url, rememberedBoardId)
+    await broadcastSnapshot(orca, url)
     orca.log(result.message)
     return result.message
   })
@@ -1280,9 +2960,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     const url = await getBaseUrl()
     const { health, edgeRunning } = await updateStatusBar(orca, url)
     if (!health.running) {
-      return `Agentic Assistant is offline at ${url} (${health.error ?? 'unreachable'}) | aa edge: ${edgeRunning ? 'up' : 'down'}`
+      return `Agentic Assistant is offline at ${url} (${health.error ?? 'unreachable'}) | aia edge: ${edgeRunning ? 'up' : 'down'}`
     }
-    return `Agentic Assistant running at ${url} | EA: ${health.ea_enabled ? 'ON' : 'OFF'} | TPM: ${health.tpm_enabled ? 'ON' : 'OFF'} | aa edge: ${edgeRunning ? 'up' : 'down'}`
+    return `Agentic Assistant running at ${url} | EA: ${health.ea_enabled ? 'ON' : 'OFF'} | TPM: ${health.tpm_enabled ? 'ON' : 'OFF'} | aia edge: ${edgeRunning ? 'up' : 'down'}`
   })
 
   orca.commands.register('agentic-assistant.toggle-ea', async () => {
@@ -1306,16 +2986,41 @@ export default function activate(orca: OrcaWorkerApi): void {
     return res.message
   })
 
+  const maybeEvents = (
+    orca as unknown as {
+      events?: {
+        on?: (event: string, handler: (payload: unknown) => void) => { dispose(): void }
+      }
+    }
+  ).events
+  if (maybeEvents?.on) {
+    try {
+      workspaceEventDisposable = maybeEvents.on('workspace.changed', () => {
+        cachedHostLists = null
+        scheduleBackgroundSnapshot(orca, getBaseUrl)
+      })
+    } catch (err) {
+      orca.log(`workspace.changed subscription unavailable: ${String(err)}`)
+    }
+  }
+
   orca.hooks.on('agent.prompt.before', async (event, next) => {
     const paneKey = process.env.ORCA_PANE_KEY?.trim() || event.terminalId
+    const termId = optionalTrimmedString(event.terminalId) ?? null
+    if (termId) {
+      lastHookTerminalId = termId
+    }
+    const wsFields = resolveHookWorkspaceFields(null, termId)
     try {
-      const resp = await requestEdgeUds<EdgeHookResponse>('POST', '/v1/hook', {
+      const resp = await requestEdgeWs<EdgeHookResponse>('hook', {
         api_version: 'v1',
         harness: 'orca',
         hook_event: 'UserPromptSubmit',
         pane_id: paneKey,
         orca_pane_key: paneKey,
         terminal_id: event.terminalId,
+        ...(wsFields.workspaceRoot ? { workspace_root: wsFields.workspaceRoot } : {}),
+        ...(wsFields.gitBranch ? { git_branch: wsFields.gitBranch } : {}),
         agent: event.agent,
         input_kind: event.inputKind,
         prompt_text: event.prompt,
@@ -1340,8 +3045,17 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.hooks.on('agent.tool.before', async (event, next) => {
     const paneKey = process.env.ORCA_PANE_KEY?.trim() || event.terminalId || ''
+    const wsId = optionalTrimmedString(event.workspaceId) ?? null
+    const termId = optionalTrimmedString(event.terminalId) ?? null
+    if (wsId) {
+      lastHookWorkspaceId = wsId
+    }
+    if (termId) {
+      lastHookTerminalId = termId
+    }
+    const wsFields = resolveHookWorkspaceFields(wsId, termId)
     try {
-      const resp = await requestEdgeUds<EdgeHookResponse>('POST', '/v1/hook', {
+      const resp = await requestEdgeWs<EdgeHookResponse>('hook', {
         api_version: 'v1',
         harness: 'orca',
         hook_event: 'PreToolUse',
@@ -1349,6 +3063,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         orca_pane_key: paneKey,
         workspace_id: event.workspaceId,
         terminal_id: event.terminalId,
+        ...(wsFields.workspaceRoot ? { workspace_root: wsFields.workspaceRoot } : {}),
+        ...(wsFields.gitBranch ? { git_branch: wsFields.gitBranch } : {}),
         agent: event.agent,
         tool_name: event.tool,
         call_id: event.callId,
@@ -1366,8 +3082,17 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.hooks.on('agent.tool.after', async event => {
     const paneKey = process.env.ORCA_PANE_KEY?.trim() || event.terminalId || ''
+    const wsId = optionalTrimmedString(event.workspaceId) ?? null
+    const termId = optionalTrimmedString(event.terminalId) ?? null
+    if (wsId) {
+      lastHookWorkspaceId = wsId
+    }
+    if (termId) {
+      lastHookTerminalId = termId
+    }
+    const wsFields = resolveHookWorkspaceFields(wsId, termId)
     try {
-      await requestEdgeUds<EdgeHookResponse>('POST', '/v1/hook', {
+      await requestEdgeWs<EdgeHookResponse>('hook', {
         api_version: 'v1',
         harness: 'orca',
         hook_event: 'PostToolUse',
@@ -1375,6 +3100,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         orca_pane_key: paneKey,
         workspace_id: event.workspaceId,
         terminal_id: event.terminalId,
+        ...(wsFields.workspaceRoot ? { workspace_root: wsFields.workspaceRoot } : {}),
+        ...(wsFields.gitBranch ? { git_branch: wsFields.gitBranch } : {}),
         agent: event.agent,
         tool_name: event.tool,
         call_id: event.callId,
@@ -1392,7 +3119,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   void (async () => {
     const { url, autoStart } = await getSettings()
     if (!workerActive) return
-    const initial = await broadcastSnapshot(orca, url, rememberedBoardId)
+    const initial = await broadcastSnapshot(orca, url)
     if (workerActive && autoStart && (!initial.running || !initial.edgeRunning)) {
       const started = await startAssistantServices(orca, url)
       orca.log(started.message)
@@ -1418,10 +3145,28 @@ export default function activate(orca: OrcaWorkerApi): void {
  */
 export function deactivate(): void {
   workerActive = false
-  rememberedBoardId = null
+  manualBoardId = null
+  manualBoardWorkspaceKey = null
   lastAutoBoardId = null
-  lastWorkspaceDisplayName = null
+  lastWorkspaceKey = null
+  lastResolvedWorkspaceCtx = null
+  lastHookWorkspaceId = null
+  lastHookTerminalId = null
+  snapshotSeq = 0
+  cachedHostLists = null
+  if (workspaceEventDisposable) {
+    try {
+      workspaceEventDisposable.dispose()
+    } catch {
+      // Ignore dispose errors during shutdown.
+    }
+    workspaceEventDisposable = null
+  }
   backgroundRefreshQueued = false
+  cachedEdgeToken = null
+  cachedEdgeExpMs = 0
+  inFlightEdgeToken = null
+  edgeTokenGeneration += 1
   if (statusPollTimer) {
     clearInterval(statusPollTimer)
     statusPollTimer = null

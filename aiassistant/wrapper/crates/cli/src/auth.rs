@@ -1,20 +1,28 @@
-//! OIDC authentication (`aa auth login|status|logout`) supporting PKCE loopback
-//! redirect and RFC 8628 Device Code flows, storing tokens in the OS `keyring`
-//! with an `XChaCha20-Poly1305` `0600` encrypted file fallback (`zeroize` on drop).
+//! OIDC authentication (`aia auth login|status|logout`) supporting PKCE loopback
+//! redirect and RFC 8628 Device Code flows, storing tokens in OS keychain (`keyring`)
+//! on Linux/Windows and `XChaCha20-Poly1305` `0600` encrypted files on macOS.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use aa_edge::paths::{resolve_state_dir, write_private_atomic};
-use aa_protocol::config::AssistantConfig;
+use aa_edge::paths::resolve_state_dir;
+use aa_protocol::config::{AssistantConfig, AuthMode};
 use aa_protocol::sanitize::mask_secret;
+pub use aa_protocol::secrets::SecretStorageKind as TokenStorageKind;
+use aa_protocol::secrets::{
+    KEYRING_OIDC_USER, KEYRING_SERVICE, KeychainStore, OsKeychainStore, SecretBackendPolicy,
+    SecretStorageKind, default_keyring_chunk_limit, delete_api_key, delete_chunked_secret,
+    ensure_no_keyring_policy_conflict, load_api_key, load_chunked_secret,
+    load_encrypted_blob as load_protocol_encrypted_blob, remove_file_if_exists,
+    resolve_secret_backend_policy, save_api_key,
+    save_encrypted_blob as save_protocol_encrypted_blob, store_chunked_secret,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chacha20poly1305::aead::{Aead, Generate};
-use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
+use chacha20poly1305::XNonce;
+use chacha20poly1305::aead::Generate;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -23,12 +31,11 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::backend::build_rustls_http_client;
 
-const KEYRING_SERVICE: &str = "agentic-assistant";
-const KEYRING_USERNAME: &str = "oidc-tokens";
+const KEYRING_USERNAME: &str = KEYRING_OIDC_USER;
 const ENC_FILE_MAGIC: &[u8; 8] = b"AATOKv1\0";
 const PKCE_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Subcommands for `aa auth`.
+/// Subcommands for `aia auth`.
 #[derive(Debug, Clone, clap::Subcommand)]
 pub enum AuthCmd {
     /// Authenticate via OIDC PKCE browser flow or `--device-code`.
@@ -54,22 +61,40 @@ pub enum AuthCmd {
     },
     /// Clear stored OIDC credentials from keyring and encrypted local fallback storage.
     Logout,
-    /// Store an LLM provider API key in the OS keychain (reads secret from stdin; never a CLI arg).
+    /// Store an LLM provider API key according to OS policy (stdin only; never a CLI arg).
     SetKey {
         /// Key identifier (e.g. `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`).
         name: String,
     },
-    /// Delete a stored LLM provider API key from the OS keychain.
+    /// Delete a stored LLM provider API key from OS keychain / encrypted secret storage.
     DeleteKey {
-        /// Key identifier to delete from the OS keychain.
+        /// Key identifier to delete.
         name: String,
     },
-    /// Show which LLM provider API keys are available via env or OS keychain (masked, never raw).
+    /// Show which LLM provider API keys are available via env or OS secret storage (masked, never raw).
     KeyStatus {
         /// Specific key identifier to check (defaults to GEMINI/ANTHROPIC/OPENAI keys).
         #[arg(long)]
         name: Option<String>,
         /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Retrieve the active `aia edge` JWT or mint an attenuated sandbox JWT via `auth.mint`.
+    EdgeToken {
+        /// Target subject identity when minting an attenuated sandbox token (e.g. `sandbox:kritika`).
+        #[arg(long)]
+        sub: Option<String>,
+        /// Requested scope(s) for attenuated minting (repeatable; e.g. `--scope assistant:read`).
+        #[arg(long = "scope")]
+        scopes: Vec<String>,
+        /// Token lifetime in seconds when minting (`60..=86400`).
+        #[arg(long)]
+        ttl_secs: Option<i64>,
+        /// Print ONLY the raw JWT string to stdout (for `AA_EDGE_JWT` capture; default masks token).
+        #[arg(long)]
+        raw: bool,
+        /// Emit machine-readable JSON metadata (masked token unless `--raw` is used).
         #[arg(long)]
         json: bool,
     },
@@ -99,15 +124,6 @@ pub struct StoredTokens {
     /// Optional audience claim target.
     #[serde(default)]
     pub audience: Option<String>,
-}
-
-/// Storage backend from which [`StoredTokens`] was loaded or persisted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TokenStorageKind {
-    /// Stored in the OS keyring (`Keychain` / `Secret Service` / `Credential Manager`).
-    Keyring,
-    /// Stored in `$XDG_STATE_HOME/agentic-assistant/auth-tokens.enc` encrypted with `XChaCha20-Poly1305`.
-    EncryptedFile,
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,26 +175,30 @@ pub fn encrypted_token_fallback_path() -> PathBuf {
     resolve_state_dir().join("auth-tokens.enc")
 }
 
-/// Loads an unexpired bearer access token from `AA_AUTH_TOKEN`, the OS keyring, or
-/// the encrypted local fallback file without printing secret values.
-pub fn load_active_bearer_token(_config: &AssistantConfig) -> Option<String> {
+/// Loads an unexpired bearer access token from `AA_AUTH_TOKEN`, or (when
+/// `auth.mode == "oidc"`) from the OS keyring or encrypted local fallback file
+/// without printing secret values.
+pub fn load_active_bearer_token(config: &AssistantConfig) -> Option<String> {
     if let Ok(env_tok) = std::env::var("AA_AUTH_TOKEN") {
         let trimmed = env_tok.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
         }
     }
+    if config.auth.mode != AuthMode::Oidc {
+        return None;
+    }
     let fallback = encrypted_token_fallback_path();
     let (tokens, _) = load_tokens_with_fallback(&fallback).ok()??;
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     if tokens.expires_at_unix > 0 && tokens.expires_at_unix <= now {
-        tracing::debug!("cached OIDC token is expired; run `aa auth login`");
+        tracing::debug!("cached OIDC token is expired; run `aia auth login`");
         return None;
     }
     Some(tokens.access_token.clone())
 }
 
-/// Executes `aa auth <login|status|logout>`.
+/// Executes `aia auth <login|status|logout|set-key|delete-key|key-status|edge-token>`.
 pub async fn run_auth_command(cmd: AuthCmd, config: &AssistantConfig) -> Result<()> {
     let fallback_path = encrypted_token_fallback_path();
     match cmd {
@@ -322,16 +342,18 @@ pub async fn run_auth_command(cmd: AuthCmd, config: &AssistantConfig) -> Result<
             let secret = Zeroizing::new(raw.trim().to_string());
             if secret.is_empty() {
                 bail!(
-                    "no key received on stdin; pipe the secret via stdin (e.g. `printf '%s' \"$KEY\" | aa auth set-key {account}`)"
+                    "no key received on stdin; pipe the secret via stdin (e.g. `printf '%s' \"$KEY\" | aia auth set-key {account}`)"
                 );
             }
-            let entry = keyring::Entry::new(KEYRING_SERVICE, account)
-                .with_context(|| format!("failed opening OS keyring entry for {account}"))?;
-            entry
-                .set_password(secret.as_str())
-                .with_context(|| format!("failed storing {account} in OS keyring"))?;
+            let stored_kind = save_api_key(account, secret.as_str())?;
+            let storage_label = match stored_kind {
+                SecretStorageKind::Keyring => format!("OS keychain (service `{KEYRING_SERVICE}`)"),
+                SecretStorageKind::EncryptedFile => {
+                    "XChaCha20-Poly1305 encrypted file (0600)".to_string()
+                }
+            };
             println!(
-                "Stored {account} ({}) in OS keychain (service `{KEYRING_SERVICE}`).",
+                "Stored {account} ({}) in {storage_label}.",
                 mask_secret(secret.as_str())
             );
         }
@@ -340,11 +362,10 @@ pub async fn run_auth_command(cmd: AuthCmd, config: &AssistantConfig) -> Result<
             if account.is_empty() || account.chars().any(char::is_whitespace) {
                 bail!("key name must be a non-empty identifier without whitespace");
             }
-            let entry = keyring::Entry::new(KEYRING_SERVICE, account)
-                .with_context(|| format!("failed opening OS keyring entry for {account}"))?;
-            match entry.delete_credential() {
-                Ok(()) => println!("Deleted {account} from OS keychain."),
-                Err(err) => println!("No OS keychain entry removed for {account} ({err})."),
+            if delete_api_key(account)? {
+                println!("Deleted {account} from secret storage.");
+            } else {
+                println!("No stored credential removed for {account}.");
             }
         }
         AuthCmd::KeyStatus { name, json } => {
@@ -362,15 +383,14 @@ pub async fn run_auth_command(cmd: AuthCmd, config: &AssistantConfig) -> Result<
                     .ok()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
-                let keyring_val = keyring::Entry::new(KEYRING_SERVICE, &key_name)
-                    .ok()
-                    .and_then(|e| e.get_password().ok())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
                 let (source, masked) = if let Some(ref v) = env_val {
                     ("env", Some(mask_secret(v)))
-                } else if let Some(ref v) = keyring_val {
-                    ("keyring", Some(mask_secret(v)))
+                } else if let Some((secret, kind)) = load_api_key(&key_name)? {
+                    let src = match kind {
+                        SecretStorageKind::Keyring => "keyring",
+                        SecretStorageKind::EncryptedFile => "encrypted_file",
+                    };
+                    (src, Some(mask_secret(secret.as_str())))
                 } else {
                     ("missing", None)
                 };
@@ -389,6 +409,114 @@ pub async fn run_auth_command(cmd: AuthCmd, config: &AssistantConfig) -> Result<
                     let src = row["source"].as_str().unwrap_or("missing");
                     let mask = row["masked"].as_str().unwrap_or("-");
                     println!("{name}: {src} ({mask})");
+                }
+            }
+        }
+        AuthCmd::EdgeToken {
+            sub,
+            scopes,
+            ttl_secs,
+            raw,
+            json,
+        } => {
+            use aa_edge::{
+                MintEdgeTokenRequest, MintEdgeTokenResponse, edge_ws_call_with_reload,
+                load_edge_bearer_token, resolve_edge_ca_path, resolve_edge_endpoint,
+            };
+
+            let wants_mint = sub.is_some() || !scopes.is_empty() || ttl_secs.is_some();
+            if wants_mint {
+                if scopes.is_empty() {
+                    bail!(
+                        "--scope is required when minting an attenuated edge token (e.g. --scope assistant:read)"
+                    );
+                }
+                let caller_token = load_edge_bearer_token(config.auth.mode).ok_or_else(|| {
+                    anyhow!(
+                        "no active edge bearer JWT found to authorize minting; start `aia edge` or run `aia auth login`"
+                    )
+                })?;
+                let endpoint = resolve_edge_endpoint(Some(&config.wrapper));
+                let ca_path = resolve_edge_ca_path(Some(&config.wrapper));
+                let timeout = Duration::from_millis(config.wrapper.request_timeout_ms.max(1_500));
+                let req_body = MintEdgeTokenRequest {
+                    subject: sub,
+                    scopes,
+                    teams: Vec::new(),
+                    ttl_secs,
+                };
+                let mut first = true;
+                let minted: MintEdgeTokenResponse = edge_ws_call_with_reload(
+                    &endpoint,
+                    Some(&ca_path),
+                    || {
+                        if first {
+                            first = false;
+                            Some(caller_token.clone())
+                        } else {
+                            load_edge_bearer_token(config.auth.mode)
+                        }
+                    },
+                    true,
+                    "auth.mint",
+                    &req_body,
+                    timeout,
+                )
+                .await?;
+
+                if raw {
+                    println!("{}", minted.token);
+                } else if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": minted.ok,
+                            "subject": minted.subject,
+                            "tenant_id": minted.tenant_id,
+                            "scopes": minted.scopes,
+                            "expires_at_unix": minted.expires_at_unix,
+                            "token_masked": mask_secret(&minted.token),
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Minted edge JWT {} for {} (tenant={}, scopes=[{}], expires_at={}).",
+                        mask_secret(&minted.token),
+                        minted.subject,
+                        minted.tenant_id,
+                        minted.scopes.join(" "),
+                        minted.expires_at_unix
+                    );
+                }
+            } else {
+                let token = load_edge_bearer_token(config.auth.mode).ok_or_else(|| {
+                    anyhow!(
+                        "no active edge session JWT found; start `aia edge` or run `aia auth login`"
+                    )
+                })?;
+                if raw {
+                    println!("{token}");
+                } else if json {
+                    let claims = decode_jwt_display_claims(&token);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "auth_mode": config.auth.mode.as_str(),
+                            "subject": claims.sub,
+                            "tenant_id": claims.tenant,
+                            "token_masked": mask_secret(&token),
+                        }))?
+                    );
+                } else {
+                    let claims = decode_jwt_display_claims(&token);
+                    println!(
+                        "Active edge JWT: {} (auth_mode={}, subject={}, tenant={}).",
+                        mask_secret(&token),
+                        config.auth.mode.as_str(),
+                        claims.sub.as_deref().unwrap_or("<unknown>"),
+                        claims.tenant.as_deref().unwrap_or("<unknown>"),
+                    );
                 }
             }
         }
@@ -653,104 +781,108 @@ fn build_stored_tokens(
     }
 }
 
-/// Persists `tokens` to OS keyring, falling back to `XChaCha20-Poly1305` encrypted
-/// `0600` file storage when no OS secret-service keyring is available.
+/// Persists `tokens` according to OS policy: OS keychain on Linux/Windows
+/// (failing loudly if unavailable), or `XChaCha20-Poly1305` `0600` file on macOS / `AA_NO_KEYRING=1`.
 pub fn save_tokens_with_fallback(
     tokens: &StoredTokens,
     fallback_path: &Path,
 ) -> Result<TokenStorageKind> {
-    let serialized = Zeroizing::new(serde_json::to_string(tokens)?);
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USERNAME)
-        && entry.set_password(&serialized).is_ok()
-    {
-        return Ok(TokenStorageKind::Keyring);
-    }
-
-    tracing::info!(
-        path = %fallback_path.display(),
-        "OS keyring unavailable; persisting OIDC tokens via XChaCha20-Poly1305 (0600)"
-    );
-    save_encrypted_tokens_file(tokens, fallback_path)?;
-    Ok(TokenStorageKind::EncryptedFile)
+    ensure_no_keyring_policy_conflict()?;
+    let policy = resolve_secret_backend_policy();
+    save_tokens_with_store(tokens, fallback_path, policy, &OsKeychainStore)
 }
 
-/// Loads [`StoredTokens`] from OS keyring or falls back to decrypting `fallback_path`.
+/// Persists `tokens` using an explicit [`SecretBackendPolicy`] and [`KeychainStore`].
+pub fn save_tokens_with_store<S: KeychainStore>(
+    tokens: &StoredTokens,
+    fallback_path: &Path,
+    policy: SecretBackendPolicy,
+    store: &S,
+) -> Result<TokenStorageKind> {
+    let serialized = Zeroizing::new(serde_json::to_string(tokens)?);
+    match policy {
+        SecretBackendPolicy::OsKeychain => {
+            store_chunked_secret(
+                store,
+                KEYRING_SERVICE,
+                KEYRING_USERNAME,
+                &serialized,
+                default_keyring_chunk_limit(),
+            )?;
+            remove_file_if_exists(fallback_path)?;
+            Ok(TokenStorageKind::Keyring)
+        }
+        SecretBackendPolicy::LocalFiles => {
+            save_encrypted_tokens_file(tokens, fallback_path)?;
+            Ok(TokenStorageKind::EncryptedFile)
+        }
+    }
+}
+
+/// Loads [`StoredTokens`] according to OS policy (`OsKeychain` on Linux/Windows, `LocalFiles` on macOS).
 pub fn load_tokens_with_fallback(
     fallback_path: &Path,
 ) -> Result<Option<(StoredTokens, TokenStorageKind)>> {
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USERNAME)
-        && let Ok(raw) = entry.get_password()
-    {
-        let raw_z = Zeroizing::new(raw);
-        if let Ok(parsed) = serde_json::from_str::<StoredTokens>(&raw_z) {
-            return Ok(Some((parsed, TokenStorageKind::Keyring)));
-        }
-    }
-
-    if let Some(tokens) = load_encrypted_tokens_file(fallback_path)? {
-        return Ok(Some((tokens, TokenStorageKind::EncryptedFile)));
-    }
-    Ok(None)
+    ensure_no_keyring_policy_conflict()?;
+    let policy = resolve_secret_backend_policy();
+    load_tokens_with_store(fallback_path, policy, &OsKeychainStore)
 }
 
-/// Deletes stored tokens from both the OS keyring and `fallback_path`.
+/// Loads [`StoredTokens`] using an explicit [`SecretBackendPolicy`] and [`KeychainStore`].
+pub fn load_tokens_with_store<S: KeychainStore>(
+    fallback_path: &Path,
+    policy: SecretBackendPolicy,
+    store: &S,
+) -> Result<Option<(StoredTokens, TokenStorageKind)>> {
+    match policy {
+        SecretBackendPolicy::OsKeychain => {
+            let Some(raw) = load_chunked_secret(store, KEYRING_SERVICE, KEYRING_USERNAME)? else {
+                return Ok(None);
+            };
+            let parsed: StoredTokens =
+                serde_json::from_str(&raw).context("corrupted OIDC tokens in OS keychain")?;
+            Ok(Some((parsed, TokenStorageKind::Keyring)))
+        }
+        SecretBackendPolicy::LocalFiles => {
+            if let Some(tokens) = load_encrypted_tokens_file(fallback_path)? {
+                return Ok(Some((tokens, TokenStorageKind::EncryptedFile)));
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// Deletes stored tokens from the OS keyring (on non-macOS / keychain-enabled) and `fallback_path`.
 pub fn clear_tokens(fallback_path: &Path) -> Result<()> {
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USERNAME) {
-        let _ = entry.delete_credential();
+    let policy = resolve_secret_backend_policy();
+    clear_tokens_with_store(fallback_path, policy, &OsKeychainStore)
+}
+
+/// Deletes stored tokens using an explicit [`SecretBackendPolicy`] and [`KeychainStore`].
+pub fn clear_tokens_with_store<S: KeychainStore>(
+    fallback_path: &Path,
+    policy: SecretBackendPolicy,
+    store: &S,
+) -> Result<()> {
+    if policy == SecretBackendPolicy::OsKeychain {
+        delete_chunked_secret(store, KEYRING_SERVICE, KEYRING_USERNAME)?;
     }
-    match fs::remove_file(fallback_path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
-    }
+    remove_file_if_exists(fallback_path)?;
+    Ok(())
 }
 
 /// Encrypts and atomically writes `tokens` to `path` (`0600`) using `XChaCha20-Poly1305`.
 pub fn save_encrypted_tokens_file(tokens: &StoredTokens, path: &Path) -> Result<()> {
     let plaintext = Zeroizing::new(serde_json::to_vec(tokens)?);
-    let salt = XNonce::generate();
-    let nonce = XNonce::generate();
-    let key = derive_local_file_key(salt.as_slice());
-
-    let cipher = XChaCha20Poly1305::new((&*key).into());
-    let ciphertext = cipher
-        .encrypt(&nonce, plaintext.as_ref())
-        .map_err(|_| anyhow!("XChaCha20-Poly1305 encryption failed"))?;
-
-    let mut blob = Vec::with_capacity(ENC_FILE_MAGIC.len() + 24 + 24 + ciphertext.len());
-    blob.extend_from_slice(ENC_FILE_MAGIC);
-    blob.extend_from_slice(salt.as_slice());
-    blob.extend_from_slice(nonce.as_slice());
-    blob.extend_from_slice(&ciphertext);
-
-    write_private_atomic(path, &blob)
-        .map_err(|err| anyhow!("failed writing encrypted token fallback: {err}"))?;
-    Ok(())
+    save_protocol_encrypted_blob(path, ENC_FILE_MAGIC, &plaintext)
+        .map_err(|err| anyhow!("failed writing encrypted token fallback: {err}"))
 }
 
 /// Loads and decrypts [`StoredTokens`] from `path` using `XChaCha20-Poly1305`.
 pub fn load_encrypted_tokens_file(path: &Path) -> Result<Option<StoredTokens>> {
-    let bytes = match fs::read(path) {
-        Ok(b) => b,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
+    let Some(plaintext) = load_protocol_encrypted_blob(path, ENC_FILE_MAGIC)? else {
+        return Ok(None);
     };
-
-    let min_len = ENC_FILE_MAGIC.len() + 24 + 24 + 16;
-    if bytes.len() < min_len || &bytes[..ENC_FILE_MAGIC.len()] != ENC_FILE_MAGIC {
-        bail!("corrupted encrypted auth token file {}", path.display());
-    }
-    let salt = &bytes[8..32];
-    let nonce_bytes = &bytes[32..56];
-    let ciphertext = &bytes[56..];
-
-    let key = derive_local_file_key(salt);
-    let cipher = XChaCha20Poly1305::new((&*key).into());
-    let nonce = XNonce::try_from(nonce_bytes).map_err(|_| anyhow!("invalid XNonce length"))?;
-    let plaintext =
-        Zeroizing::new(cipher.decrypt(&nonce, ciphertext).map_err(|_| {
-            anyhow!("failed decrypting auth tokens (key mismatch or tampered file)")
-        })?);
     let parsed: StoredTokens = serde_json::from_slice(&plaintext)?;
     Ok(Some(parsed))
 }
@@ -759,27 +891,6 @@ fn encode_form_urlencoded(pairs: &[(&str, &str)]) -> String {
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     ser.extend_pairs(pairs.iter().copied());
     ser.finish()
-}
-
-fn derive_local_file_key(salt: &[u8]) -> Zeroizing<[u8; 32]> {
-    let mut hasher = Sha256::new();
-    hasher.update(b"agentic-assistant:auth-fallback:v1:");
-    hasher.update(salt);
-    if let Ok(env_key) = std::env::var("AA_TOKEN_KEY") {
-        hasher.update(env_key.as_bytes());
-    }
-    if let Ok(machine_id) = fs::read("/etc/machine-id") {
-        hasher.update(&machine_id);
-    }
-    let uid = nix::unistd::geteuid().as_raw();
-    hasher.update(uid.to_le_bytes());
-    if let Some(home) = dirs::home_dir() {
-        hasher.update(home.to_string_lossy().as_bytes());
-    }
-    let digest = hasher.finalize();
-    let mut out = Zeroizing::new([0_u8; 32]);
-    out.copy_from_slice(&digest);
-    out
 }
 
 fn random_bytes_48() -> Zeroizing<[u8; 48]> {

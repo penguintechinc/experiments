@@ -11,6 +11,24 @@ use sea_orm::{
 use uuid::Uuid;
 
 use crate::error::{DbError, DbResult};
+use crate::sqlite_vec::{parse_sqlite_uuid, sqlite_now_rfc3339};
+
+fn uuid_param(id: Uuid, backend: DbBackend) -> sea_orm::Value {
+    if backend == DbBackend::Sqlite {
+        id.to_string().into()
+    } else {
+        id.into()
+    }
+}
+
+fn parse_row_uuid(row: &sea_orm::QueryResult, col: &str, backend: DbBackend) -> DbResult<Uuid> {
+    if backend == DbBackend::Sqlite {
+        let raw: String = row.try_get("", col)?;
+        parse_sqlite_uuid(&raw)
+    } else {
+        Ok(row.try_get("", col)?)
+    }
+}
 
 /// Well-known UUID of the seeded `default` tenant.
 pub const DEFAULT_TENANT_PUBLIC_ID: &str = "00000000-0000-4000-8000-000000000001";
@@ -195,22 +213,25 @@ impl ScopedDb {
             ));
         }
 
+        let backend = pool.get_database_backend();
         let tx = pool.begin().await.map_err(DbError::from_db_err)?;
 
-        tx.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "SELECT set_config('app.auth_tenant_public_id', $1, true)",
-            [tenant_public_id.to_string().into()],
-        ))
-        .await
-        .map_err(DbError::from_db_err)?;
+        if backend == DbBackend::Postgres {
+            tx.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT set_config('app.auth_tenant_public_id', $1, true)",
+                [tenant_public_id.to_string().into()],
+            ))
+            .await
+            .map_err(DbError::from_db_err)?;
+        }
 
         let fallback_slug = format!("tenant-{tenant_public_id}");
         let existing_tenant = tx
             .query_one_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
+                backend,
                 "SELECT id FROM tenants WHERE public_id = $1",
-                [tenant_public_id.into()],
+                [uuid_param(tenant_public_id, backend)],
             ))
             .await
             .map_err(DbError::from_db_err)?;
@@ -218,28 +239,44 @@ impl ScopedDb {
         let tenant_id: i64 = if let Some(row) = existing_tenant {
             row.try_get("", "id")?
         } else {
-            let inserted = tx
-                .query_one_raw(Statement::from_sql_and_values(
+            let inserted = if backend == DbBackend::Sqlite {
+                tx.query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "INSERT INTO tenants (public_id, slug, status, created_at)
+                     VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (public_id) DO NOTHING
+                     RETURNING id",
+                    [
+                        uuid_param(tenant_public_id, backend),
+                        fallback_slug.into(),
+                        RecordStatus::Active.as_i16().into(),
+                        sqlite_now_rfc3339().into(),
+                    ],
+                ))
+                .await
+            } else {
+                tx.query_one_raw(Statement::from_sql_and_values(
                     DbBackend::Postgres,
                     "INSERT INTO tenants (public_id, slug, status)
                      VALUES ($1, $2, $3)
                      ON CONFLICT (public_id) DO NOTHING
                      RETURNING id",
                     [
-                        tenant_public_id.into(),
+                        uuid_param(tenant_public_id, backend),
                         fallback_slug.into(),
                         RecordStatus::Active.as_i16().into(),
                     ],
                 ))
                 .await
-                .map_err(DbError::from_db_err)?;
+            }
+            .map_err(DbError::from_db_err)?;
             if let Some(row) = inserted {
                 row.try_get("", "id")?
             } else {
                 tx.query_one_raw(Statement::from_sql_and_values(
-                    DbBackend::Postgres,
+                    backend,
                     "SELECT id FROM tenants WHERE public_id = $1",
-                    [tenant_public_id.into()],
+                    [uuid_param(tenant_public_id, backend)],
                 ))
                 .await
                 .map_err(DbError::from_db_err)?
@@ -248,13 +285,15 @@ impl ScopedDb {
             }
         };
 
-        tx.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "SELECT set_config('app.tenant_id', $1, true)",
-            [tenant_id.to_string().into()],
-        ))
-        .await
-        .map_err(DbError::from_db_err)?;
+        if backend == DbBackend::Postgres {
+            tx.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT set_config('app.tenant_id', $1, true)",
+                [tenant_id.to_string().into()],
+            ))
+            .await
+            .map_err(DbError::from_db_err)?;
+        }
 
         let display = display_name.unwrap_or("").trim().to_string();
         let email_val = email
@@ -262,8 +301,28 @@ impl ScopedDb {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
 
-        let user_row = tx
-            .query_one_raw(Statement::from_sql_and_values(
+        let user_row = if backend == DbBackend::Sqlite {
+            let new_pid = Uuid::new_v4();
+            tx.query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT INTO users (public_id, tenant_id, external_sub, email, display_name, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (tenant_id, external_sub) DO UPDATE
+                    SET email = COALESCE(excluded.email, users.email),
+                        display_name = CASE WHEN excluded.display_name <> '' THEN excluded.display_name ELSE users.display_name END
+                 RETURNING id, public_id",
+                [
+                    new_pid.to_string().into(),
+                    tenant_id.into(),
+                    sub.into(),
+                    email_val.into(),
+                    display.into(),
+                    sqlite_now_rfc3339().into(),
+                ],
+            ))
+            .await
+        } else {
+            tx.query_one_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
                 "INSERT INTO users (tenant_id, external_sub, email, display_name)
                  VALUES ($1, $2, $3, $4)
@@ -279,10 +338,11 @@ impl ScopedDb {
                 ],
             ))
             .await
-            .map_err(DbError::from_db_err)?
-            .ok_or_else(|| DbError::NotFound("failed to upsert OIDC user".to_string()))?;
+        }
+        .map_err(DbError::from_db_err)?
+        .ok_or_else(|| DbError::NotFound("failed to upsert OIDC user".to_string()))?;
         let user_id: i64 = user_row.try_get("", "id")?;
-        let user_public_id: Uuid = user_row.try_get("", "public_id")?;
+        let user_public_id = parse_row_uuid(&user_row, "public_id", backend)?;
 
         let mut team_ids = Vec::new();
         for raw_ref in team_refs {
@@ -293,13 +353,13 @@ impl ScopedDb {
             if let Ok(team_uuid) = Uuid::parse_str(trimmed) {
                 let row = tx
                     .query_one_raw(Statement::from_sql_and_values(
-                        DbBackend::Postgres,
+                        backend,
                         "INSERT INTO teams (public_id, tenant_id, name, status)
                          VALUES ($1, $2, $3, $4)
-                         ON CONFLICT (public_id) DO UPDATE SET public_id = EXCLUDED.public_id
+                         ON CONFLICT (public_id) DO UPDATE SET public_id = excluded.public_id
                          RETURNING id, tenant_id",
                         [
-                            team_uuid.into(),
+                            uuid_param(team_uuid, backend),
                             tenant_id.into(),
                             format!("team-{team_uuid}").into(),
                             RecordStatus::Active.as_i16().into(),
@@ -316,7 +376,7 @@ impl ScopedDb {
             } else {
                 let existing = tx
                     .query_one_raw(Statement::from_sql_and_values(
-                        DbBackend::Postgres,
+                        backend,
                         "SELECT id FROM teams WHERE tenant_id = $1 AND name = $2 ORDER BY id ASC LIMIT 1",
                         [tenant_id.into(), trimmed.into()],
                     ))
@@ -325,8 +385,24 @@ impl ScopedDb {
                 if let Some(r) = existing {
                     team_ids.push(r.try_get("", "id")?);
                 } else {
-                    let inserted = tx
-                        .query_one_raw(Statement::from_sql_and_values(
+                    let inserted = if backend == DbBackend::Sqlite {
+                        let team_pid = Uuid::new_v4();
+                        tx.query_one_raw(Statement::from_sql_and_values(
+                            DbBackend::Sqlite,
+                            "INSERT INTO teams (public_id, tenant_id, name, status, created_at)
+                             VALUES ($1, $2, $3, $4, $5)
+                             RETURNING id",
+                            [
+                                team_pid.to_string().into(),
+                                tenant_id.into(),
+                                trimmed.into(),
+                                RecordStatus::Active.as_i16().into(),
+                                sqlite_now_rfc3339().into(),
+                            ],
+                        ))
+                        .await
+                    } else {
+                        tx.query_one_raw(Statement::from_sql_and_values(
                             DbBackend::Postgres,
                             "INSERT INTO teams (tenant_id, name, status)
                              VALUES ($1, $2, $3)
@@ -338,7 +414,8 @@ impl ScopedDb {
                             ],
                         ))
                         .await
-                        .map_err(DbError::from_db_err)?;
+                    }
+                    .map_err(DbError::from_db_err)?;
                     if let Some(r) = inserted {
                         team_ids.push(r.try_get("", "id")?);
                     }
@@ -402,8 +479,25 @@ impl ScopedDb {
         let tenant_id = self.scope.tenant_id;
         self.with_tx(|tx| {
             Box::pin(async move {
-                let row = tx
-                    .query_one_raw(Statement::from_sql_and_values(
+                let backend = tx.get_database_backend();
+                let row = if backend == DbBackend::Sqlite {
+                    let team_pid = Uuid::new_v4();
+                    tx.query_one_raw(Statement::from_sql_and_values(
+                        DbBackend::Sqlite,
+                        "INSERT INTO teams (public_id, tenant_id, name, status, created_at)
+                         VALUES ($1, $2, $3, $4, $5)
+                         RETURNING public_id",
+                        [
+                            team_pid.to_string().into(),
+                            tenant_id.into(),
+                            trimmed.into(),
+                            RecordStatus::Active.as_i16().into(),
+                            sqlite_now_rfc3339().into(),
+                        ],
+                    ))
+                    .await
+                } else {
+                    tx.query_one_raw(Statement::from_sql_and_values(
                         DbBackend::Postgres,
                         "INSERT INTO teams (tenant_id, name, status)
                          VALUES ($1, $2, $3)
@@ -415,9 +509,10 @@ impl ScopedDb {
                         ],
                     ))
                     .await
-                    .map_err(DbError::from_db_err)?
-                    .ok_or_else(|| DbError::NotFound("failed to create team".to_string()))?;
-                Ok(row.try_get("", "public_id")?)
+                }
+                .map_err(DbError::from_db_err)?
+                .ok_or_else(|| DbError::NotFound("failed to create team".to_string()))?;
+                parse_row_uuid(&row, "public_id", backend)
             })
         })
         .await

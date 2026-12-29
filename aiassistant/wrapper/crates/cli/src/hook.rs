@@ -1,4 +1,4 @@
-//! 5-harness lifecycle hook adapter (`aa hook <claude|codex|antigravity|opencode|orca> <event>`)
+//! 5-harness lifecycle hook adapter (`aia hook <claude|codex|antigravity|opencode|orca> <event>`)
 //! normalizing stdin JSON into canonical `HookHttpRequest` envelopes and emitting
 //! exact per-harness stdout JSON without ever emitting empty stdout.
 
@@ -59,7 +59,7 @@ impl HookHarness {
     }
 }
 
-/// Runs `aa hook <harness> <event>`, reading stdin JSON and printing the exact
+/// Runs `aia hook <harness> <event>`, reading stdin JSON and printing the exact
 /// harness-formatted JSON response to stdout.
 pub async fn run_hook_command(
     harness: HookHarness,
@@ -893,7 +893,7 @@ fn render_additional_context(resp: &HookHttpResponse) -> String {
 
     if !sections.is_empty() {
         sections.push(
-            "Agentic Assistant MCP: more memories, tasks, and code-graph context available via `aa_discover` / `aa_exec` (or `aa` CLI). Use repo `forum` topics for intra-repo context, plans, tasks, and swarm updates (operator-monitored). Use `dm` strictly for unicast point-to-point messages (intra- or inter-repo). Only EA preferences and explicit DMs cross repo boundaries."
+            "Agentic Assistant MCP: more memories, tasks, and code-graph context available via `aa_discover` / `aa_exec` (or `aia` CLI). Use repo `forum` topics for intra-repo context, plans, tasks, and swarm updates (operator-monitored). Use `dm` strictly for unicast point-to-point messages (intra- or inter-repo). Only EA preferences and explicit DMs cross repo boundaries."
                 .to_string(),
         );
     }

@@ -6,9 +6,9 @@
 |------|---------|-------|--------------------|
 | **Lint** | `make lint` | `cargo fmt --check`, `cargo clippy -- -D warnings`, `bash -n`, `hadolint` | Zero errors or warnings |
 | **Security** | `make test-security` | `cargo deny check` (advisories, bans, licenses, sources), secret hygiene | Zero violations |
-| **Smoke** | `make smoke-test` | Binary build, `--version` / `healthcheck`, VMM/Compose config, OTel emission | All checks exit 0; counts >= 1 |
-| **Unit** | `make test` | Rust workspace unit tests + coverage (`cargo llvm-cov`) + `make webui-test` | >= 90% lines/branches/functions |
-| **Integration** | `make db-up && make migrate && cargo test --workspace -- --ignored` | Live `pgvector` RLS isolation, Tonic gRPC/UDS/`AF_VSOCK`, WS bridge, 5-harness fixtures | Zero cross-tenant leakage; 100% pass |
+| **Smoke** | `make smoke-test` | Unified `aia` binary build, `--version` / `aia server healthcheck`, VMM/Compose config, OTel emission | All checks exit 0; counts >= 1 |
+| **Unit** | `make test` | Active default SQLite in-memory/local roundtrip + Rust workspace unit tests + coverage (`cargo llvm-cov`) + `make webui-test` | >= 90% lines/branches/functions |
+| **Integration** | `make db-up && make migrate && cargo test --workspace -- --ignored` | Legacy/frozen `pgvector` RLS isolation (OSS backwards-compatibility regression checks), Tonic gRPC/UDS/`AF_VSOCK`, WS bridge, 5-harness fixtures | Zero cross-tenant leakage; 100% pass |
 
 ## Verification Integrity
 

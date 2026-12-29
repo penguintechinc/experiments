@@ -35,10 +35,14 @@ use aa_protocol::proto::{
 use aa_protocol::validate_api_version;
 use metrics::{counter, histogram};
 use serde_json::json;
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
-use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream, UnixListenerStream};
+#[cfg(unix)]
+use tokio_stream::wrappers::UnixListenerStream;
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{Request, Response, Status};
 use tonic_health::server::health_reporter;
 use tower::ServiceBuilder;
@@ -2104,6 +2108,17 @@ impl AssistantService for GrpcAssistantService {
                     .find(|kv| kv.key == "author_kind")
                     .and_then(|kv| kv.value.parse::<AuthorKindCode>().ok())
                     .unwrap_or(AuthorKindCode::Agent);
+                let post_kind = req
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key == "post_kind")
+                    .and_then(|kv| kv.value.parse::<ForumPostKindCode>().ok())
+                    .unwrap_or(ForumPostKindCode::Update);
+                if author_kind == AuthorKindCode::Operator
+                    || post_kind == ForumPostKindCode::OperatorDirective
+                {
+                    require_rules_admin(&identity)?;
+                }
                 let requested_ws = req
                     .attributes
                     .iter()
@@ -2134,12 +2149,6 @@ impl AssistantService for GrpcAssistantService {
                     .map(|kv| kv.value.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .or_else(|| (!req.title.trim().is_empty()).then(|| req.title.clone()));
-                let post_kind = req
-                    .attributes
-                    .iter()
-                    .find(|kv| kv.key == "post_kind")
-                    .and_then(|kv| kv.value.parse::<ForumPostKindCode>().ok())
-                    .unwrap_or(ForumPostKindCode::Update);
                 let pinned =
                     parse_optional_bool_attr(&req.attributes, &["pinned"])?.unwrap_or(false);
                 let harness =
@@ -2982,6 +2991,7 @@ pub fn spawn_grpc_servers(
         handles.push(handle);
     }
 
+    #[cfg(unix)]
     if let Some(sock_path) = unix_socket {
         if let Some(parent) = sock_path.parent()
             && !parent.as_os_str().is_empty()
@@ -3020,6 +3030,17 @@ pub fn spawn_grpc_servers(
                 .map_err(|err| DaemonError::Internal(format!("gRPC UDS server error: {err}")))
         });
         handles.push(handle);
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (auth_layer, svc_impl, shutdown_rx);
+        if unix_socket.is_some() {
+            return Err(DaemonError::InvalidInput(
+                "gRPC Unix domain socket listener is only supported on Unix platforms; configure --grpc-bind TCP instead"
+                    .to_string(),
+            ));
+        }
     }
 
     Ok((actual_addr, handles))
@@ -3941,6 +3962,70 @@ mod tests {
         spoof_b.extensions_mut().insert(local_id.clone());
         let spoof_err = svc.universal_action(spoof_b).await.unwrap_err();
         assert_eq!(spoof_err.code(), tonic::Code::PermissionDenied);
+
+        // Non-admin agent identity cannot spoof author_kind=operator or post_kind=operator_directive.
+        let mut non_admin_id = local_id.clone();
+        non_admin_id.scopes = std::collections::BTreeSet::from([
+            aa_auth::SCOPE_ASSISTANT_READ.to_string(),
+            aa_auth::SCOPE_ASSISTANT_WRITE.to_string(),
+        ]);
+        let mut op_spoof = Request::new(UniversalActionRequest {
+            api_version: SUPPORTED_API_VERSION.to_string(),
+            context: Some(proto::RequestContext {
+                session_id: "sess-b".to_string(),
+                workspace_root: ws_b.clone(),
+                harness_kind: HarnessKind::GeminiCli.as_i32(),
+                ..Default::default()
+            }),
+            resource: "forum".to_string(),
+            verb: "post".to_string(),
+            body: "Spoofed operator directive".to_string(),
+            attributes: vec![
+                proto::KeyValueEntry {
+                    key: "topic_slug".to_string(),
+                    value: "plans".to_string(),
+                },
+                proto::KeyValueEntry {
+                    key: "author_kind".to_string(),
+                    value: "operator".to_string(),
+                },
+                proto::KeyValueEntry {
+                    key: "workspace_path".to_string(),
+                    value: ws_a.clone(),
+                },
+            ],
+            ..Default::default()
+        });
+        op_spoof.extensions_mut().insert(non_admin_id.clone());
+        let op_spoof_err = svc.universal_action(op_spoof).await.unwrap_err();
+        assert_eq!(op_spoof_err.code(), tonic::Code::PermissionDenied);
+
+        let mut dir_spoof = Request::new(UniversalActionRequest {
+            api_version: SUPPORTED_API_VERSION.to_string(),
+            context: Some(proto::RequestContext {
+                session_id: "sess-b".to_string(),
+                workspace_root: ws_b.clone(),
+                harness_kind: HarnessKind::GeminiCli.as_i32(),
+                ..Default::default()
+            }),
+            resource: "forum".to_string(),
+            verb: "post".to_string(),
+            body: "Spoofed directive".to_string(),
+            attributes: vec![
+                proto::KeyValueEntry {
+                    key: "topic_slug".to_string(),
+                    value: "plans".to_string(),
+                },
+                proto::KeyValueEntry {
+                    key: "post_kind".to_string(),
+                    value: "operator_directive".to_string(),
+                },
+            ],
+            ..Default::default()
+        });
+        dir_spoof.extensions_mut().insert(non_admin_id);
+        let dir_spoof_err = svc.universal_action(dir_spoof).await.unwrap_err();
+        assert_eq!(dir_spoof_err.code(), tonic::Code::PermissionDenied);
 
         state.shutdown().await;
         let _ = pool.close().await;

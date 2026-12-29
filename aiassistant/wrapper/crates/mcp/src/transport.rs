@@ -1,16 +1,16 @@
-//! Backend transport trait and default `aa edge` UDS + direct `aa-server` gRPC
-//! fallback client powering `aa-mcp` tool calls.
+//! Backend transport trait and default `aia edge` authenticated `wss://` WebSocket +
+//! direct `aa-server` gRPC fallback client powering `aa-mcp` tool calls.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use aa_edge::{
     EdgeError, Mem0CompatHttpRequest, Mem0CompatHttpResponse, ServerGrpcClient,
-    UniversalActionHttpRequest, UniversalActionHttpResponse, edge_uds_post_json,
-    resolve_edge_socket_path,
+    UniversalActionHttpRequest, UniversalActionHttpResponse, edge_ws_call_with_reload,
+    load_edge_bearer_token, load_grpc_bearer_token, resolve_edge_ca_path, resolve_edge_endpoint,
 };
 use aa_protocol::SUPPORTED_API_VERSION;
-use aa_protocol::config::AssistantConfig;
+use aa_protocol::config::{AssistantConfig, AuthMode};
 use aa_protocol::enums::HarnessKind;
 use aa_protocol::proto::RunDistillationRequest;
 use async_trait::async_trait;
@@ -31,11 +31,14 @@ pub trait McpBackend: Send + Sync {
     ) -> Result<Mem0CompatHttpResponse, EdgeError>;
 }
 
-/// Live [`McpBackend`] forwarding requests to `$XDG_RUNTIME_DIR/agentic-assistant-edge.sock`
-/// over HTTP/1.1-over-UDS and falling back to direct `aa-server` gRPC when `aa edge` is absent.
+/// Live [`McpBackend`] forwarding requests to `wss://127.0.0.1:3848/v1/ws` with JWT auth
+/// and falling back to direct `aa-server` gRPC only when `aia edge` is unreachable.
 #[derive(Debug, Clone)]
 pub struct EdgeOrGrpcBackend {
-    edge_socket: PathBuf,
+    edge_endpoint: String,
+    edge_ca_path: PathBuf,
+    auth_mode: AuthMode,
+    explicit_edge_token: Option<Option<String>>,
     grpc: ServerGrpcClient,
     default_harness: HarnessKind,
     timeout: Duration,
@@ -43,20 +46,52 @@ pub struct EdgeOrGrpcBackend {
 
 impl EdgeOrGrpcBackend {
     /// Constructs a new [`EdgeOrGrpcBackend`] from resolved [`AssistantConfig`] and an
-    /// optional OIDC bearer token.
+    /// optional gRPC bearer token. Edge WSS JWTs reload dynamically per call unless
+    /// explicitly pinned via [`Self::with_edge_token`].
     pub fn new(config: &AssistantConfig, bearer_token: Option<String>) -> Self {
         Self {
-            edge_socket: resolve_edge_socket_path(),
+            edge_endpoint: resolve_edge_endpoint(Some(&config.wrapper)),
+            edge_ca_path: resolve_edge_ca_path(Some(&config.wrapper)),
+            auth_mode: config.auth.mode,
+            explicit_edge_token: None,
             grpc: ServerGrpcClient::new(config.wrapper.clone(), bearer_token),
             default_harness: config.wrapper.default_harness,
             timeout: Duration::from_millis(config.wrapper.request_timeout_ms.max(1_000)),
         }
     }
 
-    /// Overrides the edge UDS socket path (primarily for testing).
-    pub fn with_edge_socket(mut self, socket_path: PathBuf) -> Self {
-        self.edge_socket = socket_path;
+    /// Overrides the edge `wss://` endpoint URL (primarily for testing).
+    pub fn with_edge_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.edge_endpoint = endpoint.into();
         self
+    }
+
+    /// Overrides the trusted edge CA certificate PEM path (primarily for testing).
+    pub fn with_edge_ca_path(mut self, ca_path: PathBuf) -> Self {
+        self.edge_ca_path = ca_path;
+        self
+    }
+
+    /// Overrides the edge bearer JWT (primarily for testing).
+    pub fn with_edge_token(mut self, token: Option<String>) -> Self {
+        self.explicit_edge_token = Some(token.filter(|t| !t.trim().is_empty()));
+        self
+    }
+
+    fn active_edge_token(&self) -> Option<String> {
+        match &self.explicit_edge_token {
+            Some(explicit) => explicit.clone(),
+            None => load_edge_bearer_token(self.auth_mode),
+        }
+    }
+
+    fn grpc_client(&self) -> ServerGrpcClient {
+        if self.auth_mode == AuthMode::Oidc
+            && let Some(tok) = load_grpc_bearer_token(AuthMode::Oidc)
+        {
+            return self.grpc.with_bearer_token(Some(tok));
+        }
+        self.grpc.clone()
     }
 }
 
@@ -66,23 +101,25 @@ impl McpBackend for EdgeOrGrpcBackend {
         &self,
         req: UniversalActionHttpRequest,
     ) -> Result<UniversalActionHttpResponse, EdgeError> {
-        if self.edge_socket.exists() {
-            match edge_uds_post_json::<_, UniversalActionHttpResponse>(
-                &self.edge_socket,
-                "/v1/action",
-                &req,
-                self.timeout,
-            )
-            .await
-            {
-                Ok(resp) => return Ok(resp),
-                Err(err) if err.is_unavailable() => {
-                    tracing::debug!(error = %err, "aa edge socket unavailable; falling back to direct gRPC");
-                }
-                Err(err) => return Err(err),
+        match edge_ws_call_with_reload::<_, UniversalActionHttpResponse, _>(
+            &self.edge_endpoint,
+            Some(&self.edge_ca_path),
+            || self.active_edge_token(),
+            self.explicit_edge_token.is_none(),
+            "action",
+            &req,
+            self.timeout,
+        )
+        .await
+        {
+            Ok(resp) => return Ok(resp),
+            Err(err) if err.is_unavailable() => {
+                tracing::debug!(error = %err, "aia edge WSS unavailable; falling back to direct gRPC");
             }
+            Err(err) => return Err(err),
         }
 
+        let grpc = self.grpc_client();
         if req.verb.trim().eq_ignore_ascii_case("distill") {
             let distill_req = RunDistillationRequest {
                 api_version: SUPPORTED_API_VERSION.to_string(),
@@ -102,8 +139,7 @@ impl McpBackend for EdgeOrGrpcBackend {
                 dry_run: req.attributes.get("dry_run").is_some_and(|v| v == "true"),
                 auto_propose_rules: true,
             };
-            let res = self
-                .grpc
+            let res = grpc
                 .run_distillation(distill_req, Some(self.timeout.max(Duration::from_secs(15))))
                 .await?;
             let total = u32::try_from(
@@ -134,8 +170,7 @@ impl McpBackend for EdgeOrGrpcBackend {
             });
         }
 
-        let resp = self
-            .grpc
+        let resp = grpc
             .universal_action(req.into_proto(self.default_harness), Some(self.timeout))
             .await?;
         Ok(resp.into())
@@ -145,27 +180,49 @@ impl McpBackend for EdgeOrGrpcBackend {
         &self,
         req: Mem0CompatHttpRequest,
     ) -> Result<Mem0CompatHttpResponse, EdgeError> {
-        if self.edge_socket.exists() {
-            match edge_uds_post_json::<_, Mem0CompatHttpResponse>(
-                &self.edge_socket,
-                "/v1/mem0",
-                &req,
-                self.timeout,
-            )
-            .await
-            {
-                Ok(resp) => return Ok(resp),
-                Err(err) if err.is_unavailable() => {
-                    tracing::debug!(error = %err, "aa edge socket unavailable; falling back to direct gRPC");
-                }
-                Err(err) => return Err(err),
+        match edge_ws_call_with_reload::<_, Mem0CompatHttpResponse, _>(
+            &self.edge_endpoint,
+            Some(&self.edge_ca_path),
+            || self.active_edge_token(),
+            self.explicit_edge_token.is_none(),
+            "mem0",
+            &req,
+            self.timeout,
+        )
+        .await
+        {
+            Ok(resp) => return Ok(resp),
+            Err(err) if err.is_unavailable() => {
+                tracing::debug!(error = %err, "aia edge WSS unavailable; falling back to direct gRPC");
             }
+            Err(err) => return Err(err),
         }
 
         let resp = self
-            .grpc
+            .grpc_client()
             .mem0_compat(req.into_proto(self.default_harness), Some(self.timeout))
             .await?;
         Ok(resp.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_does_not_pin_grpc_bearer_token_as_explicit_edge_token() {
+        let cfg = AssistantConfig::default();
+        let backend = EdgeOrGrpcBackend::new(&cfg, Some("grpc-startup-token".to_string()));
+        assert!(backend.explicit_edge_token.is_none());
+
+        let pinned = backend.with_edge_token(Some("pinned-edge-jwt".to_string()));
+        assert_eq!(
+            pinned.active_edge_token().as_deref(),
+            Some("pinned-edge-jwt")
+        );
+
+        let cleared = EdgeOrGrpcBackend::new(&cfg, None).with_edge_token(None);
+        assert_eq!(cleared.active_edge_token(), None);
     }
 }

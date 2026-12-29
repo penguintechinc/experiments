@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v aa >/dev/null 2>&1 && exec aa hook claude SessionStart || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "command": "command -v aia >/dev/null 2>&1 && exec aia hook claude SessionStart || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
             "timeout": 10
           }
         ]
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v aa >/dev/null 2>&1 && exec aa hook claude UserPromptSubmit || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "command": "command -v aia >/dev/null 2>&1 && exec aia hook claude UserPromptSubmit || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
             "timeout": 10
           }
         ]
@@ -29,7 +29,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v aa >/dev/null 2>&1 && exec aa hook claude PreToolUse || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "command": "command -v aia >/dev/null 2>&1 && exec aia hook claude PreToolUse || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
             "timeout": 10
           }
         ]
@@ -41,7 +41,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v aa >/dev/null 2>&1 && exec aa hook claude PostToolUse || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "command": "command -v aia >/dev/null 2>&1 && exec aia hook claude PostToolUse || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
             "timeout": 10
           }
         ]
@@ -52,7 +52,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v aa >/dev/null 2>&1 && exec aa hook claude PreCompact || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "command": "command -v aia >/dev/null 2>&1 && exec aia hook claude PreCompact || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
             "timeout": 10
           }
         ]
@@ -63,7 +63,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v aa >/dev/null 2>&1 && exec aa hook claude PostCompact || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "command": "command -v aia >/dev/null 2>&1 && exec aia hook claude PostCompact || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
             "timeout": 10
           }
         ]
@@ -74,7 +74,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v aa >/dev/null 2>&1 && exec aa hook claude Stop || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "command": "command -v aia >/dev/null 2>&1 && exec aia hook claude Stop || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
             "timeout": 10
           }
         ]
@@ -85,7 +85,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v aa >/dev/null 2>&1 && exec aa hook claude SubagentStart || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "command": "command -v aia >/dev/null 2>&1 && exec aia hook claude SubagentStart || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
             "timeout": 10
           }
         ]
@@ -96,7 +96,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v aa >/dev/null 2>&1 && exec aa hook claude SubagentStop || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
+            "command": "command -v aia >/dev/null 2>&1 && exec aia hook claude SubagentStop || { cat >/dev/null 2>&1 || true; printf '{}\\n'; }",
             "timeout": 10
           }
         ]
