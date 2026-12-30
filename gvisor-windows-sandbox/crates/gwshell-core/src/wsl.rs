@@ -168,8 +168,10 @@ pub struct WslLaunchPlan {
     pub wsl_workdir: String,
     /// Path to `gwshell-wsl-entry` inside WSL.
     pub wsl_entry: String,
-    /// Optional agent name (`claude`, `codex`, `agy`, `opencode`).
+    /// Optional agent name (`claude`, `codex`, `agy`, `opencode`, `hermes`).
     pub agent: Option<String>,
+    /// Optional reusable persistent session key forwarded to `gshell run --persist`.
+    pub persist: Option<String>,
     /// Bind mounts forwarded to `gshell run --mount`.
     pub mounts: Vec<MountSpec>,
     /// Non-secret env vars passed via `gshell run --env`.
@@ -212,7 +214,7 @@ pub fn build_wsl_cleanup_secrets_args(distro: &str, wsl_entry: &str, token: &str
     ]
 }
 
-/// Builds `wsl.exe` arguments forwarding a `gshell <plugin|mcp|harness>` subcommand via `--exec`.
+/// Builds `wsl.exe` arguments forwarding a `gshell <plugin|mcp|harness|ps|stop|clean|daemon|session>` subcommand via `--exec`.
 pub fn build_wsl_gshell_subcommand_args(
     distro: &str,
     wsl_entry: &str,
@@ -265,6 +267,23 @@ pub fn build_direct_gshell_subcommand_args(
     args
 }
 
+/// Builds `wsl.exe` arguments managing the WSL `penguintech-gshelld.service` unit via `--exec`.
+pub fn build_wsl_service_args(distro: &str, wsl_entry: &str, verb: &str) -> Vec<String> {
+    let mut args = vec![
+        "--distribution".to_string(),
+        distro.to_string(),
+        "--exec".to_string(),
+        wsl_entry.to_string(),
+    ];
+    args.extend(build_direct_service_args(verb));
+    args
+}
+
+/// Builds direct `gwshell-wsl-entry --service <verb>` arguments when inside WSL.
+pub fn build_direct_service_args(verb: &str) -> Vec<String> {
+    vec!["--service".to_string(), verb.to_string()]
+}
+
 /// Builds the `wsl.exe` command invocation using `--exec` so WSL never runs a shell.
 pub fn build_wsl_command(plan: &WslLaunchPlan) -> WslInvocation {
     let mut args = vec![
@@ -282,6 +301,10 @@ pub fn build_wsl_command(plan: &WslLaunchPlan) -> WslInvocation {
     if let Some(ref agent) = plan.agent {
         args.push("--agent".to_string());
         args.push(agent.clone());
+    }
+    if let Some(ref persist) = plan.persist {
+        args.push("--persist".to_string());
+        args.push(persist.clone());
     }
     for mount in &plan.mounts {
         args.push("--mount".to_string());
@@ -309,6 +332,10 @@ pub fn build_direct_wsl_entry_command(plan: &WslLaunchPlan) -> WslInvocation {
     if let Some(ref agent) = plan.agent {
         args.push("--agent".to_string());
         args.push(agent.clone());
+    }
+    if let Some(ref persist) = plan.persist {
+        args.push("--persist".to_string());
+        args.push(persist.clone());
     }
     for mount in &plan.mounts {
         args.push("--mount".to_string());
@@ -371,6 +398,7 @@ mod tests {
             wsl_workdir: "/mnt/c/Users/Alice/proj".to_string(),
             wsl_entry: "gwshell-wsl-entry".to_string(),
             agent: Some("claude".to_string()),
+            persist: Some("hermes-win".to_string()),
             mounts: vec![MountSpec {
                 source_wsl: "/mnt/c/Users/Alice/proj".to_string(),
                 guest_path: "/mnt/c/Users/Alice/proj".to_string(),
@@ -384,6 +412,8 @@ mod tests {
         assert!(!inv.host_env.contains_key("WSLENV"));
         assert!(inv.args.contains(&"--exec".to_string()));
         assert!(inv.args.contains(&"--consume-secrets".to_string()));
+        assert!(inv.args.contains(&"--persist".to_string()));
+        assert!(inv.args.contains(&"hermes-win".to_string()));
         assert!(inv.args.contains(&"--distribution".to_string()));
         assert!(inv.args.contains(&"Ubuntu".to_string()));
         let exec_idx = inv
@@ -426,6 +456,7 @@ mod tests {
             wsl_workdir: "/home/alice/proj".to_string(),
             wsl_entry: "gwshell-wsl-entry".to_string(),
             agent: None,
+            persist: None,
             mounts: Vec::new(),
             guest_env: BTreeMap::new(),
             secret_token: None,
@@ -449,5 +480,23 @@ mod tests {
         assert!(sub.contains(&"arm64".to_string()));
         assert!(sub.contains(&"--win-userprofile-wsl".to_string()));
         assert!(sub.ends_with(&["--".to_string(), "list".to_string(), "--json".to_string()]));
+
+        let svc =
+            build_wsl_service_args("Ubuntu", "/home/alice/.local/bin/gwshell-wsl-entry", "show");
+        assert_eq!(
+            svc,
+            vec![
+                "--distribution",
+                "Ubuntu",
+                "--exec",
+                "/home/alice/.local/bin/gwshell-wsl-entry",
+                "--service",
+                "show"
+            ]
+        );
+        assert_eq!(
+            build_direct_service_args("restart"),
+            vec!["--service", "restart"]
+        );
     }
 }

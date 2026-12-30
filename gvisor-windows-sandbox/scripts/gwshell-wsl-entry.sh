@@ -60,14 +60,35 @@ main() {
     exit 0
   fi
 
+  if [ "$#" -ge 2 ] && [ "$1" = "--service" ]; then
+    shift
+    local svc_verb="$1"
+    if [ "$#" -ne 1 ]; then
+      printf 'gwshell-wsl-entry: --service accepts exactly one verb (show, start, stop, or restart)\n' >&2
+      exit 2
+    fi
+    case "$svc_verb" in
+      show)
+        exec systemctl --user show -p LoadState,ActiveState,MainPID penguintech-gshelld.service
+        ;;
+      start|stop|restart)
+        exec systemctl --user "$svc_verb" penguintech-gshelld.service
+        ;;
+      *)
+        printf 'gwshell-wsl-entry: invalid --service verb %s (expected show, start, stop, or restart)\n' "$svc_verb" >&2
+        exit 2
+        ;;
+    esac
+  fi
+
   if [ "$#" -ge 2 ] && [ "$1" = "--gshell-subcommand" ]; then
     shift
     local subcmd="$1"
     shift
     case "$subcmd" in
-      plugin|mcp|harness) ;;
+      plugin|mcp|harness|kube|ps|stop|clean|daemon|session) ;;
       *)
-        printf 'gwshell-wsl-entry: unsupported subcommand %s (expected plugin, mcp, or harness)\n' "$subcmd" >&2
+        printf 'gwshell-wsl-entry: unsupported subcommand %s (expected plugin, mcp, harness, kube, ps, stop, clean, daemon, or session)\n' "$subcmd" >&2
         exit 2
         ;;
     esac
@@ -347,7 +368,36 @@ os.execvp(gshell_bin, [gshell_bin, "run", *forward_args])'
     exec python3 -c "$py_entry" "$GSHELL_BIN" "$@"
   fi
 
-  exec "$GSHELL_BIN" run "$@"
+  local persist_name=""
+  local -a forward_run_args=()
+  local after_sep=0
+  while [ "$#" -gt 0 ]; do
+    if [ "$after_sep" = "1" ]; then
+      forward_run_args+=("$1")
+      shift
+      continue
+    fi
+    case "$1" in
+      --)
+        after_sep=1
+        forward_run_args+=("$1")
+        shift
+        ;;
+      --persist)
+        [ "$#" -ge 2 ] || { printf 'gwshell-wsl-entry: --persist requires a session name\n' >&2; exit 2; }
+        persist_name="$2"
+        shift 2
+        ;;
+      *)
+        forward_run_args+=("$1")
+        shift
+        ;;
+    esac
+  done
+  if [ -n "$persist_name" ]; then
+    exec "$GSHELL_BIN" run --persist "$persist_name" ${forward_run_args[@]+"${forward_run_args[@]}"}
+  fi
+  exec "$GSHELL_BIN" run ${forward_run_args[@]+"${forward_run_args[@]}"}
 }
 
 main "$@"

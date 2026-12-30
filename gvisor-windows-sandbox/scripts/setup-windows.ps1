@@ -15,6 +15,7 @@ param(
   [string]$Profile = "penguintech",
   [switch]$WithWine,
   [switch]$SkipOrca,
+  [switch]$SkipOrcaPlugin,
   [switch]$ForceOrca,
   [switch]$DryRun
 )
@@ -64,6 +65,9 @@ if ($DryRun) {
   Write-Host "[INFO]  [dry-run] Would install gwshell-wrap-{claude,codex,agy,opencode}.cmd into $InstallDir"
   if (-not $SkipOrca) {
     Write-Host "[INFO]  [dry-run] Would wire Windows Orca IDE via scripts/setup-orca-windows.py"
+  }
+  if (-not $SkipOrcaPlugin) {
+    Write-Host "[INFO]  [dry-run] Would install Orca plugin via scripts/setup-orca-plugin.ps1 -SkipIfNotRunning"
   }
   exit 0
 }
@@ -115,6 +119,15 @@ if (-not $SkipOrca) {
   & python3 @pyArgs
   if ($LASTEXITCODE -ne 0) {
     throw "setup-orca-windows.py failed with exit code $LASTEXITCODE"
+  }
+}
+
+if (-not $SkipOrcaPlugin) {
+  $pluginPs1 = Join-Path $RepoRoot "scripts\setup-orca-plugin.ps1"
+  try {
+    & $pluginPs1 -SkipIfNotRunning
+  } catch {
+    Write-Warning "Orca plugin install failed; gwshell setup itself is complete. Retry with: .\scripts\setup-orca-plugin.ps1"
   }
 }
 
