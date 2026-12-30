@@ -10,9 +10,9 @@ use std::time::Instant;
 use aa_agent::{TurnReviewJob, parse_inline_directives};
 use aa_auth::{AuthenticatedIdentity, extract_and_verify_context};
 use aa_db::{
-    CreateArchRuleInput, CreateBoardInput, CreateHandoffInput, CreateTaskInput,
-    CreateTaskNoteInput, HybridRecallQuery, RecalledMemory, TaskFilter, TaskRecord,
-    UpdateTaskInput, UpsertPreferenceInput,
+    CreateArchRuleInput, CreateBoardInput, CreateForumPostInput, CreateHandoffInput,
+    CreateTaskInput, CreateTaskNoteInput, HybridRecallQuery, RecalledMemory,
+    SendDirectMessageInput, TaskFilter, TaskRecord, UpdateTaskInput, UpsertPreferenceInput,
 };
 use aa_distiller::{
     DistillOptions, approve_and_write_skill, dismiss_candidate, promote_rule_proposal,
@@ -21,8 +21,8 @@ use aa_distiller::{
 use aa_guardrails::validate_rule_pattern;
 use aa_protocol::SUPPORTED_API_VERSION;
 use aa_protocol::enums::{
-    DomainCode, HarnessKind, NoteKindCode, PackageStatusCode, PriorityCode, ScopeCode,
-    SeverityCode, TaskStatusCode,
+    AuthorKindCode, DomainCode, ForumPostKindCode, HarnessKind, NoteKindCode, PackageStatusCode,
+    PriorityCode, ScopeCode, SeverityCode, TaskStatusCode,
 };
 use aa_protocol::proto::{
     self, AssistantEvent, CreateHandoffRequest, CreateHandoffResponse, EvaluateDocumentRequest,
@@ -35,10 +35,14 @@ use aa_protocol::proto::{
 use aa_protocol::validate_api_version;
 use metrics::{counter, histogram};
 use serde_json::json;
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
-use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream, UnixListenerStream};
+#[cfg(unix)]
+use tokio_stream::wrappers::UnixListenerStream;
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{Request, Response, Status};
 use tonic_health::server::health_reporter;
 use tower::ServiceBuilder;
@@ -151,7 +155,7 @@ impl AssistantService for GrpcAssistantService {
             );
         }
 
-        let (_board, active_task, dirty_watches) = if modes.tpm {
+        let (board, active_task, dirty_watches) = if modes.tpm {
             self.state
                 .apply_auto_kanban_for_hook(
                     &db,
@@ -163,16 +167,41 @@ impl AssistantService for GrpcAssistantService {
                 .await
                 .map_err(Status::from)?
         } else {
-            let watches = db.list_doc_watches(None).await.map_err(DaemonError::from)?;
+            let ws_hint =
+                (!ctx.workspace_root.trim().is_empty()).then_some(ctx.workspace_root.trim());
+            let watches = db
+                .list_doc_watches(ws_hint)
+                .await
+                .map_err(DaemonError::from)?;
             (None, None, watches)
         };
+
+        let canonical_ws = if let Some(ref b) = board
+            && !b.workspace_path.trim().is_empty()
+        {
+            b.workspace_path.clone()
+        } else if !ctx.workspace_root.trim().is_empty() {
+            let gi = crate::git::discover_git_info(&ctx.workspace_root).await;
+            if !gi.workspace_root.trim().is_empty() {
+                gi.workspace_root
+            } else {
+                ctx.workspace_root.trim().to_string()
+            }
+        } else {
+            String::new()
+        };
+        let canonical_ws_opt = (!canonical_ws.is_empty()).then_some(canonical_ws.as_str());
 
         if modes.dev {
             self.state
                 .maybe_scan_code_graph_for_hook(
                     &db,
                     &identity.tenant_public_id.to_string(),
-                    &ctx.workspace_root,
+                    if canonical_ws.is_empty() {
+                        &ctx.workspace_root
+                    } else {
+                        &canonical_ws
+                    },
                     &hook_lower,
                     &req.changed_paths,
                     &req.command_line,
@@ -180,13 +209,29 @@ impl AssistantService for GrpcAssistantService {
                 .await;
         }
 
-        let open_tasks = db
-            .list_tasks(TaskFilter {
+        let repo_board_id = if let Some(ref b) = board {
+            Some(b.public_id)
+        } else if let Some(ws) = canonical_ws_opt {
+            db.list_boards()
+                .await
+                .map_err(DaemonError::from)?
+                .into_iter()
+                .find(|b| b.workspace_path == ws)
+                .map(|b| b.public_id)
+        } else {
+            None
+        };
+        let open_tasks = if repo_board_id.is_some() || canonical_ws_opt.is_none() {
+            db.list_tasks(TaskFilter {
+                board_public_id: repo_board_id,
                 status_code: Some(TaskStatusCode::InProgress),
                 ..Default::default()
             })
             .await
-            .map_err(DaemonError::from)?;
+            .map_err(DaemonError::from)?
+        } else {
+            Vec::new()
+        };
 
         let mut pane_paths = req.changed_paths.clone();
         if !req.active_file_path.trim().is_empty() && !pane_paths.contains(&req.active_file_path) {
@@ -196,7 +241,7 @@ impl AssistantService for GrpcAssistantService {
             RecordPaneActivityInput {
                 tenant_id: identity.tenant_public_id.to_string(),
                 team_id: team_hint.unwrap_or("default").to_string(),
-                workspace_id: ctx.workspace_root.clone(),
+                workspace_id: canonical_ws.clone(),
                 pane_id: ctx.pane_id.clone(),
                 session_id: ctx.session_id.clone(),
                 harness,
@@ -215,7 +260,7 @@ impl AssistantService for GrpcAssistantService {
             radar
                 .peer_activities
                 .iter()
-                .map(|p| p.to_proto(&ctx.workspace_root))
+                .map(|p| p.to_proto(&canonical_ws))
                 .collect()
         } else {
             Vec::new()
@@ -228,12 +273,12 @@ impl AssistantService for GrpcAssistantService {
                 .list_active(&identity.tenant_public_id.to_string(), team_hint)
                 .into_iter()
                 .find(|p| p.pane_id == ctx.pane_id);
-            let proto_act = own_snap.map(|s| s.to_proto(&ctx.workspace_root));
+            let proto_act = own_snap.map(|s| s.to_proto(&canonical_ws));
             self.state.event_bus().publish_with_proto(
                 identity.tenant_public_id.to_string(),
                 team_hint.unwrap_or("default"),
                 EventOrigin {
-                    workspace_id: ctx.workspace_root.clone(),
+                    workspace_id: canonical_ws.clone(),
                     session_id: ctx.session_id.clone(),
                     pane_id: ctx.pane_id.clone(),
                 },
@@ -286,6 +331,12 @@ impl AssistantService for GrpcAssistantService {
             .find(|kv| kv.key == "parent_session_id")
             .map(|kv| kv.value.trim().to_string())
             .filter(|s| !s.is_empty());
+        let root_session_id = req
+            .metadata
+            .iter()
+            .find(|kv| kv.key == "root_session_id")
+            .map(|kv| kv.value.trim().to_string())
+            .filter(|s| !s.is_empty());
         let subagent_id = req
             .metadata
             .iter()
@@ -298,25 +349,114 @@ impl AssistantService for GrpcAssistantService {
             .find(|kv| kv.key == "agent_type")
             .map(|kv| kv.value.trim().to_string())
             .unwrap_or_default();
+        let invocation_num = req
+            .metadata
+            .iter()
+            .find(|kv| kv.key == "invocation_num")
+            .and_then(|kv| kv.value.trim().parse::<u64>().ok());
+        let is_turn_start_invocation = invocation_num.is_none_or(|n| n == 0);
+        let is_subagent = parent_session_id.is_some() && subagent_id.is_some();
 
         if let (Some(parent_sid), Some(aid)) =
             (parent_session_id.as_deref(), subagent_id.as_deref())
         {
+            let clean_prompt = crate::state::clean_prompt_for_title(&req.prompt_text);
             let action_summary = if matches!(
                 hook_lower.as_str(),
-                "subagentstart" | "subagent_start" | "subagentstop" | "subagent_stop"
-            ) && !req.prompt_text.trim().is_empty()
+                "subagentstart"
+                    | "subagent_start"
+                    | "sessionstart"
+                    | "session_start"
+                    | "preinvocation"
+                    | "pre_invocation"
+            ) && !clean_prompt.is_empty()
             {
-                req.prompt_text.trim().chars().take(240).collect()
+                clean_prompt.chars().take(240).collect()
+            } else if matches!(
+                hook_lower.as_str(),
+                "subagentstop" | "subagent_stop" | "stop" | "postinvocation" | "post_invocation"
+            ) {
+                if !req.tool_output_summary.trim().is_empty() {
+                    req.tool_output_summary.trim().chars().take(240).collect()
+                } else if !clean_prompt.is_empty() {
+                    clean_prompt.chars().take(240).collect()
+                } else {
+                    String::new()
+                }
             } else {
                 summarize_activity(&req)
             };
-            if let Some(rep) =
-                self.state
+            let tracker_input = RecordSubagentEventInput {
+                tenant_id: identity.tenant_public_id.to_string(),
+                parent_session_id: parent_sid.to_string(),
+                agent_id: aid.to_string(),
+                agent_type: subagent_type.clone(),
+                hook_lower: hook_lower.clone(),
+                action_summary: action_summary.clone(),
+                touched_paths: pane_paths.clone(),
+                auto_task_id: own_auto_task_id,
+                now_ms: req.timestamp_unix_ms,
+            };
+            if let Some(rep) = self.state.subagent_tracker().record_event(tracker_input)
+                && rep.needs_handoff_persist
+            {
+                persist_subagent_handoff(
+                    &db,
+                    self.state.event_bus(),
+                    team_hint.unwrap_or("default"),
+                    &ctx,
+                    &canonical_ws,
+                    parent_sid,
+                    harness,
+                    &rep,
+                )
+                .await;
+                mirror_subagent_forum_post(
+                    &db,
+                    self.state.event_bus(),
+                    team_hint.unwrap_or("default"),
+                    &canonical_ws,
+                    aid,
+                    harness,
+                    ForumPostKindCode::Handoff,
+                    if !rep.stop_summary.is_empty() {
+                        &rep.stop_summary
+                    } else {
+                        &rep.task_summary
+                    },
+                    &rep.touched_files,
+                    rep.auto_task_id,
+                )
+                .await;
+            }
+            if matches!(hook_lower.as_str(), "posttooluse" | "post_tool_use")
+                && is_message_or_swarm_tool(&req.tool_name)
+                && !canonical_ws.is_empty()
+                && !req.tool_output_summary.trim().is_empty()
+            {
+                mirror_subagent_forum_post(
+                    &db,
+                    self.state.event_bus(),
+                    team_hint.unwrap_or("default"),
+                    &canonical_ws,
+                    aid,
+                    harness,
+                    ForumPostKindCode::Update,
+                    req.tool_output_summary.trim(),
+                    &pane_paths,
+                    own_auto_task_id,
+                )
+                .await;
+            }
+            if let Some(root_sid) = root_session_id.as_deref()
+                && root_sid != parent_sid
+            {
+                let _ = self
+                    .state
                     .subagent_tracker()
                     .record_event(RecordSubagentEventInput {
                         tenant_id: identity.tenant_public_id.to_string(),
-                        parent_session_id: parent_sid.to_string(),
+                        parent_session_id: root_sid.to_string(),
                         agent_id: aid.to_string(),
                         agent_type: subagent_type.clone(),
                         hook_lower: hook_lower.clone(),
@@ -324,12 +464,10 @@ impl AssistantService for GrpcAssistantService {
                         touched_paths: pane_paths.clone(),
                         auto_task_id: own_auto_task_id,
                         now_ms: req.timestamp_unix_ms,
-                    })
-                && rep.needs_handoff_persist
-            {
-                persist_subagent_handoff(&db, &ctx, parent_sid, harness, &rep).await;
+                    });
             }
-        } else if matches!(
+        }
+        if matches!(
             hook_lower.as_str(),
             "sessionstart"
                 | "session_start"
@@ -337,6 +475,8 @@ impl AssistantService for GrpcAssistantService {
                 | "user_prompt_submit"
                 | "preinvocation"
                 | "pre_invocation"
+                | "postinvocation"
+                | "post_invocation"
                 | "posttooluse"
                 | "post_tool_use"
                 | "precompact"
@@ -350,7 +490,17 @@ impl AssistantService for GrpcAssistantService {
             if !subagent_reports.is_empty() {
                 for rep in &subagent_reports {
                     if rep.needs_handoff_persist {
-                        persist_subagent_handoff(&db, &ctx, &ctx.session_id, harness, rep).await;
+                        persist_subagent_handoff(
+                            &db,
+                            self.state.event_bus(),
+                            team_hint.unwrap_or("default"),
+                            &ctx,
+                            &canonical_ws,
+                            &ctx.session_id,
+                            harness,
+                            rep,
+                        )
+                        .await;
                     }
                     if rep.status == SubagentStatus::CrashedOrStalled
                         && let Some(task_id) = rep.auto_task_id
@@ -400,8 +550,11 @@ impl AssistantService for GrpcAssistantService {
                             &ctx.session_id,
                             HybridRecallQuery {
                                 query_text: query,
-                                workspace_path: (!ctx.workspace_root.is_empty())
-                                    .then(|| ctx.workspace_root.clone()),
+                                workspace_path: canonical_ws_opt.map(ToString::to_string),
+                                session_id: (!ctx.session_id.trim().is_empty())
+                                    .then(|| ctx.session_id.clone()),
+                                pane_id: (!ctx.pane_id.trim().is_empty())
+                                    .then(|| ctx.pane_id.clone()),
                                 modes: modes.clone(),
                                 limit: 8,
                                 ..Default::default()
@@ -455,8 +608,11 @@ impl AssistantService for GrpcAssistantService {
                             &ctx.session_id,
                             HybridRecallQuery {
                                 query_text: req.prompt_text.clone(),
-                                workspace_path: (!ctx.workspace_root.is_empty())
-                                    .then(|| ctx.workspace_root.clone()),
+                                workspace_path: canonical_ws_opt.map(ToString::to_string),
+                                session_id: (!ctx.session_id.trim().is_empty())
+                                    .then(|| ctx.session_id.clone()),
+                                pane_id: (!ctx.pane_id.trim().is_empty())
+                                    .then(|| ctx.pane_id.clone()),
                                 modes: modes.clone(),
                                 limit: 10,
                                 ..Default::default()
@@ -506,7 +662,7 @@ impl AssistantService for GrpcAssistantService {
                     let _ = self.state.worker().try_enqueue(TurnReviewJob {
                         scope: db.scope().clone(),
                         modes: modes.clone(),
-                        workspace_root: ctx.workspace_root.clone(),
+                        workspace_root: canonical_ws.clone(),
                         session_id: ctx.session_id.clone(),
                         pane_id: ctx.pane_id.clone(),
                         harness,
@@ -515,6 +671,118 @@ impl AssistantService for GrpcAssistantService {
                         tool_name: None,
                         command_line: None,
                         changed_paths: req.changed_paths.clone(),
+                        git_branch: (!req.git_branch.is_empty()).then(|| req.git_branch.clone()),
+                        active_task_id: active_task.as_ref().map(|t| t.public_id),
+                        board_public_id: active_task.as_ref().map(|t| t.board_public_id),
+                        occurred_at_unix_ms: req.timestamp_unix_ms,
+                    });
+                }
+            }
+            "preinvocation" | "pre_invocation" => {
+                if is_turn_start_invocation {
+                    let query = if !req.prompt_text.trim().is_empty() {
+                        req.prompt_text.clone()
+                    } else if let Some(t) = &active_task {
+                        t.title.clone()
+                    } else {
+                        canonical_ws.clone()
+                    };
+                    if modes.ea || modes.tpm || modes.dev {
+                        let recall = self
+                            .state
+                            .hybrid_recall_and_track(
+                                &db,
+                                &identity.tenant_public_id.to_string(),
+                                &ctx.session_id,
+                                HybridRecallQuery {
+                                    query_text: query,
+                                    workspace_path: canonical_ws_opt.map(ToString::to_string),
+                                    session_id: (!ctx.session_id.trim().is_empty())
+                                        .then(|| ctx.session_id.clone()),
+                                    pane_id: (!ctx.pane_id.trim().is_empty())
+                                        .then(|| ctx.pane_id.clone()),
+                                    modes: modes.clone(),
+                                    limit: 10,
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                            .map_err(Status::from)?;
+                        recalled_memories = recall
+                            .memories
+                            .iter()
+                            .map(RecalledMemory::to_proto)
+                            .collect();
+                        active_handoffs = recall
+                            .pending_handoffs
+                            .iter()
+                            .map(aa_db::HandoffRecord::to_proto)
+                            .collect();
+                        if !recall.open_tasks.is_empty() && suggested_tasks.is_empty() {
+                            suggested_tasks = recall
+                                .open_tasks
+                                .iter()
+                                .map(|t| t.to_proto(&ctx.workspace_root))
+                                .collect();
+                        }
+                        let context_tasks = filter_context_tasks(
+                            &suggested_tasks,
+                            &recall.open_tasks,
+                            own_auto_task_id,
+                            &ctx.workspace_root,
+                        );
+                        let rendered = render_context_block(
+                            &recalled_memories,
+                            &active_handoffs,
+                            &context_tasks,
+                            &recall.graph_edges,
+                            &warnings,
+                            req.token_budget,
+                        );
+                        if !rendered.is_empty() {
+                            injected_sections.push(rendered);
+                        }
+                    }
+
+                    if !req.prompt_text.trim().is_empty() {
+                        let _ = self.state.worker().try_enqueue(TurnReviewJob {
+                            scope: db.scope().clone(),
+                            modes: modes.clone(),
+                            workspace_root: canonical_ws.clone(),
+                            session_id: ctx.session_id.clone(),
+                            pane_id: ctx.pane_id.clone(),
+                            harness,
+                            user_prompt: req.prompt_text.clone(),
+                            assistant_or_tool_output: String::new(),
+                            tool_name: None,
+                            command_line: None,
+                            changed_paths: req.changed_paths.clone(),
+                            git_branch: (!req.git_branch.is_empty())
+                                .then(|| req.git_branch.clone()),
+                            active_task_id: active_task.as_ref().map(|t| t.public_id),
+                            board_public_id: active_task.as_ref().map(|t| t.board_public_id),
+                            occurred_at_unix_ms: req.timestamp_unix_ms,
+                        });
+                    }
+                }
+            }
+            "postinvocation" | "post_invocation" => {
+                if !req.tool_output_summary.trim().is_empty()
+                    || !parse_inline_directives(&req.prompt_text).is_empty()
+                {
+                    let _ = self.state.worker().try_enqueue(TurnReviewJob {
+                        scope: db.scope().clone(),
+                        modes: modes.clone(),
+                        workspace_root: canonical_ws.clone(),
+                        session_id: ctx.session_id.clone(),
+                        pane_id: ctx.pane_id.clone(),
+                        harness,
+                        user_prompt: req.prompt_text.clone(),
+                        assistant_or_tool_output: req.tool_output_summary.clone(),
+                        tool_name: (!req.tool_name.is_empty()).then(|| req.tool_name.clone()),
+                        command_line: (!req.command_line.is_empty())
+                            .then(|| req.command_line.clone()),
+                        changed_paths: pane_paths.clone(),
                         git_branch: (!req.git_branch.is_empty()).then(|| req.git_branch.clone()),
                         active_task_id: active_task.as_ref().map(|t| t.public_id),
                         board_public_id: active_task.as_ref().map(|t| t.board_public_id),
@@ -600,7 +868,7 @@ impl AssistantService for GrpcAssistantService {
                 let _ = self.state.worker().try_enqueue(TurnReviewJob {
                     scope: db.scope().clone(),
                     modes: modes.clone(),
-                    workspace_root: ctx.workspace_root.clone(),
+                    workspace_root: canonical_ws.clone(),
                     session_id: ctx.session_id.clone(),
                     pane_id: ctx.pane_id.clone(),
                     harness,
@@ -622,7 +890,7 @@ impl AssistantService for GrpcAssistantService {
                         &db,
                         &identity.tenant_public_id.to_string(),
                         &ctx.session_id,
-                        &ctx.workspace_root,
+                        &canonical_ws,
                         &dirty_watches,
                     )
                     .await
@@ -652,65 +920,68 @@ impl AssistantService for GrpcAssistantService {
                     });
                 }
 
-                let mut open_stop_issues: Vec<String> = dirty_watches
-                    .iter()
-                    .filter(|w| w.dirty_touches > 0)
-                    .map(|w| {
-                        doc_watch_hits.push(proto::DocWatchHit {
-                            watch_id: w.public_id.to_string(),
-                            doc_path: w.doc_path.clone(),
-                            trigger_file_path: String::new(),
-                            severity_code: w.severity_code.as_i32(),
-                            reason: format!(
-                                "Documentation `{}` has {} untouched code modification(s)",
+                if !is_subagent {
+                    let mut open_stop_issues: Vec<String> = dirty_watches
+                        .iter()
+                        .filter(|w| w.dirty_touches > 0)
+                        .map(|w| {
+                            doc_watch_hits.push(proto::DocWatchHit {
+                                watch_id: w.public_id.to_string(),
+                                doc_path: w.doc_path.clone(),
+                                trigger_file_path: String::new(),
+                                severity_code: w.severity_code.as_i32(),
+                                reason: format!(
+                                    "Documentation `{}` has {} untouched code modification(s)",
+                                    w.doc_path, w.dirty_touches
+                                ),
+                                is_stale: true,
+                            });
+                            format!(
+                                "stale doc watch `{}` (dirty_touches={})",
                                 w.doc_path, w.dirty_touches
-                            ),
-                            is_stale: true,
-                        });
-                        format!(
-                            "stale doc watch `{}` (dirty_touches={})",
-                            w.doc_path, w.dirty_touches
-                        )
-                    })
-                    .collect();
+                            )
+                        })
+                        .collect();
 
-                let diag_msgs = self.state.get_session_diagnostics(
-                    &identity.tenant_public_id.to_string(),
-                    &ctx.session_id,
-                );
-                open_stop_issues.extend(diag_msgs);
-
-                for issue in &open_stop_issues {
-                    warnings.push(issue.clone());
-                }
-
-                if modes.tpm
-                    && !open_stop_issues.is_empty()
-                    && self.state.flag_client().stop_nag_enabled()
-                {
-                    let is_first = self.state.stop_nag_tracker().claim_first_nag(
+                    let diag_msgs = self.state.get_session_diagnostics(
                         &identity.tenant_public_id.to_string(),
                         &ctx.session_id,
-                        turn_id,
                     );
-                    if is_first {
-                        allow = false;
-                        block_reason = format!(
-                            "[TPM] Open checks require attention before stopping (run Stop again in this turn to override): {}",
-                            open_stop_issues.join("; ")
+                    open_stop_issues.extend(diag_msgs);
+
+                    for issue in &open_stop_issues {
+                        warnings.push(issue.clone());
+                    }
+
+                    if modes.tpm
+                        && !open_stop_issues.is_empty()
+                        && self.state.flag_client().stop_nag_enabled()
+                    {
+                        let is_first = self.state.stop_nag_tracker().claim_first_nag(
+                            &identity.tenant_public_id.to_string(),
+                            &ctx.session_id,
+                            turn_id,
                         );
+                        if is_first {
+                            allow = false;
+                            block_reason = format!(
+                                "[TPM] Open checks require attention before stopping (run Stop again in this turn to override): {}",
+                                open_stop_issues.join("; ")
+                            );
+                        }
                     }
                 }
 
                 if allow && modes.tpm {
                     self.state
-                        .complete_auto_task_for_session(
+                        .complete_auto_task_for_session_with_fallback(
                             &db,
                             &identity.tenant_public_id.to_string(),
                             team_hint.unwrap_or("default"),
                             &ctx,
                             (!ctx.workspace_root.trim().is_empty())
                                 .then_some(ctx.workspace_root.as_str()),
+                            !is_subagent,
                         )
                         .await
                         .map_err(Status::from)?;
@@ -741,13 +1012,14 @@ impl AssistantService for GrpcAssistantService {
                 if modes.tpm {
                     let _ = self
                         .state
-                        .complete_auto_task_for_session(
+                        .complete_auto_task_for_session_with_fallback(
                             &db,
                             &identity.tenant_public_id.to_string(),
                             team_hint.unwrap_or("default"),
                             &ctx,
                             (!ctx.workspace_root.trim().is_empty())
                                 .then_some(ctx.workspace_root.as_str()),
+                            false,
                         )
                         .await;
                 }
@@ -769,6 +1041,75 @@ impl AssistantService for GrpcAssistantService {
             }
             other => {
                 debug!(hook_event = other, "processed auxiliary hook event");
+            }
+        }
+
+        if matches!(
+            hook_lower.as_str(),
+            "sessionstart"
+                | "session_start"
+                | "userpromptsubmit"
+                | "user_prompt_submit"
+                | "preinvocation"
+                | "pre_invocation"
+                | "postinvocation"
+                | "post_invocation"
+        ) {
+            if let Some(ws) = canonical_ws_opt
+                && let Ok(posts) = db.list_forum_posts(ws, None, None, 6).await
+                && !posts.is_empty()
+            {
+                let mut lines = vec!["Intra-Repo Forum Updates:".to_string()];
+                for p in posts {
+                    let prefix = if p.pinned || p.author_kind == AuthorKindCode::Operator {
+                        "[OPERATOR PINNED] "
+                    } else {
+                        ""
+                    };
+                    lines.push(format!(
+                        "- {prefix}[#{}/{}] ({}): {}",
+                        p.topic_slug,
+                        p.post_kind.as_str(),
+                        p.author_id,
+                        first_line_truncated(&p.body, 220)
+                    ));
+                }
+                injected_sections.push(lines.join("\n"));
+            }
+            let sid_opt = (!ctx.session_id.trim().is_empty()).then_some(ctx.session_id.as_str());
+            let pid_opt = (!ctx.pane_id.trim().is_empty()).then_some(ctx.pane_id.as_str());
+            if (sid_opt.is_some() || pid_opt.is_some())
+                && let Ok(dms) = db.list_direct_messages(sid_opt, pid_opt, true, 5).await
+                && !dms.is_empty()
+            {
+                let mut lines = vec!["Unread Direct Messages (Unicast):".to_string()];
+                for dm in dms {
+                    let mut tags = Vec::new();
+                    if dm.author_kind == AuthorKindCode::Operator {
+                        tags.push("[OPERATOR]");
+                    }
+                    if dm.cross_repo {
+                        tags.push("[cross-repo]");
+                    }
+                    let tag_str = if tags.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} ", tags.join(" "))
+                    };
+                    let subj = if dm.subject.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}: ", dm.subject.trim())
+                    };
+                    lines.push(format!(
+                        "- {tag_str}from {} (id={}): {}{}",
+                        dm.from_session_id,
+                        dm.public_id,
+                        subj,
+                        first_line_truncated(&dm.body, 220)
+                    ));
+                }
+                injected_sections.push(lines.join("\n"));
             }
         }
 
@@ -825,10 +1166,14 @@ impl AssistantService for GrpcAssistantService {
         let resource = req.resource.trim().to_ascii_lowercase();
         let verb = req.verb.trim().to_ascii_lowercase();
 
+        let is_dm_resource = matches!(
+            resource.as_str(),
+            "dm" | "dms" | "direct_message" | "direct_messages"
+        );
         let is_read = matches!(
             verb.as_str(),
-            "list" | "get" | "search" | "recall" | "status"
-        );
+            "list" | "get" | "search" | "recall" | "status" | "topics" | "posts" | "inbox"
+        ) || (verb == "read" && !is_dm_resource);
         if is_read {
             require_read(&identity)?;
         } else if resource == "rule" || resource == "rules" {
@@ -846,6 +1191,17 @@ impl AssistantService for GrpcAssistantService {
             .scoped_db(&identity, tenant_hint)
             .await
             .map_err(Status::from)?;
+        let canonical_ws = if !ctx.workspace_root.trim().is_empty() {
+            let gi = crate::git::discover_git_info(&ctx.workspace_root).await;
+            if !gi.workspace_root.trim().is_empty() {
+                gi.workspace_root
+            } else {
+                ctx.workspace_root.trim().to_string()
+            }
+        } else {
+            String::new()
+        };
+        let canonical_ws_opt = (!canonical_ws.is_empty()).then_some(canonical_ws.as_str());
 
         let mut resp = UniversalActionResponse {
             ok: true,
@@ -878,8 +1234,9 @@ impl AssistantService for GrpcAssistantService {
                 if query_text.trim().is_empty() {
                     let raw = self
                         .state
-                        .list_memories_raw(
+                        .list_memories_raw_scoped(
                             &db,
+                            canonical_ws_opt,
                             None,
                             (req.scope_code > 0)
                                 .then(|| ScopeCode::try_from(req.scope_code as i16).ok())
@@ -920,8 +1277,11 @@ impl AssistantService for GrpcAssistantService {
                             &ctx.session_id,
                             HybridRecallQuery {
                                 query_text,
-                                workspace_path: (!ctx.workspace_root.is_empty())
-                                    .then(|| ctx.workspace_root.clone()),
+                                workspace_path: canonical_ws_opt.map(ToString::to_string),
+                                session_id: (!ctx.session_id.trim().is_empty())
+                                    .then(|| ctx.session_id.clone()),
+                                pane_id: (!ctx.pane_id.trim().is_empty())
+                                    .then(|| ctx.pane_id.clone()),
                                 modes: self.state.modes(),
                                 scope_filter: (req.scope_code > 0)
                                     .then(|| ScopeCode::try_from(req.scope_code as i16).ok())
@@ -964,7 +1324,9 @@ impl AssistantService for GrpcAssistantService {
                             file_refs: req.file_refs.clone(),
                             created_at_unix_ms: 0,
                             embedding: Vec::new(),
-                            metadata_json: String::new(),
+                            metadata_json: canonical_ws_opt
+                                .map(|ws| json!({ "workspace_path": ws }).to_string())
+                                .unwrap_or_default(),
                         }],
                     )
                     .await
@@ -994,6 +1356,7 @@ impl AssistantService for GrpcAssistantService {
                     .upsert_preference(UpsertPreferenceInput {
                         scope_code: Some(scope_code),
                         domain_code: Some(domain_code),
+                        workspace_path: canonical_ws_opt.map(ToString::to_string),
                         key,
                         title: req.title.clone(),
                         content: req.body.clone(),
@@ -1019,13 +1382,27 @@ impl AssistantService for GrpcAssistantService {
                     });
                 let now = time::OffsetDateTime::now_utc();
                 let done_retention_secs = self.state.config_snapshot().hooks.done_retention_secs;
-                let tasks = db
-                    .list_tasks(TaskFilter {
+                let board_public_id = if let Some(ws) = canonical_ws_opt {
+                    db.list_boards()
+                        .await
+                        .map_err(DaemonError::from)?
+                        .into_iter()
+                        .find(|b| b.workspace_path == ws)
+                        .map(|b| b.public_id)
+                } else {
+                    None
+                };
+                let tasks = if board_public_id.is_some() || canonical_ws_opt.is_none() {
+                    db.list_tasks(TaskFilter {
+                        board_public_id,
                         status_code: status_filter,
                         ..Default::default()
                     })
                     .await
-                    .map_err(DaemonError::from)?;
+                    .map_err(DaemonError::from)?
+                } else {
+                    Vec::new()
+                };
                 resp.tasks = tasks
                     .into_iter()
                     .filter(|t| {
@@ -1042,6 +1419,26 @@ impl AssistantService for GrpcAssistantService {
                 let boards = db.list_boards().await.map_err(DaemonError::from)?;
                 let board_id = if let Ok(id) = Uuid::parse_str(req.target_id.trim()) {
                     id
+                } else if let Some(ws) = canonical_ws_opt {
+                    if let Some(b) = boards.iter().find(|b| b.workspace_path == ws) {
+                        b.public_id
+                    } else {
+                        let name = Path::new(ws)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Workspace")
+                            .to_string();
+                        let created_board = db
+                            .create_board(CreateBoardInput {
+                                name,
+                                workspace_path: Some(ws.to_string()),
+                                ..Default::default()
+                            })
+                            .await
+                            .map_err(DaemonError::from)?;
+                        created_board.public_id
+                    }
                 } else if let Some(b) = boards.first() {
                     b.public_id
                 } else {
@@ -1453,7 +1850,12 @@ impl AssistantService for GrpcAssistantService {
             }
             ("handoff" | "handoffs", "list") => {
                 let items = db
-                    .list_handoffs(None, false)
+                    .list_handoffs_scoped(
+                        canonical_ws_opt,
+                        (!ctx.session_id.trim().is_empty()).then_some(ctx.session_id.as_str()),
+                        (!ctx.pane_id.trim().is_empty()).then_some(ctx.pane_id.as_str()),
+                        true,
+                    )
                     .await
                     .map_err(DaemonError::from)?;
                 resp.handoffs = items
@@ -1489,14 +1891,18 @@ impl AssistantService for GrpcAssistantService {
                     .list_active(&identity.tenant_public_id.to_string(), team_hint);
                 resp.activities = active
                     .into_iter()
+                    .filter(|p| canonical_ws_opt.is_none_or(|ws| p.workspace_id == ws))
                     .take(limit)
-                    .map(|p| p.to_proto(&ctx.workspace_root))
+                    .map(|p| p.to_proto(&canonical_ws))
                     .collect();
                 resp.total_count = u32::try_from(resp.activities.len()).unwrap_or(u32::MAX);
                 resp.summary = format!("Listed {} active pane(s)", resp.total_count);
             }
             ("doc_watch" | "doc_watches", "list") => {
-                let watches = db.list_doc_watches(None).await.map_err(DaemonError::from)?;
+                let watches = db
+                    .list_doc_watches(canonical_ws_opt)
+                    .await
+                    .map_err(DaemonError::from)?;
                 resp.doc_watches = watches
                     .iter()
                     .map(aa_db::DocWatchRecord::to_proto)
@@ -1524,11 +1930,11 @@ impl AssistantService for GrpcAssistantService {
                     .map(|kv| kv.value.as_str())
                     .filter(|s| !s.trim().is_empty());
                 let entities = db
-                    .list_entities(kind_filter, limit)
+                    .list_entities_for_workspace(canonical_ws_opt, kind_filter, limit)
                     .await
                     .map_err(DaemonError::from)?;
                 let edges = db
-                    .list_graph_edges(limit)
+                    .list_graph_edges_for_workspace(canonical_ws_opt, limit)
                     .await
                     .map_err(DaemonError::from)?;
                 let q = req.query.trim().to_ascii_lowercase();
@@ -1585,6 +1991,346 @@ impl AssistantService for GrpcAssistantService {
                     report.entities_upserted,
                     report.edges_upserted
                 );
+            }
+            ("forum" | "forums", "list" | "topics") => {
+                let requested_ws = req
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key == "workspace_path")
+                    .map(|kv| kv.value.trim())
+                    .filter(|s| !s.is_empty());
+                if let (Some(caller_ws), Some(req_ws)) = (canonical_ws_opt, requested_ws)
+                    && req_ws != caller_ws
+                {
+                    return Err(Status::permission_denied(
+                        "cannot access another repository's forum from this workspace",
+                    ));
+                }
+                let ws = requested_ws.unwrap_or(&canonical_ws).to_string();
+                if ws.is_empty() {
+                    return Err(Status::invalid_argument(
+                        "forum.topics requires workspace_path context",
+                    ));
+                }
+                let topics = db
+                    .list_forum_topics(&ws, i64::try_from(limit).unwrap_or(20))
+                    .await
+                    .map_err(DaemonError::from)?;
+                resp.total_count = u32::try_from(topics.len()).unwrap_or(u32::MAX);
+                let lines: Vec<String> = topics
+                    .iter()
+                    .map(|t| {
+                        let pin = if t.pinned { "[PINNED] " } else { "" };
+                        format!("- {pin}#{} ({}): {}", t.slug, t.title, t.description)
+                    })
+                    .collect();
+                resp.summary = if lines.is_empty() {
+                    format!("No forum topics in {ws}")
+                } else {
+                    format!(
+                        "Forum topics in {ws} ({}):\n{}",
+                        topics.len(),
+                        lines.join("\n")
+                    )
+                };
+            }
+            ("forum" | "forums", "read" | "posts" | "get") => {
+                let requested_ws = req
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key == "workspace_path")
+                    .map(|kv| kv.value.trim())
+                    .filter(|s| !s.is_empty());
+                if let (Some(caller_ws), Some(req_ws)) = (canonical_ws_opt, requested_ws)
+                    && req_ws != caller_ws
+                {
+                    return Err(Status::permission_denied(
+                        "cannot access another repository's forum from this workspace",
+                    ));
+                }
+                let ws = requested_ws.unwrap_or(&canonical_ws).to_string();
+                if ws.is_empty() {
+                    return Err(Status::invalid_argument(
+                        "forum.posts requires workspace_path context",
+                    ));
+                }
+                let topic_slug = req
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key == "topic_slug" || kv.key == "topic")
+                    .map(|kv| kv.value.trim())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!req.query.trim().is_empty()).then_some(req.query.trim()));
+                let topic_id = (!req.target_id.trim().is_empty())
+                    .then(|| parse_uuid_arg(&req.target_id, "topic_id"))
+                    .transpose()?;
+                let posts = db
+                    .list_forum_posts(
+                        &ws,
+                        topic_slug,
+                        topic_id,
+                        i64::try_from(limit).unwrap_or(20),
+                    )
+                    .await
+                    .map_err(DaemonError::from)?;
+                resp.total_count = u32::try_from(posts.len()).unwrap_or(u32::MAX);
+                let lines: Vec<String> = posts
+                    .iter()
+                    .map(|p| {
+                        let pin = if p.pinned || p.author_kind == AuthorKindCode::Operator {
+                            "[OPERATOR PINNED] "
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "- {pin}[#{}/{}] ({}): {}",
+                            p.topic_slug,
+                            p.post_kind.as_str(),
+                            p.author_id,
+                            p.body
+                        )
+                    })
+                    .collect();
+                resp.summary = if lines.is_empty() {
+                    format!("No forum posts in {ws}")
+                } else {
+                    format!(
+                        "Forum posts in {ws} ({}):\n{}",
+                        posts.len(),
+                        lines.join("\n")
+                    )
+                };
+            }
+            ("forum" | "forums", "create" | "post") => {
+                let author_kind = req
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key == "author_kind")
+                    .and_then(|kv| kv.value.parse::<AuthorKindCode>().ok())
+                    .unwrap_or(AuthorKindCode::Agent);
+                let post_kind = req
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key == "post_kind")
+                    .and_then(|kv| kv.value.parse::<ForumPostKindCode>().ok())
+                    .unwrap_or(ForumPostKindCode::Update);
+                if author_kind == AuthorKindCode::Operator
+                    || post_kind == ForumPostKindCode::OperatorDirective
+                {
+                    require_rules_admin(&identity)?;
+                }
+                let requested_ws = req
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key == "workspace_path")
+                    .map(|kv| kv.value.trim())
+                    .filter(|s| !s.is_empty());
+                if let (Some(caller_ws), Some(req_ws)) = (canonical_ws_opt, requested_ws)
+                    && req_ws != caller_ws
+                    && author_kind != AuthorKindCode::Operator
+                {
+                    return Err(Status::permission_denied(
+                        "cannot access another repository's forum from this workspace",
+                    ));
+                }
+                let ws = requested_ws.unwrap_or(&canonical_ws).to_string();
+                if ws.is_empty() {
+                    return Err(Status::invalid_argument(
+                        "forum.post requires workspace_path context",
+                    ));
+                }
+                let topic_id = (!req.target_id.trim().is_empty())
+                    .then(|| parse_uuid_arg(&req.target_id, "topic_id"))
+                    .transpose()?;
+                let topic_slug = req
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key == "topic_slug" || kv.key == "topic")
+                    .map(|kv| kv.value.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!req.title.trim().is_empty()).then(|| req.title.clone()));
+                let pinned =
+                    parse_optional_bool_attr(&req.attributes, &["pinned"])?.unwrap_or(false);
+                let harness =
+                    HarnessKind::try_from(ctx.harness_kind).unwrap_or(HarnessKind::GenericMcp);
+                let author_id = if !ctx.session_id.trim().is_empty() {
+                    ctx.session_id.clone()
+                } else if !ctx.pane_id.trim().is_empty() {
+                    ctx.pane_id.clone()
+                } else {
+                    "agent".to_string()
+                };
+                let created = db
+                    .create_forum_post(CreateForumPostInput {
+                        topic_public_id: topic_id,
+                        topic_slug,
+                        workspace_path: ws,
+                        author_kind: Some(author_kind),
+                        author_id,
+                        harness_kind: Some(harness),
+                        post_kind: Some(post_kind),
+                        body: req.body.clone(),
+                        file_refs: req.file_refs.clone(),
+                        pinned,
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(DaemonError::from)?;
+                self.state.event_bus().publish(
+                    identity.tenant_public_id.to_string(),
+                    team_str,
+                    "forum.post.created",
+                    json!({
+                        "id": created.public_id,
+                        "topic_id": created.topic_public_id,
+                        "topic_slug": created.topic_slug,
+                        "workspace_path": created.workspace_path,
+                        "author_kind": created.author_kind.as_str(),
+                        "post_kind": created.post_kind.as_str(),
+                        "pinned": created.pinned,
+                    }),
+                );
+                resp.total_count = 1;
+                resp.summary = format!(
+                    "Posted {} to forum #{} ({})",
+                    created.public_id, created.topic_slug, created.workspace_path
+                );
+            }
+            ("dm" | "dms" | "direct_message" | "direct_messages", "send" | "create") => {
+                let to_session_id = req
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key == "to_session_id" || kv.key == "to_session")
+                    .map(|kv| kv.value.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let to_pane_id = req
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key == "to_pane_id" || kv.key == "to_pane")
+                    .map(|kv| kv.value.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!req.target_id.trim().is_empty()).then(|| req.target_id.clone()));
+                if to_session_id.is_none() && to_pane_id.is_none() {
+                    return Err(Status::invalid_argument(
+                        "dm.send requires to_session_id or to_pane_id (broadcast DMs are forbidden; use an intra-repo forum instead)",
+                    ));
+                }
+                let to_workspace_path = req
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key == "to_workspace_path" || kv.key == "to_workspace")
+                    .map(|kv| kv.value.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let author_kind = req
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key == "author_kind")
+                    .and_then(|kv| kv.value.parse::<AuthorKindCode>().ok())
+                    .unwrap_or(AuthorKindCode::Agent);
+                let from_harness =
+                    HarnessKind::try_from(ctx.harness_kind).unwrap_or(HarnessKind::GenericMcp);
+                let from_session_id = if !ctx.session_id.trim().is_empty() {
+                    ctx.session_id.clone()
+                } else {
+                    "agent".to_string()
+                };
+                let created = db
+                    .send_direct_message(SendDirectMessageInput {
+                        from_session_id,
+                        from_pane_id: (!ctx.pane_id.trim().is_empty()).then(|| ctx.pane_id.clone()),
+                        from_workspace_path: canonical_ws_opt.map(ToString::to_string),
+                        from_harness: Some(from_harness),
+                        author_kind: Some(author_kind),
+                        to_session_id,
+                        to_pane_id,
+                        to_workspace_path,
+                        subject: req.title.clone(),
+                        body: req.body.clone(),
+                    })
+                    .await
+                    .map_err(DaemonError::from)?;
+                self.state.event_bus().publish(
+                    identity.tenant_public_id.to_string(),
+                    team_str,
+                    "dm.created",
+                    json!({
+                        "id": created.public_id,
+                        "from_session_id": created.from_session_id,
+                        "to_session_id": created.to_session_id,
+                        "to_pane_id": created.to_pane_id,
+                        "cross_repo": created.cross_repo,
+                    }),
+                );
+                resp.total_count = 1;
+                resp.summary = format!(
+                    "Sent unicast DM {} (cross_repo={})",
+                    created.public_id, created.cross_repo
+                );
+            }
+            ("dm" | "dms" | "direct_message" | "direct_messages", "list" | "inbox" | "get") => {
+                let to_session_id = req
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key == "to_session_id" || kv.key == "session")
+                    .map(|kv| kv.value.trim())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        (!ctx.session_id.trim().is_empty()).then_some(ctx.session_id.as_str())
+                    });
+                let to_pane_id = req
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key == "to_pane_id" || kv.key == "pane")
+                    .map(|kv| kv.value.trim())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!ctx.pane_id.trim().is_empty()).then_some(ctx.pane_id.as_str()));
+                let unread_only =
+                    parse_optional_bool_attr(&req.attributes, &["unread_only"])?.unwrap_or(true);
+                let dms = db
+                    .list_direct_messages(
+                        to_session_id,
+                        to_pane_id,
+                        unread_only,
+                        i64::try_from(limit).unwrap_or(20),
+                    )
+                    .await
+                    .map_err(DaemonError::from)?;
+                resp.total_count = u32::try_from(dms.len()).unwrap_or(u32::MAX);
+                let lines: Vec<String> = dms
+                    .iter()
+                    .map(|dm| {
+                        let cross = if dm.cross_repo { "[cross-repo] " } else { "" };
+                        let subj = if dm.subject.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}: ", dm.subject.trim())
+                        };
+                        format!(
+                            "- {cross}[{}] from {}: {}{}",
+                            dm.public_id, dm.from_session_id, subj, dm.body
+                        )
+                    })
+                    .collect();
+                resp.summary = if lines.is_empty() {
+                    "No matching direct messages".to_string()
+                } else {
+                    format!("Direct messages ({}):\n{}", dms.len(), lines.join("\n"))
+                };
+            }
+            ("dm" | "dms" | "direct_message" | "direct_messages", "ack" | "read") => {
+                let dm_id = parse_uuid_arg(&req.target_id, "dm_id")?;
+                let updated = db
+                    .ack_direct_message(dm_id)
+                    .await
+                    .map_err(DaemonError::from)?;
+                self.state.event_bus().publish(
+                    identity.tenant_public_id.to_string(),
+                    team_str,
+                    "dm.acked",
+                    json!({ "id": updated.public_id }),
+                );
+                resp.total_count = 1;
+                resp.summary = format!("Acknowledged DM {}", updated.public_id);
             }
             ("status" | "modes", "get" | "list" | "status") => {
                 let modes = self.state.modes();
@@ -1796,7 +2542,7 @@ impl AssistantService for GrpcAssistantService {
             .list_active(&identity.tenant_public_id.to_string(), team_hint)
             .into_iter()
             .take(act_limit)
-            .map(|p| p.to_proto(&ctx.workspace_root))
+            .map(|p| p.to_proto(""))
             .collect();
 
         let active_packages = if req.include_packages {
@@ -1831,6 +2577,13 @@ impl AssistantService for GrpcAssistantService {
             Vec::new()
         };
 
+        let board_workspaces: std::collections::HashMap<Uuid, String> = db
+            .list_boards()
+            .await
+            .map_err(DaemonError::from)?
+            .into_iter()
+            .map(|b| (b.public_id, b.workspace_path))
+            .collect();
         let open_tasks = db
             .list_tasks(TaskFilter::default())
             .await
@@ -1842,7 +2595,13 @@ impl AssistantService for GrpcAssistantService {
                     TaskStatusCode::Done | TaskStatusCode::Cancelled
                 )
             })
-            .map(|t| t.to_proto(&ctx.workspace_root))
+            .map(|t| {
+                let ws = board_workspaces
+                    .get(&t.board_public_id)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                t.to_proto(ws)
+            })
             .collect();
 
         counter!("aa_daemon_grpc_requests_total", "rpc" => "GetEdgeSnapshot").increment(1);
@@ -2232,6 +2991,7 @@ pub fn spawn_grpc_servers(
         handles.push(handle);
     }
 
+    #[cfg(unix)]
     if let Some(sock_path) = unix_socket {
         if let Some(parent) = sock_path.parent()
             && !parent.as_os_str().is_empty()
@@ -2270,6 +3030,17 @@ pub fn spawn_grpc_servers(
                 .map_err(|err| DaemonError::Internal(format!("gRPC UDS server error: {err}")))
         });
         handles.push(handle);
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (auth_layer, svc_impl, shutdown_rx);
+        if unix_socket.is_some() {
+            return Err(DaemonError::InvalidInput(
+                "gRPC Unix domain socket listener is only supported on Unix platforms; configure --grpc-bind TCP instead"
+                    .to_string(),
+            ));
+        }
     }
 
     Ok((actual_addr, handles))
@@ -2376,13 +3147,29 @@ fn summarize_activity(req: &HandleHookRequest) -> String {
         if !req.active_file_path.trim().is_empty() {
             return format!("{} on {}", req.tool_name, req.active_file_path);
         }
+        let summary_line = first_line_truncated(&req.tool_output_summary, 120);
+        if !summary_line.is_empty() {
+            return format!("{}: {}", req.tool_name, summary_line);
+        }
         return format!("{} ({})", req.tool_name, req.hook_event);
     }
     let clean_prompt = crate::state::clean_prompt_for_title(&req.prompt_text);
     if !clean_prompt.is_empty() {
         return clean_prompt.replace('\n', " ").chars().take(120).collect();
     }
+    let summary_line = first_line_truncated(&req.tool_output_summary, 120);
+    if !summary_line.is_empty() {
+        return summary_line;
+    }
     req.hook_event.clone()
+}
+
+fn first_line_truncated(raw: &str, max_chars: usize) -> String {
+    raw.trim()
+        .replace('\n', " ")
+        .chars()
+        .take(max_chars)
+        .collect()
 }
 
 /// Builds the prompt-injection task list excluding the session's own auto-mirrored turn task.
@@ -2498,12 +3285,83 @@ async fn read_file_capped(workspace_root: &str, file_path: &str) -> Option<Strin
     tokio::fs::read_to_string(&resolved).await.ok()
 }
 
+fn is_message_or_swarm_tool(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "send_message" | "post_message" | "swarm" | "invoke_subagent"
+    ) || lower.contains("message")
+        || lower.contains("board")
+        || lower.contains("swarm")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn mirror_subagent_forum_post(
+    db: &aa_db::ScopedDb,
+    event_bus: &crate::events::LiveEventBus,
+    team_id: &str,
+    workspace_path: &str,
+    agent_id: &str,
+    harness: HarnessKind,
+    post_kind: ForumPostKindCode,
+    raw_body: &str,
+    file_refs: &[String],
+    auto_task_id: Option<Uuid>,
+) {
+    let ws = workspace_path.trim();
+    let body = raw_body.trim();
+    if ws.is_empty() || body.is_empty() {
+        return;
+    }
+    let task_ids = auto_task_id
+        .map(|id| vec![id.to_string()])
+        .unwrap_or_default();
+    if let Ok(post) = db
+        .create_forum_post(CreateForumPostInput {
+            topic_slug: Some("swarm".to_string()),
+            topic_title: Some("Swarm Coordination".to_string()),
+            workspace_path: ws.to_string(),
+            author_kind: Some(AuthorKindCode::Subagent),
+            author_id: agent_id.to_string(),
+            harness_kind: Some(harness),
+            post_kind: Some(post_kind),
+            body: body.chars().take(1_200).collect(),
+            file_refs: file_refs.to_vec(),
+            task_ids,
+            pinned: false,
+            ..Default::default()
+        })
+        .await
+    {
+        event_bus.publish(
+            db.scope().tenant_public_id.to_string(),
+            team_id,
+            "forum.post.created",
+            json!({
+                "id": post.public_id,
+                "topic_id": post.topic_public_id,
+                "topic_slug": post.topic_slug,
+                "workspace_path": post.workspace_path,
+                "author_kind": post.author_kind.as_str(),
+                "post_kind": post.post_kind.as_str(),
+            }),
+        );
+    }
+}
+
 /// Persists a subagent completion or crash-recovery handoff so the parent session
 /// (and future sessions after compaction/restart) can see exactly what the subagent
 /// finished and where it stopped.
+#[allow(clippy::too_many_arguments)]
 async fn persist_subagent_handoff(
     db: &aa_db::ScopedDb,
+    event_bus: &crate::events::LiveEventBus,
+    team_id: &str,
     ctx: &proto::RequestContext,
+    canonical_ws: &str,
     parent_session_id: &str,
     harness: HarnessKind,
     rep: &crate::panes::SubagentReport,
@@ -2548,28 +3406,628 @@ async fn persist_subagent_handoff(
         .map(|id| vec![id.to_string()])
         .unwrap_or_default();
 
-    let _ = db
+    if let Ok(handoff) = db
         .create_handoff(CreateHandoffInput {
             scope_code: Some(ScopeCode::Workspace),
-            workspace_path: (!ctx.workspace_root.trim().is_empty())
-                .then(|| ctx.workspace_root.clone()),
+            workspace_path: if !canonical_ws.trim().is_empty() {
+                Some(canonical_ws.trim().to_string())
+            } else {
+                (!ctx.workspace_root.trim().is_empty()).then(|| ctx.workspace_root.clone())
+            },
             from_session_id: format!("{parent_session_id}::subagent::{}", rep.agent_id),
             to_session_id: Some(parent_session_id.to_string()),
             from_pane_id: Some(ctx.pane_id.clone()),
             from_harness: Some(harness),
             to_harness: Some(harness),
-            title,
-            summary,
+            title: title.clone(),
+            summary: summary.clone(),
             open_files: rep.touched_files.clone(),
             next_steps,
             blocker_notes,
             task_ids,
             ..Default::default()
         })
-        .await;
+        .await
+    {
+        event_bus.publish(
+            db.scope().tenant_public_id.to_string(),
+            team_id,
+            "handoff.created",
+            json!({
+                "id": handoff.public_id,
+                "title": title,
+                "summary": summary,
+                "from_session_id": handoff.from_session_id,
+                "to_session_id": parent_session_id,
+            }),
+        );
+    }
 }
 
 /// Returns the wire API version enforced across all server RPCs.
 pub fn current_api_version() -> &'static str {
     SUPPORTED_API_VERSION
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aa_auth::Authenticator;
+    use aa_db::{DbConfig, connect_pool};
+    use aa_migration::Migrator;
+    use aa_protocol::config::{AssistantConfig, AuthMode, ModesConfig};
+    use aa_protocol::flags::{FlagClient, FlagClientOptions};
+    use sea_orm_migration::MigratorTrait;
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_hook_req(
+        workspace_root: &str,
+        session_id: &str,
+        pane_id: &str,
+        hook_event: &str,
+        prompt_text: &str,
+        tool_name: &str,
+        tool_output_summary: &str,
+        changed_paths: Vec<String>,
+        metadata: Vec<(&str, &str)>,
+    ) -> Request<HandleHookRequest> {
+        Request::new(HandleHookRequest {
+            api_version: SUPPORTED_API_VERSION.to_string(),
+            context: Some(proto::RequestContext {
+                tenant_id: String::new(),
+                team_id: "default".to_string(),
+                workspace_id: String::new(),
+                user_id: String::new(),
+                session_id: session_id.to_string(),
+                pane_id: pane_id.to_string(),
+                harness_kind: HarnessKind::GeminiCli.as_i32(),
+                workspace_root: workspace_root.to_string(),
+                request_id: Uuid::new_v4().to_string(),
+            }),
+            hook_event: hook_event.to_string(),
+            tool_name: tool_name.to_string(),
+            prompt_text: prompt_text.to_string(),
+            active_file_path: changed_paths.first().cloned().unwrap_or_default(),
+            changed_paths,
+            command_line: String::new(),
+            tool_output_summary: tool_output_summary.to_string(),
+            token_budget: 1_500,
+            git_branch: "main".to_string(),
+            timestamp_unix_ms: crate::events::now_unix_ms(),
+            metadata: metadata
+                .into_iter()
+                .map(|(k, v)| proto::KeyValueEntry {
+                    key: k.to_string(),
+                    value: v.to_string(),
+                })
+                .collect(),
+        })
+    }
+
+    #[tokio::test]
+    async fn antigravity_swarm_pre_post_invocation_and_subagent_stop_isolation() {
+        let mut db_cfg = DbConfig::new("sqlite::memory:");
+        db_cfg.max_connections = 1;
+        db_cfg.min_connections = 1;
+        let pool = connect_pool(&db_cfg)
+            .await
+            .expect("connect sqlite::memory:");
+        Migrator::up(&pool, None)
+            .await
+            .expect("apply migrations on sqlite");
+
+        let mut cfg = AssistantConfig::default();
+        cfg.auth.mode = AuthMode::Local;
+        cfg.auth.default_tenant_slug = "default".to_string();
+        cfg.auth.default_team_slug = "default".to_string();
+        cfg.modes = ModesConfig {
+            ea: true,
+            tpm: true,
+            dev: false,
+        };
+        cfg.llm.enabled = false;
+
+        let auth = Arc::new(Authenticator::new(cfg.auth.clone()).unwrap());
+        let local_id = auth.local_identity();
+        let flags = Arc::new(
+            FlagClient::new(FlagClientOptions {
+                cache_path: None,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let state = AppState::from_parts(cfg, pool.clone(), auth, flags, None, None)
+            .await
+            .expect("init AppState");
+        let svc = GrpcAssistantService::new(Arc::clone(&state));
+        let db = state.scoped_db(&local_id, None).await.unwrap();
+
+        let ws = tempfile::TempDir::new().unwrap();
+        let ws_path = ws.path().to_string_lossy().into_owned();
+
+        // Seed a dirty doc watch to verify subagent Stop skips stop-nag.
+        let _ = db
+            .upsert_doc_watch(aa_db::UpsertDocWatchInput {
+                workspace_path: Some(ws_path.clone()),
+                title: "Guide parity".to_string(),
+                doc_path: "docs/GUIDE.md".to_string(),
+                watched_code_globs: vec!["src/**/*.rs".to_string()],
+                severity_code: Some(SeverityCode::Error),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Coordinator PreInvocation creates its own task and saves an EA fact via directive.
+        let mut coord_pre = make_hook_req(
+            &ws_path,
+            "coord-1",
+            "orca-pane-1",
+            "PreInvocation",
+            "[[EA: fact | Coord Fact | Coordinator initialized]] Plan swarm",
+            "",
+            "",
+            vec![],
+            vec![("invocation_num", "0")],
+        );
+        coord_pre.extensions_mut().insert(local_id.clone());
+        let _ = svc.handle_hook(coord_pre).await.unwrap();
+        state.worker().flush().await.unwrap();
+
+        let coord_task_id = state
+            .auto_task_id_for_session(&local_id.tenant_public_id.to_string(), "coord-1")
+            .expect("coordinator auto task created");
+
+        // Swarm worker PreInvocation + PostToolUse + PostInvocation + Stop
+        let mut worker_pre = make_hook_req(
+            &ws_path,
+            "worker-1",
+            "orca-pane-1::subagent::worker-1",
+            "PreInvocation",
+            "[[TPM: lesson | debugging | Swarm Lesson | Worker fixed race]] Audit hooks",
+            "",
+            "",
+            vec![],
+            vec![
+                ("parent_session_id", "coord-1"),
+                ("agent_id", "worker-1"),
+                ("agent_type", "fixer"),
+                ("invocation_num", "0"),
+            ],
+        );
+        worker_pre.extensions_mut().insert(local_id.clone());
+        let _ = svc.handle_hook(worker_pre).await.unwrap();
+
+        let worker_task_id = state
+            .auto_task_id_for_session(&local_id.tenant_public_id.to_string(), "worker-1")
+            .expect("worker auto task created");
+        assert_ne!(coord_task_id, worker_task_id);
+
+        let mut worker_tool = make_hook_req(
+            &ws_path,
+            "worker-1",
+            "orca-pane-1::subagent::worker-1",
+            "PostToolUse",
+            "",
+            "post_message",
+            "Patched src/hook.rs",
+            vec!["src/hook.rs".to_string()],
+            vec![
+                ("parent_session_id", "coord-1"),
+                ("agent_id", "worker-1"),
+                ("agent_type", "fixer"),
+            ],
+        );
+        worker_tool.extensions_mut().insert(local_id.clone());
+        let _ = svc.handle_hook(worker_tool).await.unwrap();
+
+        let mut worker_post = make_hook_req(
+            &ws_path,
+            "worker-1",
+            "orca-pane-1::subagent::worker-1",
+            "PostInvocation",
+            "",
+            "",
+            "Swarm worker finished patch cleanly",
+            vec![],
+            vec![
+                ("parent_session_id", "coord-1"),
+                ("agent_id", "worker-1"),
+                ("agent_type", "fixer"),
+            ],
+        );
+        worker_post.extensions_mut().insert(local_id.clone());
+        let _ = svc.handle_hook(worker_post).await.unwrap();
+
+        let mut worker_stop = make_hook_req(
+            &ws_path,
+            "worker-1",
+            "orca-pane-1::subagent::worker-1",
+            "Stop",
+            "",
+            "",
+            "",
+            vec![],
+            vec![
+                ("parent_session_id", "coord-1"),
+                ("agent_id", "worker-1"),
+                ("agent_type", "fixer"),
+            ],
+        );
+        worker_stop.extensions_mut().insert(local_id.clone());
+        let stop_resp = svc.handle_hook(worker_stop).await.unwrap().into_inner();
+        assert!(stop_resp.allow, "subagent Stop must not trigger stop-nag");
+        state.worker().flush().await.unwrap();
+
+        // Worker task is Done while coordinator task remains InProgress.
+        let coord_task = db.get_task(coord_task_id).await.unwrap();
+        let worker_task = db.get_task(worker_task_id).await.unwrap();
+        assert_eq!(coord_task.status_code, TaskStatusCode::InProgress);
+        assert_eq!(worker_task.status_code, TaskStatusCode::Done);
+
+        // Directives persisted via SidecarWorker from PreInvocation.
+        let recall = db
+            .hybrid_recall(&HybridRecallQuery {
+                query_text: "Swarm Lesson".to_string(),
+                modes: ModesConfig {
+                    ea: true,
+                    tpm: true,
+                    dev: false,
+                },
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            recall.memories.iter().any(|m| m.title == "Swarm Lesson"),
+            "expected worker directive lesson persisted"
+        );
+
+        // DB handoff was persisted for worker-1.
+        let handoffs = db.list_handoffs(None, true).await.unwrap();
+        assert!(
+            handoffs.iter().any(|h| {
+                h.from_session_id == "coord-1::subagent::worker-1"
+                    && h.to_session_id == "coord-1"
+                    && h.summary.contains("Swarm worker finished patch cleanly")
+            }),
+            "expected subagent handoff in DB, got: {handoffs:?}"
+        );
+
+        // Swarm messaging tool output and stop summary mirrored into repo `swarm` forum topic.
+        let swarm_posts = db
+            .list_forum_posts(&ws_path, Some("swarm"), None, 10)
+            .await
+            .unwrap();
+        assert!(
+            swarm_posts
+                .iter()
+                .any(|p| p.body.contains("Patched src/hook.rs")),
+            "expected post_message mirrored to swarm forum, got: {swarm_posts:?}"
+        );
+        assert!(
+            swarm_posts
+                .iter()
+                .any(|p| p.body.contains("Swarm worker finished patch cleanly")),
+            "expected worker stop summary mirrored to swarm forum, got: {swarm_posts:?}"
+        );
+
+        // Coordinator's next PostInvocation receives Subagent Progress / Crash Recovery block.
+        let mut coord_post = make_hook_req(
+            &ws_path,
+            "coord-1",
+            "orca-pane-1",
+            "PostInvocation",
+            "",
+            "",
+            "Checking worker status",
+            vec![],
+            vec![],
+        );
+        coord_post.extensions_mut().insert(local_id.clone());
+        let coord_post_resp = svc.handle_hook(coord_post).await.unwrap().into_inner();
+        assert!(
+            coord_post_resp
+                .injected_context
+                .contains("Subagent Progress / Crash Recovery:"),
+            "expected subagent report in coordinator PostInvocation, got: {}",
+            coord_post_resp.injected_context
+        );
+        assert!(
+            coord_post_resp
+                .injected_context
+                .contains("Swarm worker finished patch cleanly")
+        );
+        assert!(coord_post_resp.injected_context.contains("src/hook.rs"));
+
+        state.shutdown().await;
+        let _ = pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn cross_repo_isolation_forums_operator_directives_and_unicast_dms() {
+        let mut db_cfg = DbConfig::new("sqlite::memory:");
+        db_cfg.max_connections = 1;
+        db_cfg.min_connections = 1;
+        let pool = connect_pool(&db_cfg)
+            .await
+            .expect("connect sqlite::memory:");
+        Migrator::up(&pool, None)
+            .await
+            .expect("apply migrations on sqlite");
+
+        let mut cfg = AssistantConfig::default();
+        cfg.auth.mode = AuthMode::Local;
+        cfg.auth.default_tenant_slug = "default".to_string();
+        cfg.auth.default_team_slug = "default".to_string();
+        cfg.modes = ModesConfig {
+            ea: true,
+            tpm: true,
+            dev: false,
+        };
+        cfg.llm.enabled = false;
+
+        let auth = Arc::new(Authenticator::new(cfg.auth.clone()).unwrap());
+        let local_id = auth.local_identity();
+        let flags = Arc::new(
+            FlagClient::new(FlagClientOptions {
+                cache_path: None,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let state = AppState::from_parts(cfg, pool.clone(), auth, flags, None, None)
+            .await
+            .expect("init AppState");
+        let svc = GrpcAssistantService::new(Arc::clone(&state));
+        let db = state.scoped_db(&local_id, None).await.unwrap();
+
+        let repo_a = tempfile::TempDir::new().unwrap();
+        let repo_b = tempfile::TempDir::new().unwrap();
+        let ws_a = repo_a.path().to_string_lossy().into_owned();
+        let ws_b = repo_b.path().to_string_lossy().into_owned();
+
+        // Operator pins a directive in Repo A's forum.
+        let _ = db
+            .create_forum_post(CreateForumPostInput {
+                topic_slug: Some("security".to_string()),
+                workspace_path: ws_a.clone(),
+                author_kind: Some(AuthorKindCode::Operator),
+                author_id: "operator".to_string(),
+                post_kind: Some(ForumPostKindCode::OperatorDirective),
+                body: "Freeze secrets rotation in Repo A".to_string(),
+                pinned: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // UniversalAction rejects broadcast DM.
+        let mut bad_dm = Request::new(UniversalActionRequest {
+            api_version: SUPPORTED_API_VERSION.to_string(),
+            context: Some(proto::RequestContext {
+                session_id: "sess-a".to_string(),
+                workspace_root: ws_a.clone(),
+                harness_kind: HarnessKind::GeminiCli.as_i32(),
+                ..Default::default()
+            }),
+            resource: "dm".to_string(),
+            verb: "send".to_string(),
+            body: "Broadcast attempt".to_string(),
+            ..Default::default()
+        });
+        bad_dm.extensions_mut().insert(local_id.clone());
+        let err = svc.universal_action(bad_dm).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // UniversalAction sends unicast cross-repo DM from Repo A to sess-b in Repo B.
+        let mut send_dm = Request::new(UniversalActionRequest {
+            api_version: SUPPORTED_API_VERSION.to_string(),
+            context: Some(proto::RequestContext {
+                session_id: "sess-a".to_string(),
+                workspace_root: ws_a.clone(),
+                harness_kind: HarnessKind::GeminiCli.as_i32(),
+                ..Default::default()
+            }),
+            resource: "dm".to_string(),
+            verb: "send".to_string(),
+            title: "API Contract".to_string(),
+            body: "Ping me@secret.io when ready".to_string(),
+            attributes: vec![
+                proto::KeyValueEntry {
+                    key: "to_session_id".to_string(),
+                    value: "sess-b".to_string(),
+                },
+                proto::KeyValueEntry {
+                    key: "to_workspace_path".to_string(),
+                    value: ws_b.clone(),
+                },
+            ],
+            ..Default::default()
+        });
+        send_dm.extensions_mut().insert(local_id.clone());
+        let dm_res = svc.universal_action(send_dm).await.unwrap().into_inner();
+        assert!(dm_res.summary.contains("cross_repo=true"));
+
+        // Repo A sees pinned operator directive, NOT Repo B's DM.
+        let mut hook_a = make_hook_req(
+            &ws_a,
+            "sess-a",
+            "pane-a",
+            "PreInvocation",
+            "Start work",
+            "",
+            "",
+            vec![],
+            vec![("invocation_num", "0")],
+        );
+        hook_a.extensions_mut().insert(local_id.clone());
+        let resp_a = svc.handle_hook(hook_a).await.unwrap().into_inner();
+        assert!(resp_a.injected_context.contains("[OPERATOR PINNED]"));
+        assert!(
+            resp_a
+                .injected_context
+                .contains("Freeze secrets rotation in Repo A")
+        );
+        assert!(!resp_a.injected_context.contains("API Contract"));
+
+        // Repo B receives sanitized cross-repo DM, NOT Repo A's forum directive.
+        let mut hook_b = make_hook_req(
+            &ws_b,
+            "sess-b",
+            "pane-b",
+            "PreInvocation",
+            "Check inbox",
+            "",
+            "",
+            vec![],
+            vec![("invocation_num", "0")],
+        );
+        hook_b.extensions_mut().insert(local_id.clone());
+        let resp_b = svc.handle_hook(hook_b).await.unwrap().into_inner();
+        assert!(resp_b.injected_context.contains("[cross-repo]"));
+        assert!(resp_b.injected_context.contains("API Contract"));
+        assert!(!resp_b.injected_context.contains("me@secret.io"));
+        assert!(
+            !resp_b
+                .injected_context
+                .contains("Freeze secrets rotation in Repo A")
+        );
+
+        // UniversalAction forum.post + forum.posts roundtrip in Repo A stays invisible to Repo B.
+        let mut post_a = Request::new(UniversalActionRequest {
+            api_version: SUPPORTED_API_VERSION.to_string(),
+            context: Some(proto::RequestContext {
+                session_id: "sess-a".to_string(),
+                workspace_root: ws_a.clone(),
+                harness_kind: HarnessKind::GeminiCli.as_i32(),
+                ..Default::default()
+            }),
+            resource: "forum".to_string(),
+            verb: "post".to_string(),
+            body: "Design plan for Repo A".to_string(),
+            attributes: vec![proto::KeyValueEntry {
+                key: "topic_slug".to_string(),
+                value: "plans".to_string(),
+            }],
+            ..Default::default()
+        });
+        post_a.extensions_mut().insert(local_id.clone());
+        let _ = svc.universal_action(post_a).await.unwrap();
+
+        let mut list_b = Request::new(UniversalActionRequest {
+            api_version: SUPPORTED_API_VERSION.to_string(),
+            context: Some(proto::RequestContext {
+                session_id: "sess-b".to_string(),
+                workspace_root: ws_b.clone(),
+                harness_kind: HarnessKind::GeminiCli.as_i32(),
+                ..Default::default()
+            }),
+            resource: "forum".to_string(),
+            verb: "posts".to_string(),
+            attributes: vec![proto::KeyValueEntry {
+                key: "topic_slug".to_string(),
+                value: "plans".to_string(),
+            }],
+            ..Default::default()
+        });
+        list_b.extensions_mut().insert(local_id.clone());
+        let list_b_resp = svc.universal_action(list_b).await.unwrap().into_inner();
+        assert_eq!(list_b_resp.total_count, 0);
+
+        // Spoofing Repo A's workspace_path from a Repo B caller is denied.
+        let mut spoof_b = Request::new(UniversalActionRequest {
+            api_version: SUPPORTED_API_VERSION.to_string(),
+            context: Some(proto::RequestContext {
+                session_id: "sess-b".to_string(),
+                workspace_root: ws_b.clone(),
+                harness_kind: HarnessKind::GeminiCli.as_i32(),
+                ..Default::default()
+            }),
+            resource: "forum".to_string(),
+            verb: "posts".to_string(),
+            attributes: vec![
+                proto::KeyValueEntry {
+                    key: "workspace_path".to_string(),
+                    value: ws_a.clone(),
+                },
+                proto::KeyValueEntry {
+                    key: "topic_slug".to_string(),
+                    value: "plans".to_string(),
+                },
+            ],
+            ..Default::default()
+        });
+        spoof_b.extensions_mut().insert(local_id.clone());
+        let spoof_err = svc.universal_action(spoof_b).await.unwrap_err();
+        assert_eq!(spoof_err.code(), tonic::Code::PermissionDenied);
+
+        // Non-admin agent identity cannot spoof author_kind=operator or post_kind=operator_directive.
+        let mut non_admin_id = local_id.clone();
+        non_admin_id.scopes = std::collections::BTreeSet::from([
+            aa_auth::SCOPE_ASSISTANT_READ.to_string(),
+            aa_auth::SCOPE_ASSISTANT_WRITE.to_string(),
+        ]);
+        let mut op_spoof = Request::new(UniversalActionRequest {
+            api_version: SUPPORTED_API_VERSION.to_string(),
+            context: Some(proto::RequestContext {
+                session_id: "sess-b".to_string(),
+                workspace_root: ws_b.clone(),
+                harness_kind: HarnessKind::GeminiCli.as_i32(),
+                ..Default::default()
+            }),
+            resource: "forum".to_string(),
+            verb: "post".to_string(),
+            body: "Spoofed operator directive".to_string(),
+            attributes: vec![
+                proto::KeyValueEntry {
+                    key: "topic_slug".to_string(),
+                    value: "plans".to_string(),
+                },
+                proto::KeyValueEntry {
+                    key: "author_kind".to_string(),
+                    value: "operator".to_string(),
+                },
+                proto::KeyValueEntry {
+                    key: "workspace_path".to_string(),
+                    value: ws_a.clone(),
+                },
+            ],
+            ..Default::default()
+        });
+        op_spoof.extensions_mut().insert(non_admin_id.clone());
+        let op_spoof_err = svc.universal_action(op_spoof).await.unwrap_err();
+        assert_eq!(op_spoof_err.code(), tonic::Code::PermissionDenied);
+
+        let mut dir_spoof = Request::new(UniversalActionRequest {
+            api_version: SUPPORTED_API_VERSION.to_string(),
+            context: Some(proto::RequestContext {
+                session_id: "sess-b".to_string(),
+                workspace_root: ws_b.clone(),
+                harness_kind: HarnessKind::GeminiCli.as_i32(),
+                ..Default::default()
+            }),
+            resource: "forum".to_string(),
+            verb: "post".to_string(),
+            body: "Spoofed directive".to_string(),
+            attributes: vec![
+                proto::KeyValueEntry {
+                    key: "topic_slug".to_string(),
+                    value: "plans".to_string(),
+                },
+                proto::KeyValueEntry {
+                    key: "post_kind".to_string(),
+                    value: "operator_directive".to_string(),
+                },
+            ],
+            ..Default::default()
+        });
+        dir_spoof.extensions_mut().insert(non_admin_id);
+        let dir_spoof_err = svc.universal_action(dir_spoof).await.unwrap_err();
+        assert_eq!(dir_spoof_err.code(), tonic::Code::PermissionDenied);
+
+        state.shutdown().await;
+        let _ = pool.close().await;
+    }
 }

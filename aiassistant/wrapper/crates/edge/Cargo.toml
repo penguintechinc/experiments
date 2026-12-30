@@ -11,27 +11,42 @@ workspace = true
 
 [dependencies]
 aa-protocol.workspace = true
+base64.workspace = true
+chacha20poly1305.workspace = true
+dirs.workspace = true
 futures-util.workspace = true
 globset.workspace = true
 hex.workspace = true
+http.workspace = true
+jsonwebtoken.workspace = true
+keyring.workspace = true
 metrics.workspace = true
-nix.workspace = true
 prost.workspace = true
+rcgen.workspace = true
 regex.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tokio-stream.workspace = true
+tokio-tungstenite.workspace = true
 # Keep tonic router feature disabled for minimal wrapper binary footprint.
 tonic = { version = "=0.14.6", default-features = false, features = ["codegen", "channel", "tls-aws-lc", "tls-webpki-roots"] }
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
-dirs.workspace = true
+webpki-roots.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true
 tempfile.workspace = true
+wiremock.workspace = true

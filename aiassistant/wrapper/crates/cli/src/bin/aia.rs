@@ -1,4 +1,4 @@
-//! `aa` CLI binary entrypoint.
+//! `aia` CLI binary entrypoint.
 
 #[tokio::main]
 async fn main() {

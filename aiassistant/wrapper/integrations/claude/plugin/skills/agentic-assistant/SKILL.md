@@ -1,11 +1,11 @@
 ---
 name: agentic-assistant
-description: Use Agentic Assistant (EA + TPM + DEV) via Code-Mode MCP (`aa_discover` / `aa_exec`), UTCP (`GET /api/v1/utcp`), or `aa` CLI for cross-session memory, worktree-shared Kanban tasks, agent handoffs, architectural guardrails, and top-level codebase/library graph recall. Replaces `agentic-kanban`.
+description: Use Agentic Assistant (EA + TPM + DEV) via Code-Mode MCP (`aa_discover` / `aa_exec`), UTCP (`GET /api/v1/utcp`), or `aia` CLI for cross-session memory, worktree-shared Kanban tasks, agent handoffs, architectural guardrails, and top-level codebase/library graph recall. Replaces `agentic-kanban`.
 ---
 
 # Agentic Assistant
 
-Agentic Assistant runs three independently toggleable modes (`ea`, `tpm`, `dev`) over a shared backend (embedded SQLite locally or PostgreSQL + `pgvector` `halfvec` for teams):
+Agentic Assistant runs three independently toggleable modes (`ea`, `tpm`, `dev`) over a shared backend (embedded SQLite by default locally; legacy PostgreSQL + `pgvector` `halfvec` is frozen/discontinued for future support and retained only for open-source backwards compatibility as Agentic Assistant migrates under WaddleAI):
 
 - **EA (`modes.ea`)**: Personal preferences, facts, notes, and cross-session recall (flat semantic + FTS).
 - **TPM (`modes.tpm`)**: Worktree-shared Kanban boards/tasks (with 5-minute `done` age-off), agent handoffs, architectural rules, doc watches, and team lessons.
@@ -17,13 +17,19 @@ Agentic Assistant runs three independently toggleable modes (`ea`, `tpm`, `dev`)
 2. Call `aa_exec` with `action` + `params`, or batch up to 16 calls in one round trip via `calls: [{ action, params }, ...]`.
 
 Common actions:
-- Memory: `memory_recall`, `memory_save`, `memory_list`, `memory_forget`
-- Kanban: `board_list`, `task_list`, `task_create`, `task_update`, `task_note_add`
-- Handoffs: `handoff_create`, `handoff_list`, `handoff_claim`
-- DEV Code Graph: `graph_query`, `graph_scan`
-- Guardrails / System: `rule_list`, `doc_watch_list`, `status`
+- Memory: `memory.search`, `memory.list`, `memory.create`, `memory.update`, `memory.delete`
+- Kanban: `task.list`, `task.create`, `task.update`, `task.complete`, `note.create`
+- Intra-repo Forums: `forum.topics`, `forum.posts`, `forum.post` — operator-monitored message boards scoped strictly to the active repository for context, plans, tasks, memories, and swarm coordination. Pinned operator directives surface first.
+- Direct Messages (DMs): `dm.send`, `dm.inbox`, `dm.ack` — unicast point-to-point messages allowed intra- and inter-repo when other agents would not benefit. Broadcast DMs are rejected.
+- Handoffs: `handoff.list`, `handoff.claim` — unaddressed handoffs stay intra-repo; explicitly addressed handoffs may cross repos.
+- DEV Code Graph: `graph.list`, `graph.search`, `graph.scan`
+- Guardrails / System: `rule.list`, `doc_watch.list`, `status.get`, `status.update`
+
+## Cross-Repo Isolation Boundary
+
+Only **EA user preferences/notes** (`scope=user`, `domain=ea`) and **explicitly addressed unicast DMs/handoffs** cross repository boundaries. Workspace/non-EA memories, team lessons, code graphs, Kanban tasks/plans, peer pane radar, and forum boards remain strictly scoped to the canonical repo root to prevent sensitive data blast radius across repositories.
 
 ## UTCP & CLI Alternatives
 
 - **UTCP 1.0.0 manual**: `GET http://127.0.0.1:3847/api/v1/utcp`
-- **CLI**: `aa status`, `aa recall "<query>"`, `aa note "<text>"`, `aa hooks status`
+- **CLI**: `aia status`, `aia recall "<query>"`, `aia note "<title>" "<text>"`, `aia forum topics|read|post`, `aia dm send|inbox|ack`, `aia hooks status`

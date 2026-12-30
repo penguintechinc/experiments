@@ -1,8 +1,8 @@
-//! Shared Tonic gRPC client (TCP/TLS/UDS + bearer auth metadata) and pure-Tokio
-//! HTTP/1.1-over-UDS client helpers used by `aa-edge`, `aa-mcp`, `aa-lsp`, and `aa-cli`.
+//! Shared Tonic gRPC client (TCP/TLS/UDS + bearer auth metadata) and pure-Rust
+//! TLS WebSocket (`wss://`) client helpers used by `aa-edge`, `aa-mcp`, `aa-lsp`, and `aa-cli`.
 
+use std::net::IpAddr;
 use std::path::Path;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use aa_protocol::config::WrapperConfig;
@@ -14,24 +14,26 @@ use aa_protocol::proto::{
     RunDistillationRequest, RunDistillationResponse, SubscribeEventsRequest,
     UniversalActionRequest, UniversalActionResponse,
 };
+use futures_util::{SinkExt, StreamExt};
+use rustls::pki_types::ServerName;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+use tokio::net::TcpStream;
+use tokio_tungstenite::client_async_with_config;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::client::generate_key;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
+use uuid::Uuid;
 
+use crate::dto::{EdgeWsRequest, EdgeWsResponse};
 use crate::error::EdgeError;
+use crate::tls::build_edge_tls_connector;
 
-const MAX_UDS_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+pub use crate::tls::ensure_rustls_crypto_provider;
 
-/// Ensures the process-wide `rustls` crypto provider uses `aws-lc-rs`.
-pub fn ensure_rustls_crypto_provider() {
-    static PROVIDER_READY: OnceLock<()> = OnceLock::new();
-    PROVIDER_READY.get_or_init(|| {
-        let _ = aa_protocol::telemetry::metrics_port_from_env();
-    });
-}
+const MAX_WSS_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Thin Tonic gRPC wrapper targeting `aa-server` over UDS or TCP/TLS with optional
 /// OIDC bearer authorization metadata.
@@ -281,172 +283,248 @@ fn map_tonic_status(status: tonic::Status) -> EdgeError {
     }
 }
 
-/// Issues a JSON `GET` request over HTTP/1.1 to the `aa edge` Unix Domain Socket.
-pub async fn edge_uds_get_json<Resp: DeserializeOwned>(
-    socket_path: &Path,
-    path: &str,
+/// Issues an authenticated JSON RPC request over `wss://` to `aia edge`, strictly
+/// verifying TLS certificates via `webpki-roots` + optional local CA `ca_path` and
+/// failing loudly on `401` / `403` / TLS errors.
+pub async fn edge_ws_call<Req: Serialize, Resp: DeserializeOwned>(
+    endpoint: &str,
+    ca_path: Option<&Path>,
+    bearer_token: Option<&str>,
+    route: &str,
+    payload: &Req,
     timeout: Duration,
 ) -> Result<Resp, EdgeError> {
-    edge_uds_request_raw::<(), Resp>(socket_path, "GET", path, None, timeout).await
-}
+    let parsed = url::Url::parse(endpoint.trim()).map_err(|err| {
+        EdgeError::InvalidRequest(format!("invalid edge WSS URL {endpoint:?}: {err}"))
+    })?;
+    if parsed.scheme() != "wss" {
+        return Err(EdgeError::InvalidRequest(format!(
+            "edge endpoint must use wss:// (got {:?})",
+            parsed.scheme()
+        )));
+    }
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| EdgeError::InvalidRequest(format!("edge URL missing host: {endpoint:?}")))?;
+    let host_unbracketed = raw_host.trim_start_matches('[').trim_end_matches(']');
+    let port = parsed.port().unwrap_or(443);
 
-/// Issues a JSON `POST` request over HTTP/1.1 to the `aa edge` Unix Domain Socket.
-pub async fn edge_uds_post_json<Req: Serialize, Resp: DeserializeOwned>(
-    socket_path: &Path,
-    path: &str,
-    body: &Req,
-    timeout: Duration,
-) -> Result<Resp, EdgeError> {
-    edge_uds_request_raw(socket_path, "POST", path, Some(body), timeout).await
-}
-
-async fn edge_uds_request_raw<Req: Serialize, Resp: DeserializeOwned>(
-    socket_path: &Path,
-    method: &str,
-    path: &str,
-    body: Option<&Req>,
-    timeout: Duration,
-) -> Result<Resp, EdgeError> {
-    let payload_bytes = match body {
-        Some(value) => Some(serde_json::to_vec(value)?),
-        None => None,
+    let server_name: ServerName<'static> = if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+        ServerName::IpAddress(ip.into())
+    } else {
+        ServerName::try_from(host_unbracketed.to_string()).map_err(|err| {
+            EdgeError::InvalidRequest(format!(
+                "invalid TLS server name {host_unbracketed:?}: {err}"
+            ))
+        })?
     };
 
+    let host_header = if parsed.port().is_some() {
+        format!("{raw_host}:{port}")
+    } else {
+        raw_host.to_string()
+    };
+    let request_uri = if parsed.path().is_empty() {
+        format!("wss://{host_header}/v1/ws")
+    } else {
+        parsed.as_str().to_string()
+    };
+
+    let payload_val = serde_json::to_value(payload)?;
+    let connector = build_edge_tls_connector(ca_path)?;
+    let req_id = Uuid::new_v4().to_string();
+
     let fut = async {
-        let stream = UnixStream::connect(socket_path).await?;
-        let (read_half, mut write_half) = stream.into_split();
+        let tcp_stream = TcpStream::connect((host_unbracketed, port)).await?;
+        let tls_stream = connector
+            .connect(server_name, tcp_stream)
+            .await
+            .map_err(|err| EdgeError::Tls(format!("TLS connect to {host_header} failed: {err}")))?;
 
-        let mut req_head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: close\r\n"
-        );
-        if let Some(ref bytes) = payload_bytes {
-            req_head.push_str(&format!(
-                "Content-Type: application/json\r\nContent-Length: {}\r\n",
-                bytes.len()
-            ));
-        }
-        req_head.push_str("\r\n");
+        let mut builder = http::Request::builder()
+            .method("GET")
+            .uri(&request_uri)
+            .header("Host", &host_header)
+            .header("Upgrade", "websocket")
+            .header("Connection", "Upgrade")
+            .header("Sec-WebSocket-Key", generate_key())
+            .header("Sec-WebSocket-Version", "13");
 
-        write_half.write_all(req_head.as_bytes()).await?;
-        if let Some(ref bytes) = payload_bytes {
-            write_half.write_all(bytes).await?;
-        }
-        write_half.flush().await?;
-
-        let mut reader = BufReader::new(read_half);
-        let mut status_line = String::new();
-        let read = reader.read_line(&mut status_line).await?;
-        if read == 0 {
-            return Err(EdgeError::HttpProtocol(
-                "unexpected EOF reading HTTP status line from edge socket".to_string(),
-            ));
+        if let Some(tok) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
+            builder = builder.header("Authorization", format!("Bearer {tok}"));
         }
 
-        let status_code = parse_status_code(&status_line)?;
-        let mut content_length: Option<usize> = None;
-        let mut is_chunked = false;
+        let http_req = builder.body(()).map_err(|err| {
+            EdgeError::WebSocket(format!(
+                "failed constructing WebSocket upgrade request: {err}"
+            ))
+        })?;
 
-        loop {
-            let mut header_line = String::new();
-            let n = reader.read_line(&mut header_line).await?;
-            if n == 0 || header_line == "\r\n" || header_line == "\n" {
-                break;
-            }
-            if let Some((k, v)) = header_line.split_once(':') {
-                let key = k.trim().to_ascii_lowercase();
-                let val = v.trim();
-                if key == "content-length" {
-                    content_length = val.parse::<usize>().ok();
-                } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked")
-                {
-                    is_chunked = true;
+        let ws_cfg = WebSocketConfig::default()
+            .max_message_size(Some(MAX_WSS_RESPONSE_BYTES))
+            .max_frame_size(Some(MAX_WSS_RESPONSE_BYTES));
+
+        let (mut ws_stream, _resp) = client_async_with_config(http_req, tls_stream, Some(ws_cfg))
+            .await
+            .map_err(map_tungstenite_upgrade_error)?;
+
+        let ws_req = EdgeWsRequest {
+            id: req_id.clone(),
+            route: route.to_string(),
+            payload: payload_val,
+        };
+        let req_text = serde_json::to_string(&ws_req)?;
+        ws_stream
+            .send(Message::text(req_text))
+            .await
+            .map_err(|err| EdgeError::WebSocket(format!("failed sending WS request: {err}")))?;
+
+        let mut parsed_resp: Option<EdgeWsResponse> = None;
+        while let Some(frame) = ws_stream.next().await {
+            let msg = frame
+                .map_err(|err| EdgeError::WebSocket(format!("failed reading WS frame: {err}")))?;
+            match msg {
+                Message::Ping(p) => {
+                    let _ = ws_stream.send(Message::Pong(p)).await;
+                }
+                Message::Pong(_) => {}
+                Message::Close(close_frame) => {
+                    if let Some(cf) = close_frame
+                        && u16::from(cf.code) == 4401
+                    {
+                        return Err(EdgeError::Unauthorized(cf.reason.to_string()));
+                    }
+                    break;
+                }
+                Message::Text(txt) => {
+                    let candidate: EdgeWsResponse = serde_json::from_str(txt.as_str())?;
+                    if candidate.id == req_id || candidate.id.is_empty() {
+                        parsed_resp = Some(candidate);
+                        break;
+                    }
+                }
+                Message::Binary(_) | Message::Frame(_) => {
+                    return Err(EdgeError::WebSocket(
+                        "unexpected binary frame from aia edge WSS".to_string(),
+                    ));
                 }
             }
         }
 
-        let resp_bytes = if is_chunked {
-            read_chunked_body(&mut reader).await?
-        } else if let Some(len) = content_length {
-            if len > MAX_UDS_HTTP_RESPONSE_BYTES {
-                return Err(EdgeError::HttpProtocol(format!(
-                    "edge HTTP response length {len} exceeds maximum"
-                )));
-            }
-            let mut buf = vec![0_u8; len];
-            reader.read_exact(&mut buf).await?;
-            buf
-        } else {
-            let mut buf = Vec::new();
-            reader
-                .take(u64::try_from(MAX_UDS_HTTP_RESPONSE_BYTES).unwrap_or(u64::MAX))
-                .read_to_end(&mut buf)
-                .await?;
-            buf
-        };
+        let _ = ws_stream.send(Message::Close(None)).await;
 
-        if !(200..300).contains(&status_code) {
-            let snippet = String::from_utf8_lossy(&resp_bytes);
-            return Err(EdgeError::HttpStatus {
-                status: status_code,
-                body: snippet.chars().take(240).collect(),
-            });
+        let resp = parsed_resp.ok_or_else(|| {
+            EdgeError::WebSocket(format!("edge WSS closed before answering route `{route}`"))
+        })?;
+
+        if (200..300).contains(&resp.status) {
+            let data = resp.data.unwrap_or_else(|| serde_json::json!({}));
+            return Ok(serde_json::from_value::<Resp>(data)?);
         }
 
-        let parsed = if resp_bytes.is_empty() {
-            serde_json::from_slice(b"{}")?
-        } else {
-            serde_json::from_slice(&resp_bytes)?
-        };
-        Ok(parsed)
+        let err_msg = resp
+            .error
+            .unwrap_or_else(|| format!("edge WSS route `{route}` returned status {}", resp.status));
+        match resp.status {
+            401 => Err(EdgeError::Unauthorized(err_msg)),
+            403 => Err(EdgeError::Forbidden(err_msg)),
+            status => Err(EdgeError::HttpStatus {
+                status,
+                body: err_msg,
+            }),
+        }
     };
 
     tokio::time::timeout(timeout, fut).await.map_err(|_| {
         EdgeError::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
-            format!("edge UDS request {method} {path} timed out after {timeout:?}"),
+            format!("edge WSS request `{route}` timed out after {timeout:?}"),
         ))
     })?
 }
 
-fn parse_status_code(status_line: &str) -> Result<u16, EdgeError> {
-    let mut parts = status_line.split_whitespace();
-    let _proto = parts.next();
-    let code_str = parts.next().ok_or_else(|| {
-        EdgeError::HttpProtocol(format!("malformed HTTP status line: {status_line:?}"))
-    })?;
-    code_str
-        .parse::<u16>()
-        .map_err(|_| EdgeError::HttpProtocol(format!("invalid HTTP status code: {code_str:?}")))
+/// Issues an authenticated JSON RPC request over `wss://` to `aia edge`, reloading the
+/// bearer JWT and retrying once on `401 Unauthorized` when `allow_reload` is `true`
+/// and reloading produces a distinct token.
+pub async fn edge_ws_call_with_reload<Req, Resp, F>(
+    endpoint: &str,
+    ca_path: Option<&Path>,
+    mut load_token: F,
+    allow_reload: bool,
+    route: &str,
+    payload: &Req,
+    timeout: Duration,
+) -> Result<Resp, EdgeError>
+where
+    Req: Serialize,
+    Resp: DeserializeOwned,
+    F: FnMut() -> Option<String>,
+{
+    let first_token = load_token();
+    match edge_ws_call(
+        endpoint,
+        ca_path,
+        first_token.as_deref(),
+        route,
+        payload,
+        timeout,
+    )
+    .await
+    {
+        Ok(resp) => Ok(resp),
+        Err(EdgeError::Unauthorized(msg)) if allow_reload => {
+            let refreshed = load_token();
+            if refreshed.is_some() && refreshed != first_token {
+                tracing::debug!(
+                    route = %route,
+                    "aia edge rejected cached JWT with 401; retrying once with reloaded token"
+                );
+                edge_ws_call(
+                    endpoint,
+                    ca_path,
+                    refreshed.as_deref(),
+                    route,
+                    payload,
+                    timeout,
+                )
+                .await
+            } else {
+                Err(EdgeError::Unauthorized(msg))
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
-async fn read_chunked_body<R: AsyncBufReadExt + Unpin>(
-    reader: &mut R,
-) -> Result<Vec<u8>, EdgeError> {
-    let mut out = Vec::new();
-    loop {
-        let mut size_line = String::new();
-        let n = reader.read_line(&mut size_line).await?;
-        if n == 0 {
-            break;
+fn map_tungstenite_upgrade_error(err: tokio_tungstenite::tungstenite::Error) -> EdgeError {
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            let status = resp.status().as_u16();
+            let body = resp
+                .body()
+                .as_deref()
+                .map(|b| {
+                    String::from_utf8_lossy(b)
+                        .chars()
+                        .take(240)
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            match status {
+                401 => EdgeError::Unauthorized(if body.is_empty() {
+                    "HTTP 401 Unauthorized".to_string()
+                } else {
+                    body
+                }),
+                403 => EdgeError::Forbidden(if body.is_empty() {
+                    "HTTP 403 Forbidden".to_string()
+                } else {
+                    body
+                }),
+                _ => EdgeError::HttpStatus { status, body },
+            }
         }
-        let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
-        let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|_| {
-            EdgeError::HttpProtocol(format!("invalid chunked hex size {size_hex:?}"))
-        })?;
-        if chunk_size == 0 {
-            break;
-        }
-        if out.len().saturating_add(chunk_size) > MAX_UDS_HTTP_RESPONSE_BYTES {
-            return Err(EdgeError::HttpProtocol(
-                "chunked edge response exceeds maximum size".to_string(),
-            ));
-        }
-        let mut chunk = vec![0_u8; chunk_size];
-        reader.read_exact(&mut chunk).await?;
-        out.extend_from_slice(&chunk);
-
-        let mut crlf = [0_u8; 2];
-        reader.read_exact(&mut crlf).await?;
+        tokio_tungstenite::tungstenite::Error::Io(io_err) => EdgeError::Io(io_err),
+        other => EdgeError::WebSocket(other.to_string()),
     }
-    Ok(out)
 }

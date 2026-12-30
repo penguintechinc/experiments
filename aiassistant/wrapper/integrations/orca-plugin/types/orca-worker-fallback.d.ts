@@ -73,11 +73,28 @@ declare module 'orca/worker' {
         method: 'workspace.readContext',
         params?: Record<string, never>,
       ): Promise<{
+        id?: string
         workspaceId?: string
-        branch: string
-        displayName: string
+        projectId?: string
+        path?: string
+        worktreePath?: string
+        workspacePath?: string
+        repoPath?: string
+        projectPath?: string
+        repoName?: string
+        projectName?: string
+        branch?: string
+        displayName?: string
         terminals: { id: string; title?: string }[]
       } | null>
+      call(
+        method: 'workspace.list',
+        params?: Record<string, unknown>,
+      ): Promise<unknown>
+      call(
+        method: 'project.list',
+        params?: Record<string, unknown>,
+      ): Promise<unknown>
       call(
         method: 'terminal.create',
         params: { workspaceId: string; title?: string; command?: string },
@@ -100,6 +117,9 @@ declare module 'orca/worker' {
         handler: (input: JsonValue | undefined, context: unknown) => unknown,
       ): Disposable
       post(event: string, payload?: JsonValue): void
+    }
+    readonly events?: {
+      on(event: string, handler: (payload: unknown) => void): Disposable
     }
     readonly settings: {
       get(): Promise<Record<string, JsonValue>>

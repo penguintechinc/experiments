@@ -14,22 +14,22 @@
 # 1. Verify toolchain, scanners, and container runtime
 make setup
 
-# 2. Generate ~/.config/agentic-assistant/db.env (0600) and start pgvector
-make db-up
-
-# 3. Apply schema migrations explicitly as aa_migrate
-make migrate
-
-# 4. Build Rust workspace and WebUI
+# 2. Build Rust workspace and WebUI
 make build
 make webui-install
 make webui-build
+
+# 3. Initialize embedded SQLite (~/.local/share/agentic-assistant/aa.db) and start unified aia server + WSS edge
+aia migrate up
+aia serve
 ```
 
-## Database Lifecycle
+## Legacy PostgreSQL / pgvector Lifecycle (Frozen)
+
+> Future PostgreSQL + `pgvector` support is discontinued as this experiment migrates under **WaddleAI**; these scripts and containers are retained intact for open-source backwards compatibility.
 
 - `./scripts/setup-db.sh` creates `~/.config/agentic-assistant/db.env` (`0600`) with random credentials for `postgres`, `aa_migrate`, and `aa_app`, starts `pgvector` on `127.0.0.1:5433`, runs `deploy/docker/initdb/01-init-roles-ext.sh`, and polls `pg_isready` up to 45s.
-- `./scripts/migrate.sh [up|down|status]` loads `db.env` and runs `aa-server migrate` using `AA_MIGRATE_DATABASE_URL` (`aa_migrate`).
+- `./scripts/migrate.sh [up|down|status]` loads `db.env` and runs `aia migrate` using `AA_MIGRATE_DATABASE_URL` (`aa_migrate`).
 - Stop the database container cleanly with `make db-down` (named volume `aa-pgvector-data` preserves local state).
 
 ## Running the Docker Appliance
@@ -39,8 +39,8 @@ set -a && . ~/.config/agentic-assistant/db.env && set +a
 nerdctl compose -f deploy/docker/docker-compose.yml --profile appliance up -d --build
 ```
 
-- `aa-server` listens on `127.0.0.1:50055` (Tonic gRPC) and `127.0.0.1:3847` (localhost WebUI/IDE HTTP+WS bridge) with `read_only: true` and `cap_drop: ["ALL"]`.
-- `aa-distiller` runs `supercronic /etc/agentic-assistant/crontab` as non-root user `app` (`10001:10001`).
+- `aa-server` (`aia server serve --no-edge`) listens on `127.0.0.1:50055` (Tonic gRPC) and `127.0.0.1:3847` (localhost WebUI/IDE HTTP+WS bridge) with `read_only: true` and `cap_drop: ["ALL"]`.
+- `aa-distiller` runs `supercronic /etc/agentic-assistant/crontab` (`aia server distill --once` / `aia server sync-all`) as non-root user `app` (`10001:10001`).
 
 ## Running the VMM Appliance
 

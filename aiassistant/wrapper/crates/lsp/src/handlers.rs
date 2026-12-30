@@ -8,16 +8,17 @@ use std::time::Duration;
 use aa_edge::{
     CodeActionJson, DiagnosticJson, EdgeError, EvaluateDocumentHttpRequest,
     EvaluateDocumentHttpResponse, RequestContextJson, ServerGrpcClient, TextPositionJson,
-    TextRangeJson, edge_uds_post_json, resolve_edge_socket_path,
+    TextRangeJson, edge_ws_call_with_reload, load_edge_bearer_token, load_grpc_bearer_token,
+    resolve_edge_ca_path, resolve_edge_endpoint,
 };
 use aa_protocol::SUPPORTED_API_VERSION;
-use aa_protocol::config::AssistantConfig;
+use aa_protocol::config::{AssistantConfig, AuthMode};
 use aa_protocol::enums::{HarnessKind, SeverityCode};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-/// Abstract evaluation backend enabling deterministic unit tests without live UDS/gRPC sockets.
+/// Abstract evaluation backend enabling deterministic unit tests without live WSS/gRPC endpoints.
 #[async_trait]
 pub trait LspBackend: Send + Sync {
     /// Evaluates a source or documentation file for diagnostics, hover, and code actions.
@@ -27,11 +28,14 @@ pub trait LspBackend: Send + Sync {
     ) -> Result<EvaluateDocumentHttpResponse, EdgeError>;
 }
 
-/// Live [`LspBackend`] querying `aa edge` UDS `/v1/evaluate` first and falling back
-/// to direct `aa-server` `EvaluateDocument` gRPC when the edge socket is unavailable.
+/// Live [`LspBackend`] querying `aia edge` WSS route `"evaluate"` first and falling back
+/// to direct `aa-server` `EvaluateDocument` gRPC only when `aia edge` is unreachable.
 #[derive(Debug, Clone)]
 pub struct EdgeOrGrpcLspBackend {
-    edge_socket: PathBuf,
+    edge_endpoint: String,
+    edge_ca_path: PathBuf,
+    auth_mode: AuthMode,
+    explicit_edge_token: Option<Option<String>>,
     grpc: ServerGrpcClient,
     default_harness: HarnessKind,
     timeout: Duration,
@@ -39,20 +43,52 @@ pub struct EdgeOrGrpcLspBackend {
 
 impl EdgeOrGrpcLspBackend {
     /// Constructs an [`EdgeOrGrpcLspBackend`] from resolved [`AssistantConfig`] and an
-    /// optional OIDC bearer token.
+    /// optional gRPC bearer token. Edge WSS JWTs reload dynamically per call unless
+    /// explicitly pinned via [`Self::with_edge_token`].
     pub fn new(config: &AssistantConfig, bearer_token: Option<String>) -> Self {
         Self {
-            edge_socket: resolve_edge_socket_path(),
+            edge_endpoint: resolve_edge_endpoint(Some(&config.wrapper)),
+            edge_ca_path: resolve_edge_ca_path(Some(&config.wrapper)),
+            auth_mode: config.auth.mode,
+            explicit_edge_token: None,
             grpc: ServerGrpcClient::new(config.wrapper.clone(), bearer_token),
             default_harness: config.wrapper.default_harness,
             timeout: Duration::from_millis(config.wrapper.request_timeout_ms.max(1_000)),
         }
     }
 
-    /// Overrides the edge UDS socket path (useful in tests).
-    pub fn with_edge_socket(mut self, socket_path: PathBuf) -> Self {
-        self.edge_socket = socket_path;
+    /// Overrides the edge `wss://` endpoint URL (useful in tests).
+    pub fn with_edge_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.edge_endpoint = endpoint.into();
         self
+    }
+
+    /// Overrides the trusted edge CA certificate PEM path (useful in tests).
+    pub fn with_edge_ca_path(mut self, ca_path: PathBuf) -> Self {
+        self.edge_ca_path = ca_path;
+        self
+    }
+
+    /// Overrides the edge bearer JWT (useful in tests).
+    pub fn with_edge_token(mut self, token: Option<String>) -> Self {
+        self.explicit_edge_token = Some(token.filter(|t| !t.trim().is_empty()));
+        self
+    }
+
+    fn active_edge_token(&self) -> Option<String> {
+        match &self.explicit_edge_token {
+            Some(explicit) => explicit.clone(),
+            None => load_edge_bearer_token(self.auth_mode),
+        }
+    }
+
+    fn grpc_client(&self) -> ServerGrpcClient {
+        if self.auth_mode == AuthMode::Oidc
+            && let Some(tok) = load_grpc_bearer_token(AuthMode::Oidc)
+        {
+            return self.grpc.with_bearer_token(Some(tok));
+        }
+        self.grpc.clone()
     }
 }
 
@@ -62,25 +98,26 @@ impl LspBackend for EdgeOrGrpcLspBackend {
         &self,
         req: EvaluateDocumentHttpRequest,
     ) -> Result<EvaluateDocumentHttpResponse, EdgeError> {
-        if self.edge_socket.exists() {
-            match edge_uds_post_json::<_, EvaluateDocumentHttpResponse>(
-                &self.edge_socket,
-                "/v1/evaluate",
-                &req,
-                self.timeout,
-            )
-            .await
-            {
-                Ok(resp) => return Ok(resp),
-                Err(err) if err.is_unavailable() => {
-                    tracing::debug!(error = %err, "aa edge socket unavailable for LSP; falling back to direct gRPC");
-                }
-                Err(err) => return Err(err),
+        match edge_ws_call_with_reload::<_, EvaluateDocumentHttpResponse, _>(
+            &self.edge_endpoint,
+            Some(&self.edge_ca_path),
+            || self.active_edge_token(),
+            self.explicit_edge_token.is_none(),
+            "evaluate",
+            &req,
+            self.timeout,
+        )
+        .await
+        {
+            Ok(resp) => return Ok(resp),
+            Err(err) if err.is_unavailable() => {
+                tracing::debug!(error = %err, "aia edge WSS unavailable for LSP; falling back to direct gRPC");
             }
+            Err(err) => return Err(err),
         }
 
         let resp = self
-            .grpc
+            .grpc_client()
             .evaluate_document(req.into_proto(self.default_harness), Some(self.timeout))
             .await?;
         Ok(resp.into())
@@ -496,4 +533,25 @@ fn lsp_pos_to_byte_offset(text: &str, target_line: usize, target_utf16_col: usiz
     }
 
     text.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_does_not_pin_grpc_bearer_token_as_explicit_edge_token() {
+        let cfg = AssistantConfig::default();
+        let backend = EdgeOrGrpcLspBackend::new(&cfg, Some("grpc-startup-token".to_string()));
+        assert!(backend.explicit_edge_token.is_none());
+
+        let pinned = backend.with_edge_token(Some("pinned-edge-jwt".to_string()));
+        assert_eq!(
+            pinned.active_edge_token().as_deref(),
+            Some("pinned-edge-jwt")
+        );
+
+        let cleared = EdgeOrGrpcLspBackend::new(&cfg, None).with_edge_token(None);
+        assert_eq!(cleared.active_edge_token(), None);
+    }
 }

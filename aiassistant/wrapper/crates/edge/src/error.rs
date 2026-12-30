@@ -1,7 +1,5 @@
-//! Error definitions returned across the `aa-edge` cache, matcher, UDS HTTP
-//! transport, offline spool, and Tonic gRPC client modules.
-
-use std::path::PathBuf;
+//! Error definitions returned across the `aa-edge` cache, matcher, TLS/WSS
+//! transport, JWT auth, offline spool, and Tonic gRPC client modules.
 
 /// Unified error type for the `aa-edge` wrapper layer.
 #[derive(Debug, thiserror::Error)]
@@ -29,12 +27,12 @@ pub enum EdgeError {
         reason: String,
     },
 
-    /// Malformed HTTP/1.1 request or response received over the UDS listener.
+    /// Malformed HTTP/1.1 request or response received during TLS/WSS upgrade.
     #[error("edge HTTP/1.1 protocol error: {0}")]
     HttpProtocol(String),
 
-    /// HTTP request to the local `aa edge` socket failed with a non-2xx status.
-    #[error("edge UDS returned HTTP {status}: {body}")]
+    /// HTTP/WS request to `aia edge` failed with a non-2xx status.
+    #[error("edge WSS returned status {status}: {body}")]
     HttpStatus {
         /// HTTP status code.
         status: u16,
@@ -42,9 +40,25 @@ pub enum EdgeError {
         body: String,
     },
 
-    /// Socket path is already bound by an active `aa edge` daemon instance.
-    #[error("edge socket {0} is already active")]
-    SocketInUse(PathBuf),
+    /// Bind address is already in use by an active `aia edge` daemon instance.
+    #[error("edge address {0} is already active")]
+    BindInUse(String),
+
+    /// Missing, expired, or invalid JWT credentials (never falls back silently).
+    #[error("edge unauthorized: {0}")]
+    Unauthorized(String),
+
+    /// Authenticated caller lacks required OIDC scope or tenant boundary match.
+    #[error("edge forbidden: {0}")]
+    Forbidden(String),
+
+    /// TLS certificate generation, loading, or verification failure.
+    #[error("edge TLS error: {0}")]
+    Tls(String),
+
+    /// WebSocket framing or upgrade protocol error.
+    #[error("edge WebSocket error: {0}")]
+    WebSocket(String),
 
     /// Underlying `aa-server` gRPC endpoint could not be reached or timed out.
     #[error("server gRPC transport unavailable: {0}")]
@@ -65,8 +79,8 @@ pub enum EdgeError {
 }
 
 impl EdgeError {
-    /// Returns `true` when the failure indicates a disconnected or unreachable
-    /// socket/server rather than an application rejection.
+    /// Returns `true` when the failure indicates an unreachable daemon/server
+    /// rather than an authentication, authorization, TLS, or validation error.
     pub fn is_unavailable(&self) -> bool {
         match self {
             Self::ServerUnavailable(_) => true,
@@ -79,7 +93,18 @@ impl EdgeError {
                     | std::io::ErrorKind::BrokenPipe
                     | std::io::ErrorKind::TimedOut
             ),
-            _ => false,
+            Self::Unauthorized(_)
+            | Self::Forbidden(_)
+            | Self::Tls(_)
+            | Self::InvalidRequest(_)
+            | Self::BindInUse(_)
+            | Self::HttpStatus { .. }
+            | Self::HttpProtocol(_)
+            | Self::WebSocket(_)
+            | Self::Json(_)
+            | Self::Config(_)
+            | Self::Pattern { .. }
+            | Self::Grpc { .. } => false,
         }
     }
 }

@@ -44,6 +44,9 @@ pub struct PreferenceRecord {
     pub team_public_id: Option<Uuid>,
     /// Optional owning user UUID.
     pub owner_user_public_id: Option<Uuid>,
+    /// Canonical repository root path (empty for cross-repo User+EA items).
+    #[serde(default)]
+    pub workspace_path: String,
     /// Visibility scope code.
     pub scope_code: ScopeCode,
     /// Functional domain classification.
@@ -81,6 +84,9 @@ pub struct UpsertPreferenceInput {
     pub scope_code: Option<ScopeCode>,
     /// Optional team UUID when `scope_code == Team`.
     pub team_public_id: Option<Uuid>,
+    /// Canonical repository root path scoping non-`User+EA` preferences.
+    #[serde(default)]
+    pub workspace_path: Option<String>,
     /// Functional domain code (`General`, `Ea`, `Tpm`, ...).
     pub domain_code: Option<DomainCode>,
     /// Stable preference key/topic used for contradiction matching.
@@ -106,6 +112,9 @@ pub struct FactRecord {
     pub team_public_id: Option<Uuid>,
     /// Optional owning user UUID.
     pub owner_user_public_id: Option<Uuid>,
+    /// Canonical repository root path (empty for cross-repo User+EA notes).
+    #[serde(default)]
+    pub workspace_path: String,
     /// Visibility scope code.
     pub scope_code: ScopeCode,
     /// Functional domain classification.
@@ -147,6 +156,9 @@ pub struct CreateFactInput {
     pub scope_code: Option<ScopeCode>,
     /// Optional team UUID when `scope_code == Team`.
     pub team_public_id: Option<Uuid>,
+    /// Canonical repository root path scoping non-`User+EA` facts.
+    #[serde(default)]
+    pub workspace_path: Option<String>,
     /// Functional domain code.
     pub domain_code: Option<DomainCode>,
     /// Source coding harness.
@@ -178,6 +190,9 @@ pub struct TeamLessonRecord {
     pub team_public_id: Option<Uuid>,
     /// Optional owning user UUID.
     pub owner_user_public_id: Option<Uuid>,
+    /// Canonical repository root path (strictly intra-repo).
+    #[serde(default)]
+    pub workspace_path: String,
     /// Visibility scope code.
     pub scope_code: ScopeCode,
     /// Functional domain code.
@@ -213,6 +228,9 @@ pub struct CreateTeamLessonInput {
     pub scope_code: Option<ScopeCode>,
     /// Optional team UUID when `scope_code == Team`.
     pub team_public_id: Option<Uuid>,
+    /// Canonical repository root path isolating team lessons per repo.
+    #[serde(default)]
+    pub workspace_path: Option<String>,
     /// Functional domain code.
     pub domain_code: Option<DomainCode>,
     /// Lesson category.
@@ -252,6 +270,9 @@ pub struct EntityRecord {
     pub team_public_id: Option<Uuid>,
     /// Optional owning user UUID.
     pub owner_user_public_id: Option<Uuid>,
+    /// Canonical repository root path isolating DEV graph entities per repo.
+    #[serde(default)]
+    pub workspace_path: String,
     /// Visibility scope code.
     pub scope_code: ScopeCode,
     /// Entity classification (e.g. `service`, `crate`, `module`, `decision`).
@@ -273,6 +294,9 @@ pub struct CreateEntityInput {
     pub scope_code: Option<ScopeCode>,
     /// Optional team UUID when `scope_code == Team`.
     pub team_public_id: Option<Uuid>,
+    /// Canonical repository root path isolating DEV graph entities per repo.
+    #[serde(default)]
+    pub workspace_path: Option<String>,
     /// Entity classification label.
     pub kind: String,
     /// Entity display name.
@@ -290,6 +314,9 @@ pub struct RelationshipRecord {
     pub public_id: Uuid,
     /// Tenant UUID boundary.
     pub tenant_public_id: Uuid,
+    /// Canonical repository root path isolating DEV graph edges per repo.
+    #[serde(default)]
+    pub workspace_path: String,
     /// Visibility scope code.
     pub scope_code: ScopeCode,
     /// Source entity UUID.
@@ -313,6 +340,9 @@ pub struct CreateRelationshipInput {
     pub scope_code: Option<ScopeCode>,
     /// Optional team UUID when `scope_code == Team`.
     pub team_public_id: Option<Uuid>,
+    /// Canonical repository root path isolating DEV graph edges per repo.
+    #[serde(default)]
+    pub workspace_path: Option<String>,
     /// Source entity UUID.
     pub from_entity_public_id: Uuid,
     /// Target entity UUID.
@@ -1054,8 +1084,12 @@ pub struct HybridRecallQuery {
     pub query_embedding: Option<Vec<f32>>,
     /// Independent EA and TPM operational mode toggles.
     pub modes: ModesConfig,
-    /// Optional workspace path filter for pending handoffs.
+    /// Optional workspace path filter enforcing strict cross-repo isolation.
     pub workspace_path: Option<String>,
+    /// Optional calling session ID for unicast handoff matching.
+    pub session_id: Option<String>,
+    /// Optional calling pane ID for unicast handoff matching.
+    pub pane_id: Option<String>,
     /// Optional visibility scope filter.
     pub scope_filter: Option<ScopeCode>,
     /// Optional functional domain filter.
@@ -1073,6 +1107,8 @@ impl Default for HybridRecallQuery {
             query_embedding: None,
             modes: ModesConfig::default(),
             workspace_path: None,
+            session_id: None,
+            pane_id: None,
             scope_filter: None,
             domain_filter: None,
             limit: 20,
@@ -1178,4 +1214,190 @@ pub struct HybridRecallResult {
     pub open_tasks: Vec<TaskRecord>,
     /// Active matching architectural rules (populated when `modes.tpm == true`).
     pub active_rules: Vec<ArchRuleRecord>,
+}
+
+/// Intra-repo forum topic record strictly scoped by `workspace_path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForumTopicRecord {
+    /// External UUID identifier (`forum_topics.public_id`).
+    pub public_id: Uuid,
+    /// Tenant UUID boundary.
+    pub tenant_public_id: Uuid,
+    /// Optional linked Kanban board UUID.
+    pub board_public_id: Option<Uuid>,
+    /// Canonical repository root path owning this topic.
+    pub workspace_path: String,
+    /// Stable per-repo topic slug (e.g. `"swarm"`, `"general"`, `"architecture"`).
+    pub slug: String,
+    /// Topic display title.
+    pub title: String,
+    /// Topic description.
+    pub description: String,
+    /// Record lifecycle status code.
+    pub status_code: RecordStatus,
+    /// Pinned topics sort first and signal operator emphasis.
+    pub pinned: bool,
+    /// Creator identifier (session/agent/operator label).
+    pub created_by: String,
+    /// Linked Kanban task UUIDs.
+    pub linked_task_ids: Vec<String>,
+    /// Linked memory UUIDs.
+    pub linked_memory_ids: Vec<String>,
+    /// Creation timestamp (UTC).
+    pub created_at: OffsetDateTime,
+    /// Last activity timestamp (UTC).
+    pub updated_at: OffsetDateTime,
+}
+
+/// Input payload for creating or updating an intra-repo forum topic.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpsertForumTopicInput {
+    /// Optional linked Kanban board UUID.
+    pub board_public_id: Option<Uuid>,
+    /// Required canonical repository root path.
+    pub workspace_path: String,
+    /// Stable per-repo slug.
+    pub slug: String,
+    /// Topic display title.
+    pub title: String,
+    /// Topic description.
+    pub description: String,
+    /// Whether this topic is pinned.
+    pub pinned: bool,
+    /// Creator identifier.
+    pub created_by: String,
+    /// Linked task UUIDs.
+    pub linked_task_ids: Vec<String>,
+    /// Linked memory UUIDs.
+    pub linked_memory_ids: Vec<String>,
+}
+
+/// Intra-repo forum post record visible to repo agents and operators.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForumPostRecord {
+    /// External UUID identifier (`forum_posts.public_id`).
+    pub public_id: Uuid,
+    /// Tenant UUID boundary.
+    pub tenant_public_id: Uuid,
+    /// Parent forum topic UUID.
+    pub topic_public_id: Uuid,
+    /// Parent topic slug.
+    pub topic_slug: String,
+    /// Parent topic title.
+    pub topic_title: String,
+    /// Canonical repository root path owning this post.
+    pub workspace_path: String,
+    /// Author category code (`agent`, `subagent`, `operator`, `system`).
+    pub author_kind: aa_protocol::enums::AuthorKindCode,
+    /// Author identifier (agent/subagent/operator ID).
+    pub author_id: String,
+    /// Originating coding harness kind.
+    pub harness_kind: HarnessKind,
+    /// Semantic post category code.
+    pub post_kind: aa_protocol::enums::ForumPostKindCode,
+    /// Post content body.
+    pub body: String,
+    /// Referenced workspace file paths.
+    pub file_refs: Vec<String>,
+    /// Referenced task UUIDs.
+    pub task_ids: Vec<String>,
+    /// Referenced memory UUIDs.
+    pub memory_ids: Vec<String>,
+    /// Pinned posts (e.g. operator directives) surface first in hook recall.
+    pub pinned: bool,
+    /// Creation timestamp (UTC).
+    pub created_at: OffsetDateTime,
+}
+
+/// Input payload for publishing a post to an intra-repo forum topic.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateForumPostInput {
+    /// Optional explicit topic UUID (must belong to `workspace_path`).
+    pub topic_public_id: Option<Uuid>,
+    /// Optional topic slug (auto-upserted in `workspace_path` when `topic_public_id` is `None`).
+    pub topic_slug: Option<String>,
+    /// Optional title used when auto-creating a topic by slug.
+    pub topic_title: Option<String>,
+    /// Required canonical repository root path.
+    pub workspace_path: String,
+    /// Author category code (defaults to `Agent`).
+    pub author_kind: Option<aa_protocol::enums::AuthorKindCode>,
+    /// Author identifier.
+    pub author_id: String,
+    /// Originating harness kind.
+    pub harness_kind: Option<HarnessKind>,
+    /// Semantic post category code (defaults to `Update`).
+    pub post_kind: Option<aa_protocol::enums::ForumPostKindCode>,
+    /// Post body text.
+    pub body: String,
+    /// Referenced workspace file paths.
+    pub file_refs: Vec<String>,
+    /// Referenced task UUIDs.
+    pub task_ids: Vec<String>,
+    /// Referenced memory UUIDs.
+    pub memory_ids: Vec<String>,
+    /// Whether this post is pinned.
+    pub pinned: bool,
+}
+
+/// Unicast Direct Message (DM) record permitted both intra-repo and inter-repo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectMessageRecord {
+    /// External UUID identifier (`direct_messages.public_id`).
+    pub public_id: Uuid,
+    /// Tenant UUID boundary.
+    pub tenant_public_id: Uuid,
+    /// Sender session ID.
+    pub from_session_id: String,
+    /// Sender pane ID.
+    pub from_pane_id: String,
+    /// Sender canonical workspace path (empty when sent by operator).
+    pub from_workspace_path: String,
+    /// Sender harness kind.
+    pub from_harness: HarnessKind,
+    /// Sender author category code.
+    pub author_kind: aa_protocol::enums::AuthorKindCode,
+    /// Target session ID (unicast).
+    pub to_session_id: String,
+    /// Target pane ID (unicast).
+    pub to_pane_id: String,
+    /// Optional target canonical workspace path.
+    pub to_workspace_path: String,
+    /// Short subject line.
+    pub subject: String,
+    /// Message body (sanitized when non-operator cross-repo).
+    pub body: String,
+    /// Lifecycle status (`Active` = unread, `Archived` = acknowledged/read).
+    pub status_code: RecordStatus,
+    /// `true` when sender and recipient belong to different repositories.
+    pub cross_repo: bool,
+    /// Creation timestamp (UTC).
+    pub created_at: OffsetDateTime,
+    /// Read/acknowledged timestamp (UTC).
+    pub read_at: Option<OffsetDateTime>,
+}
+
+/// Input payload for sending a unicast Direct Message.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SendDirectMessageInput {
+    /// Sender session ID.
+    pub from_session_id: String,
+    /// Optional sender pane ID.
+    pub from_pane_id: Option<String>,
+    /// Optional sender canonical workspace path.
+    pub from_workspace_path: Option<String>,
+    /// Optional sender harness kind.
+    pub from_harness: Option<HarnessKind>,
+    /// Optional sender author kind (defaults to `Agent`).
+    pub author_kind: Option<aa_protocol::enums::AuthorKindCode>,
+    /// Optional target session ID (at least one of `to_session_id` or `to_pane_id` is required).
+    pub to_session_id: Option<String>,
+    /// Optional target pane ID (at least one of `to_session_id` or `to_pane_id` is required).
+    pub to_pane_id: Option<String>,
+    /// Optional target canonical workspace path.
+    pub to_workspace_path: Option<String>,
+    /// Optional subject line.
+    pub subject: String,
+    /// Required message body.
+    pub body: String,
 }

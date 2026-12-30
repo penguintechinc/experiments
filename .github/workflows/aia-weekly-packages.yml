@@ -1,6 +1,6 @@
 # Weekly / manual binary package build for aiassistant (aia) on main only.
 # - Runs on the dal2alpha self-hosted runner group only (no GitHub-hosted fallback).
-# - Packages release binaries (aa, agentic-assistant, aa-server) into .tar.gz + SHA256SUMS.
+# - Packages release binary (aia) into .tar.gz + SHA256SUMS.
 # - Every action is pinned by full 40-char commit SHA.
 name: aia-weekly-packages
 
@@ -117,7 +117,7 @@ jobs:
           stage="dist/aia-${VERSION}-linux-${MATRIX_ARCH}"
           rm -rf dist
           mkdir -p "$stage"
-          for bin in aa agentic-assistant aa-server; do
+          for bin in aia; do
             if [ ! -x "${bin_dir}/${bin}" ]; then
               echo "Missing expected release binary: ${bin_dir}/${bin}" >&2
               exit 1
@@ -183,7 +183,7 @@ jobs:
           stage="dist/aia-${VERSION}-darwin-arm64"
           rm -rf dist
           mkdir -p "$stage"
-          for bin in aa agentic-assistant aa-server; do
+          for bin in aia; do
             if [ ! -x "${bin_dir}/${bin}" ]; then
               echo "Missing expected release binary: ${bin_dir}/${bin}" >&2
               exit 1
@@ -268,5 +268,5 @@ jobs:
               --repo "$REPO" \
               --prerelease \
               --title "aia ${VERSION}" \
-              --notes "Weekly Linux (amd64, arm64) release binary build for aiassistant (aa, agentic-assistant, aa-server)."
+              --notes "Weekly Linux (amd64, arm64) release binary build for aiassistant (aia)."
           fi

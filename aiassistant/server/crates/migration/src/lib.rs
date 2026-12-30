@@ -10,9 +10,10 @@ pub mod m20261209_000001_initial_schema;
 pub mod m20261209_000002_seed_defaults;
 pub mod m20261209_000003_rls_policies;
 pub mod m20261210_000004_halfvec_indexes;
+pub mod m20261229_000005_repo_isolation_forums_dms;
 
-/// All 16 application tables required in the active PostgreSQL schema.
-pub const EXPECTED_TABLES: [&str; 16] = [
+/// All 19 application tables required in the active database schema.
+pub const EXPECTED_TABLES: [&str; 19] = [
     "tenants",
     "teams",
     "users",
@@ -29,6 +30,9 @@ pub const EXPECTED_TABLES: [&str; 16] = [
     "task_notes",
     "handoffs",
     "rule_proposals",
+    "forum_topics",
+    "forum_posts",
+    "direct_messages",
 ];
 
 /// Well-known UUID for the seeded `default` tenant.
@@ -71,11 +75,12 @@ impl MigratorTrait for Migrator {
             Box::new(m20261209_000002_seed_defaults::Migration),
             Box::new(m20261209_000003_rls_policies::Migration),
             Box::new(m20261210_000004_halfvec_indexes::Migration),
+            Box::new(m20261229_000005_repo_isolation_forums_dms::Migration),
         ]
     }
 }
 
-/// Verifies read-only that all 16 schema tables exist and zero SeaORM migrations
+/// Verifies read-only that all 19 schema tables exist and zero SeaORM migrations
 /// remain pending. Never executes DDL or automatic migrations at runtime.
 pub async fn verify_schema_ready(db: &DatabaseConnection) -> Result<(), MigrationVerifyError> {
     let backend = db.get_database_backend();
@@ -320,6 +325,25 @@ mod tests {
         verify_schema_ready(&db)
             .await
             .expect("sqlite schema ready after up");
+
+        let tbl_count: i64 = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                format!(
+                    "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name IN ({})",
+                    EXPECTED_TABLES
+                        .iter()
+                        .map(|t| format!("'{t}'"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+            ))
+            .await
+            .expect("count expected tables")
+            .expect("row")
+            .try_get("", "cnt")
+            .expect("cnt");
+        assert_eq!(tbl_count, EXPECTED_TABLES.len() as i64);
 
         Migrator::down(&db, None)
             .await
