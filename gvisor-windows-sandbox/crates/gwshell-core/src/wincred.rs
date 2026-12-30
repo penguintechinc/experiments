@@ -48,6 +48,15 @@ pub fn agent_secret_keys(agent: Option<&str>) -> &'static [&'static str] {
             "FIRECRAWL_API_KEY",
             "GH_TOKEN",
         ],
+        Some("hermes") | Some("hermes-agent") => &[
+            "OPENROUTER_API_KEY",
+            "NOUS_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "FIRECRAWL_API_KEY",
+            "GH_TOKEN",
+        ],
         Some(other) if !other.trim().is_empty() => &[
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",
@@ -131,6 +140,8 @@ mod tests {
     fn round_trips_valid_secrets_and_rejects_bad_keys_or_newlines() {
         assert!(agent_secret_keys(Some("claude")).contains(&"ANTHROPIC_API_KEY"));
         assert!(agent_secret_keys(Some("agy")).contains(&"GEMINI_API_KEY"));
+        assert!(agent_secret_keys(Some("hermes")).contains(&"OPENROUTER_API_KEY"));
+        assert!(agent_secret_keys(Some("hermes-agent")).contains(&"NOUS_API_KEY"));
         assert!(agent_secret_keys(None).contains(&"GH_TOKEN"));
 
         let mut map = BTreeMap::new();

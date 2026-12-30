@@ -1,4 +1,4 @@
-# Weekly multi-platform binary package build for gshell (gvisor-sandbox).
+# Weekly multi-platform binary package build for gshell.
 # - Linux amd64 + arm64 run on the dal2alpha self-hosted runner group (no hosted fallback).
 # - macOS arm64 (Apple Silicon) runs on GitHub-hosted macos-15 (dal2alpha is Linux K8s only).
 # - Packages gshell* binaries, scripts, minimal configs, profiles, systemd/launchd templates,
@@ -51,7 +51,7 @@ jobs:
           VERSION_SUFFIX: ${{ inputs.version_suffix || '' }}
         run: |
           set -euo pipefail
-          base_ver="$(python3 -c 'import tomllib; print(tomllib.load(open("gvisor-sandbox/Cargo.toml","rb"))["workspace"]["package"]["version"])')"
+          base_ver="$(python3 -c 'import tomllib; print(tomllib.load(open("gshell/Cargo.toml","rb"))["workspace"]["package"]["version"])')"
           stamp="$(date -u +%Y%m%d)"
           if [ -n "$VERSION_SUFFIX" ]; then
             ver="${base_ver}-${VERSION_SUFFIX}"
@@ -77,7 +77,7 @@ jobs:
         arch: [amd64, arm64]
     defaults:
       run:
-        working-directory: gvisor-sandbox
+        working-directory: gshell
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -182,13 +182,13 @@ jobs:
         if: matrix.arch == 'amd64'
         with:
           name: gshell-plugin-bundles
-          path: gvisor-sandbox/dist-plugins/*
+          path: gshell/dist-plugins/*
           if-no-files-found: error
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: gshell-linux-${{ matrix.arch }}
-          path: gvisor-sandbox/dist/*
+          path: gshell/dist/*
           if-no-files-found: error
 
   build-macos-arm64:
@@ -200,7 +200,7 @@ jobs:
     timeout-minutes: 45
     defaults:
       run:
-        working-directory: gvisor-sandbox
+        working-directory: gshell
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -245,7 +245,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: gshell-darwin-arm64
-          path: gvisor-sandbox/dist/*
+          path: gshell/dist/*
           if-no-files-found: error
 
   publish:

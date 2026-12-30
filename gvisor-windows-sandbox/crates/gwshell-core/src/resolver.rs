@@ -397,6 +397,7 @@ pub fn canonical_agent_name(raw: &str) -> Option<&'static str> {
         "codex" | "gcodex" => Some("codex"),
         "agy" | "antigravity" | "gagy" => Some("agy"),
         "opencode" | "opencode2" | "gopencode" => Some("opencode"),
+        "hermes" | "hermes-agent" | "ghermes" | "ghermes-agent" => Some("hermes"),
         _ => None,
     }
 }
@@ -1171,6 +1172,41 @@ mod tests {
             .expect_err("must require experimental_wine")
             .contains("experimental"));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_hermes_aliases_and_windows_dot_dir() {
+        assert_eq!(
+            canonical_agent_name_or_custom("hermes").as_deref(),
+            Some("hermes")
+        );
+        assert_eq!(
+            canonical_agent_name_or_custom("hermes-agent").as_deref(),
+            Some("hermes")
+        );
+        assert_eq!(
+            canonical_agent_name_or_custom("ghermes").as_deref(),
+            Some("hermes")
+        );
+        assert_eq!(
+            canonical_agent_name_or_custom("ghermes-agent.cmd").as_deref(),
+            Some("hermes")
+        );
+
+        let root = temp_win_root("hermes");
+        let _ = fs::remove_dir_all(&root);
+        let hermes_dir = root.join("c/Users/Alice/.hermes");
+        fs::create_dir_all(&hermes_dir).expect("mkdir .hermes");
+        let mut req = base_req(&root, HostArch::X86_64);
+        req.target_env = TargetEnv::Wsl;
+        req.command = "hermes-agent".to_string();
+        let resolved = resolve_windows_app(&req).expect("resolve hermes-agent");
+        assert_eq!(resolved.agent.as_deref(), Some("hermes"));
+        assert!(resolved
+            .mounts
+            .iter()
+            .any(|m| m.guest_path == "/sandbox/.hermes" && m.mode == MountMode::ReadWrite));
         let _ = fs::remove_dir_all(&root);
     }
 }

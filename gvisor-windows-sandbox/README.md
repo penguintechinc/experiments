@@ -1,6 +1,6 @@
 # gvisor-windows-sandbox (`gwshell`)
 
-Cross-platform gVisor sandboxing launcher that runs **both Windows 11 natively-installed apps** (`C:\...`, `.cmd`, `.exe`) **and WSL2 Linux apps** (with forward-compatible WSL `VERSION 3` detection) inside `runsc` + `gshelld` (`gvisor-sandbox/`), on **Windows x86/amd64** and **Windows arm64**.
+Cross-platform gVisor sandboxing launcher that runs **both Windows 11 natively-installed apps** (`C:\...`, `.cmd`, `.exe`) **and WSL2 Linux apps** (with forward-compatible WSL `VERSION 3` detection) inside `runsc` + `gshelld` (`gshell/`), on **Windows x86/amd64** and **Windows arm64**.
 
 > [!NOTE]
 > Running arbitrary Windows PE (`.exe`/`.com`) binaries under Wine/box64 inside gVisor is **experimental** and gated behind `--experimental-wine` (or `GWSHELL_EXPERIMENTAL_WINE=1`). Managed coding agents (`claude`, `codex`, `agy`, `opencode`), `.cmd`/`.js`/`.py` bundles, and WSL-native binaries work by default.
@@ -19,9 +19,10 @@ Cross-platform gVisor sandboxing launcher that runs **both Windows 11 natively-i
   - `wincred.rs` & `scripts/gwshell-wincred.ps1`: Auto-discovers `gwshell-wincred.ps1` beside `gwshell.exe` (or `$GWSHELL_WINCRED_CMD`) and fails loudly on helper errors. Stages secrets out-of-band into a single-use `0600` tmpfs file (`--stage-secrets` / `--consume-secrets <token>`, overwritten and unlinked before `execvp` in `scripts/gwshell-wsl-entry.sh`), keeping **stdin inherited as a real TTY/ConPTY** for interactive sessions and keeping tokens off `argv`, Event ID 4688, `/proc/*/cmdline`, and `/mnt/c`.
   - `telemetry.rs` & `flags.rs`: Structured JSON `tracing` + best-effort OTLP/HTTP JSON exporter (`$OTEL_EXPORTER_OTLP_ENDPOINT`), plus PostHog opt-out kill-switch flags (`gwshell.disable-wine-pe-runner`, `gwshell.disable-wincred-stdin`, `gwshell.disable-path-rewrite`). The sensitive-path denylist cannot be disabled by flags.
 - **`crates/gwshell`**: CLI with `run`, `resolve`, `doctor`, `install-shims` (`--harnesses <csv>` for custom harnesses), and WSL passthrough for `plugin`, `mcp`, and `harness` (auto-detecting `amd64`/`arm64`, translating safe Windows local plugin paths to DrvFS, and passing `%USERPROFILE%`/`%APPDATA%` for dual-home MCP config sync).
-- **Plugin marketplace (`gwshell plugin` & `gwshell harness`):** Manage MCP servers, configs, profiles, and custom agent harnesses across `windows/amd64`, `windows/arm64`, `linux/amd64`, `linux/arm64`, and `macos/arm64` directly from Windows:
-  `gwshell plugin list --available`, `gwshell plugin install harness-goose penguin-phone-a-friend`, `gwshell harness list`.
-- **Host MCP inheritance (`phone-a-friend`, `github`, etc.):** Inside WSL, `gvisor-sandbox` runs `gshelld` with the multiplexed MCP gateway (`mcp_servers:`). Manage enabled host MCPs and optional per-MCP isolation (`host` default / unsandboxed broker vs `os` Landlock on WSL2 Linux, `amd64` and `arm64`; `gvisor` is excluded for MCPs) repeatably via `gwshell mcp list|enable|disable|isolate|sync` (or `gshell mcp ...` inside WSL); updates hot-reload live into running sandboxes without restart. Remote/centralized HTTP MCPs (such as `github-mcp` and future WaddleAI centralized MCP hosting) default to Option 1 (`mode: host`), while local `stdio` MCPs can opt into Option 2 (`mode: os`) and inline `allow_tools`/`deny_tools` JSON-RPC filtering.
+- **Plugin marketplace (`gwshell plugin` & `gwshell harness`):** Manage MCP servers, configs, profiles, and custom agent harnesses across `windows/amd64`, `windows/arm64`, `linux/amd64`, `linux/arm64`, and `macos/arm64` directly from Windows (24 bundled plugins including `google-workspace-mcp` and `kubernetes-nonprod-only`):
+  `gwshell plugin list --available`, `gwshell plugin install google-workspace-mcp kubernetes-nonprod-only harness-goose penguin-phone-a-friend`, `gwshell harness list`.
+- **Kubernetes context proxy (`gwshell kube`):** Forwards `gwshell kube list|allow|readonly|deny|reset` to WSL `gshell kube ...`, exposing a credential-free sandbox kubeconfig backed by the host-side `gshelld` Kubernetes API proxy with live per-context access control (`read_write`, `read_only`, `deny`). Raw `.kube` remains blocked from direct Windows/WSL mounts.
+- **Host MCP inheritance (`phone-a-friend`, `github`, `google-workspace-mcp`, etc.):** Inside WSL, `gshell` (`../gshell/`) runs `gshelld` with the multiplexed MCP gateway (`mcp_servers:`). Manage enabled host MCPs and optional per-MCP isolation (`host` default / unsandboxed broker vs `os` Landlock on WSL2 Linux, `amd64` and `arm64`; `gvisor` is excluded for MCPs) repeatably via `gwshell mcp list|enable|disable|isolate|sync` (or `gshell mcp ...` inside WSL); updates hot-reload live into running sandboxes without restart. Remote/centralized HTTP MCPs (such as `github-mcp`, `google-workspace-mcp` covering Gmail/Chat/Calendar/Drive/Docs/Sheets/Slides/Tasks/People/Search via `google_oauth2` / `oauth2_pkce` + `gcloud` ADC, and future WaddleAI centralized MCP hosting) default to Option 1 (`mode: host`), while local `stdio` MCPs can opt into Option 2 (`mode: os`) and inline `allow_tools`/`deny_tools` JSON-RPC filtering. Authenticate Google Workspace once inside WSL via `gshell-mcp-bridge --login google-workspace` (supports `GSHELL_GOOGLE_OAUTH_CLIENT_ID`, `GSHELL_GOOGLE_QUOTA_PROJECT`, and `GSHELL_GOOGLE_MCP_SELF_MODE=1`).
 
 ## Multi-Arch Matrix (Windows x86/amd64 & arm64)
 
@@ -44,10 +45,12 @@ Cross-platform gVisor sandboxing launcher that runs **both Windows 11 natively-i
 .\scripts\setup-windows.ps1 -Distro Ubuntu -WithWine
 ```
 
-- Checks `wsl.exe` (WSL2 or WSL3), installs `gvisor-sandbox` + `gwshell-wsl-entry` + `50-windows-host.yaml` inside WSL.
+- Checks `wsl.exe` (WSL2 or WSL3), installs `gshell` + `gwshell-wsl-entry` + `50-windows-host.yaml` inside WSL.
 - Builds `gwshell.exe` for `x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`.
 - Installs `gwshell-wrap-{claude,codex,agy,opencode}.cmd` and `g{claude,codex,agy,opencode}.cmd`.
 - Wires `%APPDATA%\Orca\profiles\local-default\profile-state.db` via `scripts/setup-orca-windows.py` (backups + SHA-256 `content_hash` + `revision` bump).
+- Installs the cross-platform `gvisor-sandboxes` Orca plugin (`..\gshell\integrations\orca-plugin`) via `scripts\setup-orca-plugin.ps1 -SkipIfNotRunning` (works on Windows 11 `amd64`/`arm64` via `gwshell.exe` + WSL2, Linux `amd64`/`arm64`, and macOS `arm64` via `launchd`; skip with `-SkipOrcaPlugin`).
+- To route **Nous Research Hermes Agent** (`hermes` / `hermes-agent`) through `gwshell` / `gshell` sandboxes on Windows 11 + WSL2, run `.\scripts\setup-hermes-windows.ps1` (supports `-Distro`, `-InstallDir`, `-NoShim`, `-SkipMcp`, `-Uninstall`, `-DryRun`). It creates `%USERPROFILE%\.hermes\workspace` and defaults to a reusable persistent WSL2 gVisor session (`--persist hermes-windows`, overridable via `GSHELL_HERMES_SESSION`). Inspect or stop persistent sessions from Windows with `gwshell session ls|stop|clean`.
 
 ### Directly inside WSL2/WSL3
 

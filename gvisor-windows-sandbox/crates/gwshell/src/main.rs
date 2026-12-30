@@ -18,10 +18,10 @@ use gwshell_core::winpath::{
     check_wsl_or_drvfs_mount_path, is_sensitive_windows_path, parse_wsl_unc_path, WinPath,
 };
 use gwshell_core::wsl::{
-    build_direct_gshell_subcommand_args, build_direct_wsl_entry_command,
+    build_direct_gshell_subcommand_args, build_direct_service_args, build_direct_wsl_entry_command,
     build_wsl_cleanup_secrets_args, build_wsl_command, build_wsl_gshell_subcommand_args,
-    build_wsl_stage_secrets_args, decode_wsl_output, detect_host_runtime, parse_wsl_list_verbose,
-    select_wsl_distro, HostRuntime, WslLaunchPlan,
+    build_wsl_service_args, build_wsl_stage_secrets_args, decode_wsl_output, detect_host_runtime,
+    parse_wsl_list_verbose, select_wsl_distro, HostRuntime, WslLaunchPlan,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -111,6 +111,7 @@ struct CommonOptions {
     distro: Option<String>,
     wsl_entry: String,
     agent: Option<String>,
+    persist: Option<String>,
     target_env: TargetEnv,
     host_runtime: Option<HostRuntime>,
     host_arch: Option<HostArch>,
@@ -124,6 +125,21 @@ struct CommonOptions {
     dry_run: bool,
     json_out: bool,
     command: Vec<String>,
+}
+
+fn is_valid_persist_name(raw: &str) -> bool {
+    let norm = raw.trim().to_ascii_lowercase();
+    let bytes = norm.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if norm.contains("..") || norm.contains('/') || norm.contains('\\') {
+        return false;
+    }
+    bytes[0].is_ascii_alphanumeric()
+        && bytes.iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(*b, b'.' | b'_' | b'-')
+        })
 }
 
 fn parse_common_options(args: &[String]) -> Result<CommonOptions, String> {
@@ -154,6 +170,17 @@ fn parse_common_options(args: &[String]) -> Result<CommonOptions, String> {
             "--agent" => {
                 i += 1;
                 opts.agent = Some(args.get(i).ok_or("--agent requires a value")?.clone());
+            }
+            "--persist" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--persist requires a session name")?;
+                let norm = raw.trim().to_ascii_lowercase();
+                if !is_valid_persist_name(&norm) {
+                    return Err(format!(
+                        "invalid --persist session name '{raw}' (must match [a-z0-9][a-z0-9._-]{{0,63}} without '..')"
+                    ));
+                }
+                opts.persist = Some(norm);
             }
             "--target-env" => {
                 i += 1;
@@ -737,6 +764,7 @@ fn cmd_run(
         wsl_workdir,
         wsl_entry: opts.wsl_entry.clone(),
         agent: resolved.agent.clone(),
+        persist: opts.persist.clone(),
         mounts: mounts.clone(),
         guest_env,
         secret_token: staged_token.clone(),
@@ -1191,9 +1219,113 @@ fn cmd_install_shims(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+fn parse_service_verb(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "show" => Ok("show"),
+        "start" => Ok("start"),
+        "stop" => Ok("stop"),
+        "restart" => Ok("restart"),
+        other => Err(format!(
+            "invalid service verb '{other}' (expected show, start, stop, or restart)"
+        )),
+    }
+}
+
+fn cmd_wsl_service(args: &[String], telemetry: &TelemetryHandle) -> Result<i32, String> {
+    let mut distro: Option<String> = None;
+    let mut wsl_entry =
+        env::var("GWSHELL_WSL_ENTRY").unwrap_or_else(|_| "gwshell-wsl-entry".to_string());
+    let mut host_runtime: Option<HostRuntime> = None;
+    let mut dry_run = false;
+    let mut verb: Option<&'static str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--distro" => {
+                i += 1;
+                distro = Some(args.get(i).ok_or("--distro requires a name")?.clone());
+            }
+            "--wsl-entry" => {
+                i += 1;
+                wsl_entry = args.get(i).ok_or("--wsl-entry requires a path")?.clone();
+            }
+            "--host-runtime" => {
+                i += 1;
+                host_runtime = Some(parse_host_runtime_flag(
+                    args.get(i).ok_or("--host-runtime requires a value")?,
+                )?);
+            }
+            "--dry-run" => {
+                dry_run = true;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown argument for `gwshell service`: {other}"));
+            }
+            other => {
+                if verb.is_some() {
+                    return Err("`gwshell service` accepts exactly one verb".to_string());
+                }
+                verb = Some(parse_service_verb(other)?);
+            }
+        }
+        i += 1;
+    }
+    let verb = verb.ok_or("Usage: gwshell service <show|start|stop|restart> [options]")?;
+
+    let rt = match host_runtime {
+        Some(r) => r,
+        None => parse_host_runtime_flag("auto")?,
+    };
+    let wsl_bin = env::var("GWSHELL_WSL_BIN").unwrap_or_else(|_| "wsl.exe".to_string());
+    let selected_distro = match rt {
+        HostRuntime::WindowsHost => {
+            if dry_run {
+                distro.clone().unwrap_or_else(|| "Ubuntu".to_string())
+            } else {
+                let list = query_wsl_distros(&wsl_bin)?;
+                select_wsl_distro(&list, distro.as_deref())?.name
+            }
+        }
+        HostRuntime::InsideWsl => distro
+            .clone()
+            .or_else(|| env::var("WSL_DISTRO_NAME").ok())
+            .unwrap_or_else(|| "wsl".to_string()),
+    };
+
+    let (program, full_args) = match rt {
+        HostRuntime::WindowsHost => (
+            wsl_bin.clone(),
+            build_wsl_service_args(&selected_distro, &wsl_entry, verb),
+        ),
+        HostRuntime::InsideWsl => (wsl_entry.clone(), build_direct_service_args(verb)),
+    };
+
+    telemetry.record_launch();
+    if dry_run {
+        let doc = json!({
+            "program": program,
+            "args": full_args,
+            "service_verb": verb,
+            "host_runtime": rt,
+        });
+        stdout_line(&serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?);
+        return Ok(0);
+    }
+
+    let mut cmd = Command::new(&program);
+    cmd.args(&full_args);
+    if rt == HostRuntime::WindowsHost {
+        cmd.env("WSL_UTF8", "1");
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed spawning {program} for `service {verb}`: {e}"))?;
+    Ok(status.code().unwrap_or(1))
+}
+
 fn print_usage() {
     stdout_line(
-        "Usage: gwshell <run|resolve|doctor|install-shims|plugin|mcp|harness> [options] [-- <command> [args...]]",
+        "Usage: gwshell <run|resolve|doctor|install-shims|plugin|mcp|harness|kube|ps|stop|clean|daemon|session|service> [options] [-- <command> [args...]]",
     );
 }
 
@@ -1212,7 +1344,10 @@ fn main() -> ExitCode {
         "resolve" => cmd_resolve(rest, &telemetry, &flags),
         "doctor" => cmd_doctor(rest, &telemetry),
         "install-shims" => cmd_install_shims(rest),
-        "plugin" | "mcp" | "harness" => cmd_passthrough_gshell(sub, rest, &telemetry),
+        "plugin" | "mcp" | "harness" | "kube" | "ps" | "stop" | "clean" | "daemon" | "session" => {
+            cmd_passthrough_gshell(sub, rest, &telemetry)
+        }
+        "service" => cmd_wsl_service(rest, &telemetry),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(0)
@@ -1315,5 +1450,15 @@ mod tests {
         let body = fs::read_to_string(dir.join("gwshell-wrap-claude.cmd")).expect("read shim");
         assert!(body.contains("GWSHELL_WSL_ENTRY=/home/alice/.local/bin/gwshell-wsl-entry"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn service_verb_validation() {
+        assert_eq!(parse_service_verb("show").expect("show"), "show");
+        assert_eq!(parse_service_verb("START").expect("start"), "start");
+        assert_eq!(parse_service_verb("stop").expect("stop"), "stop");
+        assert_eq!(parse_service_verb("restart").expect("restart"), "restart");
+        assert!(parse_service_verb("enable").is_err());
+        assert!(parse_service_verb("").is_err());
     }
 }

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 #
-# setup-wsl-backend.sh — Install gvisor-sandbox + gwshell WSL backend inside WSL2 or WSL3.
+# setup-wsl-backend.sh — Install gshell + gwshell WSL backend inside WSL2 or WSL3.
 #
 # Validates runner architecture (x86_64 or aarch64), delegates runsc/gshell/gshelld/gshell-guest
-# installation to ../gvisor-sandbox/scripts/setup-gshell.sh, atomically installs the Linux
+# installation to ../gshell/scripts/setup-gshell.sh, atomically installs the Linux
 # gwshell binary, gwshell-wsl-entry, and 50-windows-host.yaml policy overlay.
 
 set -euo pipefail
@@ -30,7 +30,7 @@ Usage:
   scripts/setup-wsl-backend.sh [options]
 
 Options:
-  --profile <name>     Org profile passed to gvisor-sandbox setup-gshell.sh (default: penguintech)
+  --profile <name>     Org profile passed to gshell setup-gshell.sh (default: penguintech)
   --install-dir <dir>  Binary install directory (default: ~/.local/bin)
   --config-dir <dir>   Config directory (default: ~/.config/gshell)
   --with-wine          Verify wine/wine64 (and box64 on aarch64) availability for PE execution
@@ -42,7 +42,7 @@ EOF
 main() {
   local repo_root gvisor_setup profile install_dir config_dir with_wine=0 dry_run=0 host_arch
   repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-  gvisor_setup="${repo_root}/../gvisor-sandbox/scripts/setup-gshell.sh"
+  gvisor_setup="${repo_root}/../gshell/scripts/setup-gshell.sh"
   profile="${GSHELL_PROFILE:-penguintech}"
   install_dir="${GSHELL_INSTALL_DIR:-$HOME/.local/bin}"
   config_dir="${GSHELL_CONFIG_DIR:-$HOME/.config/gshell}"

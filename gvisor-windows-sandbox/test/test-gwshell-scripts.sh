@@ -211,5 +211,71 @@ else
   fail "gwshell-wsl-entry.sh --gshell-subcommand failed: $sub_out"
 fi
 
+# 8. gwshell-wsl-entry.sh --gshell-subcommand forwards kube/ps/stop/clean/daemon/session for the Orca plugin and persistent sessions.
+sub_ok=1
+for sc in kube ps stop clean daemon session; do
+  sc_out="$(PATH="$TMP/bin:$PATH" bash "$ROOT/scripts/gwshell-wsl-entry.sh" --gshell-subcommand "$sc" -- --json 2>&1)" || sub_ok=0
+  printf '%s\n' "$sc_out" | grep -qxF "ARGS:$sc --json" || { echo "mismatch for $sc: $sc_out" >&2; sub_ok=0; }
+done
+if [ "$sub_ok" -eq 1 ]; then
+  pass
+else
+  fail "gwshell-wsl-entry.sh lifecycle subcommands failed"
+fi
+
+# 9. gwshell-wsl-entry.sh --service forwards show/start/stop/restart to penguintech-gshelld.service and rejects invalid verbs.
+cat > "$TMP/bin/systemctl" <<'FAKE_SC'
+#!/usr/bin/env bash
+printf 'SC:%s\n' "$*"
+FAKE_SC
+chmod +x "$TMP/bin/systemctl"
+svc_ok=1
+show_out="$(PATH="$TMP/bin:$PATH" bash "$ROOT/scripts/gwshell-wsl-entry.sh" --service show 2>&1)" || svc_ok=0
+printf '%s\n' "$show_out" | grep -qxF 'SC:--user show -p LoadState,ActiveState,MainPID penguintech-gshelld.service' || svc_ok=0
+for verb in start stop restart; do
+  v_out="$(PATH="$TMP/bin:$PATH" bash "$ROOT/scripts/gwshell-wsl-entry.sh" --service "$verb" 2>&1)" || svc_ok=0
+  printf '%s\n' "$v_out" | grep -qxF "SC:--user $verb penguintech-gshelld.service" || svc_ok=0
+done
+if PATH="$TMP/bin:$PATH" bash "$ROOT/scripts/gwshell-wsl-entry.sh" --service enable >/dev/null 2>&1; then
+  svc_ok=0
+fi
+if [ "$svc_ok" -eq 1 ]; then
+  pass
+else
+  fail "gwshell-wsl-entry.sh --service checks failed"
+fi
+
+# 10. Windows Orca plugin PowerShell installer exists and is wired into setup-windows.ps1.
+if [ -f "$ROOT/scripts/setup-orca-plugin.ps1" ] \
+  && grep -qF 'setup-orca-plugin.ps1' "$ROOT/scripts/setup-windows.ps1" \
+  && grep -qF 'SkipOrcaPlugin' "$ROOT/scripts/setup-windows.ps1"; then
+  pass
+else
+  fail "setup-orca-plugin.ps1 missing or not wired into setup-windows.ps1"
+fi
+
+# 11. Windows Hermes setup PowerShell script exists and covers DryRun, Uninstall, --exec, harness-hermes, install-shims, persist, and hermes-agent.cmd.
+if [ -f "$ROOT/scripts/setup-hermes-windows.ps1" ] \
+  && grep -qF 'DryRun' "$ROOT/scripts/setup-hermes-windows.ps1" \
+  && grep -qF 'Uninstall' "$ROOT/scripts/setup-hermes-windows.ps1" \
+  && grep -qF -- '--exec' "$ROOT/scripts/setup-hermes-windows.ps1" \
+  && grep -qF 'harness-hermes' "$ROOT/scripts/setup-hermes-windows.ps1" \
+  && grep -qF 'install-shims' "$ROOT/scripts/setup-hermes-windows.ps1" \
+  && grep -qF -- '--persist' "$ROOT/scripts/setup-hermes-windows.ps1" \
+  && grep -qF 'hermes-windows' "$ROOT/scripts/setup-hermes-windows.ps1" \
+  && grep -qF 'hermes-agent.cmd' "$ROOT/scripts/setup-hermes-windows.ps1"; then
+  pass
+else
+  fail "setup-hermes-windows.ps1 missing or missing required flags/wiring"
+fi
+
+# 12. gwshell-wsl-entry.sh forwards --persist <name> before -- to gshell run.
+pers_out="$(PATH="$TMP/bin:$PATH" bash "$ROOT/scripts/gwshell-wsl-entry.sh" --agent hermes --persist hermes-win -- hermes -q hi)"
+if printf '%s\n' "$pers_out" | grep -qxF 'ARGS:run --persist hermes-win --agent hermes -- hermes -q hi'; then
+  pass
+else
+  fail "gwshell-wsl-entry.sh --persist forwarding failed: $pers_out"
+fi
+
 printf 'gwshell scripts tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
