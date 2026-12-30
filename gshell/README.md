@@ -93,6 +93,12 @@ make pre-commit
 
 `filesystem_policy.deny` is **additive-only** (`remove_deny` is rejected loudly so lower-trust overlays cannot strip inherited deny masks).
 
+### Rust Toolchains (rustup, host-proxied mode)
+
+When the agent policy allows `cargo`, every executable `~/.rustup/toolchains/*/bin/cargo` under the bound `~/.rustup` is recorded as a binary alias, so crates.io egress is attributed to rustup's toolchain binary. The guest `RUSTUP_HOME` defaults to the bound `~/.rustup`. The default is skipped when policy `env.set` or the CLI already sets `RUSTUP_HOME`, or when it is listed in `pass_through` and is set on the host. `/root/.rustup` is never aliased. Do not mount `~/.rustup` or any parent directory read-write, and do not use `$HOME` as the workdir: a sandbox that can write there could replace the trusted cargo binary. This already applies to `~/.cargo/bin`.
+
+The toolchain must already be installed on the host, because `~/.rustup` is mounted read-only in the guest. Install it with `rustup toolchain install <version>`.
+
 ### Declarative Host MCP Gateway (`mcp_servers:`)
 
 Add remote hosted HTTP, local host HTTP (`allow_private: true`), or local host `stdio` MCP servers in any policy overlay (`~/.config/gshell/agent-policy.local.yaml` or `policy.d/*.yaml` — see `config/gshell/examples/agent-policy.local.yaml.example`):
