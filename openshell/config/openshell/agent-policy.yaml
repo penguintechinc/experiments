@@ -188,21 +188,6 @@ network_policies:
     binaries:
       - path: /usr/local/bin/doctl
 
-  buildkit:
-    name: buildkit
-    endpoints:
-      - host: host.openshell.internal
-        port: 1234
-      - host: localhost
-        port: 1234
-      - host: 127.0.0.1
-        port: 1234
-    binaries:
-      - path: /usr/local/bin/buildctl
-      - path: /usr/local/libexec/buildctl
-      - path: /usr/local/bin/docker-buildx
-      - path: /usr/local/lib/docker/cli-plugins/docker-buildx
-
   aa_edge:
     name: aa-edge
     endpoints:

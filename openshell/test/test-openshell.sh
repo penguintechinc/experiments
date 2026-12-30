@@ -143,17 +143,15 @@ else
   fail "existing buildkitd.toml was overwritten without --force-config"
 fi
 
-if awk '/^  buildkit:/{f=1} /^  [a-z_]+:/ && !/^  buildkit:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q 'host.openshell.internal' \
-  && awk '/^  buildkit:/{f=1} /^  [a-z_]+:/ && !/^  buildkit:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '1234' \
-  && awk '/^  buildkit:/{f=1} /^  [a-z_]+:/ && !/^  buildkit:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '/usr/local/bin/buildctl' \
-  && awk '/^  buildkit:/{f=1} /^  [a-z_]+:/ && !/^  buildkit:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '/usr/local/libexec/buildctl' \
-  && awk '/^  buildkit:/{f=1} /^  [a-z_]+:/ && !/^  buildkit:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '/usr/local/bin/docker-buildx' \
-  && awk '/^  buildkit:/{f=1} /^  [a-z_]+:/ && !/^  buildkit:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '/usr/local/lib/docker/cli-plugins/docker-buildx' \
+# BuildKit host endpoint is opt-in only: the default policy must NOT allow host.openshell.internal:1234
+# (a build RUN step runs with internet egress via slirp4netns, bypassing sandbox egress policy).
+if ! grep -q '^  buildkit:' "$TMP/cfg/agent-policy.yaml" \
+  && ! grep -q 'port: 1234' "$TMP/cfg/agent-policy.yaml" \
   && awk '/^  github:/{f=1} /^  [a-z_]+:/ && !/^  github:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '/usr/local/bin/docker-buildx' \
   && awk '/^  github:/{f=1} /^  [a-z_]+:/ && !/^  github:/{f=0} f' "$TMP/cfg/agent-policy.yaml" | grep -q '/usr/local/libexec/buildctl'; then
   pass
 else
-  fail "agent-policy.yaml missing buildkit or github buildx/buildctl policy entries"
+  fail "default agent-policy.yaml allows BuildKit endpoint (must be opt-in) or lost github buildx/buildctl entries"
 fi
 
 if grep -q '^- /home$' <(sed 's/^[[:space:]]*//' "$TMP/cfg/agent-policy.yaml") \
@@ -316,21 +314,19 @@ EOF
 chmod +x "$TMP/fakebin/openshell-cap"
 install_default_config "$REPO_ROOT" "$TMP/wrapcfg" "$TMP/wrapbin" 0 0 >/dev/null 2>&1
 
-# 13. Fallback ~/.kube/config -> ~/.gemini/kube/config (0600) + KUBECONFIG + /sandbox/.kube/config symlink.
+# 13. No ambient ~/.kube/config fallback: nothing copied into the agent dir, no KUBECONFIG env.
 HOME="$TMP/fakehome" XDG_CONFIG_HOME="$TMP/fakehome/.config" XDG_DATA_HOME="$TMP/fakehome/.local/share" \
   OPENSHELL_CONFIG_DIR="$TMP/fakehome/.config/openshell" OPENSHELL_KEYCHAIN_SERVICE="test-unused-svc" \
   OPENSHELL_KEYS_FILE="$TMP/fakehome/.config/openshell/keys.env" \
   OPENSHELL_BIN="$TMP/fakebin/openshell-cap" OPENSHELL_CAP_ARGS="$TMP/wrap_args_fb.txt" OPENSHELL_CAP_DO="$TMP/wrap_do_fb.txt" \
   GH_TOKEN="" GITHUB_TOKEN="" DIGITALOCEAN_ACCESS_TOKEN="" \
   bash "$TMP/wrapbin/openshell-wrap-agy" >/dev/null 2>&1
-if [ -f "$TMP/fakehome/.gemini/kube/config" ] \
-  && [ "$(stat -c '%a' "$TMP/fakehome/.gemini/kube/config" 2>/dev/null || stat -f '%Lp' "$TMP/fakehome/.gemini/kube/config")" = "600" ] \
-  && grep -qx "host-kube-fallback" "$TMP/fakehome/.gemini/kube/config" \
-  && grep -qx "KUBECONFIG=/sandbox/.kube/config" "$TMP/wrap_args_fb.txt" \
-  && grep -qF 'ln -sfn "/sandbox/.gemini/kube/config" /sandbox/.kube/config' "$TMP/wrap_args_fb.txt"; then
+if [ ! -e "$TMP/fakehome/.gemini/kube/config" ] \
+  && [ -s "$TMP/wrap_args_fb.txt" ] \
+  && ! grep -q '^KUBECONFIG=' "$TMP/wrap_args_fb.txt"; then
   pass
 else
-  fail "wrapper kubeconfig fallback sync, mode 0600, KUBECONFIG env, or symlink command failed"
+  fail "wrapper copied ambient ~/.kube/config into the sandbox or set KUBECONFIG without a scoped kubeconfig"
 fi
 
 # 14. Scoped ~/.config/openshell/kubeconfig takes precedence over ~/.kube/config.
@@ -393,7 +389,7 @@ fi
 HOME="$TMP/fakehome" XDG_CONFIG_HOME="$TMP/fakehome/.config" XDG_DATA_HOME="$TMP/fakehome/.local/share" \
   OPENSHELL_CONFIG_DIR="$TMP/fakehome/.config/openshell" OPENSHELL_KEYCHAIN_SERVICE="test-unused-svc" \
   OPENSHELL_KEYS_FILE="$TMP/fakehome/.config/openshell/keys.env" \
-  OPENSHELL_BUILDKIT_TLS_DIR="$BK_TLS" \
+  OPENSHELL_BUILDKIT=1 OPENSHELL_BUILDKIT_TLS_DIR="$BK_TLS" \
   OPENSHELL_BIN="$TMP/fakebin/openshell-cap" OPENSHELL_CAP_ARGS="$TMP/wrap_args_bk.txt" OPENSHELL_CAP_DO="$TMP/wrap_do_bk.txt" \
   GH_TOKEN="" GITHUB_TOKEN="" DIGITALOCEAN_ACCESS_TOKEN="" \
   bash "$TMP/wrapbin/openshell-wrap-agy" >/dev/null 2>&1
@@ -426,7 +422,7 @@ fi
 HOME="$TMP/fakehome" XDG_CONFIG_HOME="$TMP/fakehome/.config" XDG_DATA_HOME="$TMP/fakehome/.local/share" \
   OPENSHELL_CONFIG_DIR="$TMP/fakehome/.config/openshell" OPENSHELL_KEYCHAIN_SERVICE="test-unused-svc" \
   OPENSHELL_KEYS_FILE="$TMP/fakehome/.config/openshell/keys.env" \
-  OPENSHELL_BUILDKIT_TLS_DIR="$BK_TLS" OPENSHELL_BUILDKIT_PORT="2345" \
+  OPENSHELL_BUILDKIT=1 OPENSHELL_BUILDKIT_TLS_DIR="$BK_TLS" OPENSHELL_BUILDKIT_PORT="2345" \
   OPENSHELL_BIN="$TMP/fakebin/openshell-cap" OPENSHELL_CAP_ARGS="$TMP/wrap_args_bk_port.txt" OPENSHELL_CAP_DO="$TMP/wrap_do_bk_port.txt" \
   GH_TOKEN="" GITHUB_TOKEN="" DIGITALOCEAN_ACCESS_TOKEN="" \
   bash "$TMP/wrapbin/openshell-wrap-agy" >/dev/null 2>&1
@@ -792,5 +788,86 @@ else
   fail "Dockerfile security-auditor tools / rustup or agent-policy.yaml scanner/cargo entries missing"
 fi
 
+# 31. BuildKit default OFF: no certs synced, no BUILDKIT_HOST/DOCKER_CONFIG/BUILDX_BUILDER, stale copies removed.
+HOME_OFF="$TMP/home_off"
+mkdir -p "$HOME_OFF/.gemini/buildkit" "$HOME_OFF/.gemini/docker/buildx/instances" "$HOME_OFF/.config/openshell"
+printf 'stale-ca\n' > "$HOME_OFF/.gemini/buildkit/ca.pem"
+printf 'stale-cert\n' > "$HOME_OFF/.gemini/buildkit/cert.pem"
+printf 'stale-key\n' > "$HOME_OFF/.gemini/buildkit/key.pem"
+printf '{"Name":"openshell-remote"}\n' > "$HOME_OFF/.gemini/docker/buildx/current"
+printf 'stale-instance\n' > "$HOME_OFF/.gemini/docker/buildx/instances/openshell-remote"
+env -u OPENSHELL_BUILDKIT HOME="$HOME_OFF" XDG_CONFIG_HOME="$HOME_OFF/.config" XDG_DATA_HOME="$HOME_OFF/.local/share" \
+  OPENSHELL_CONFIG_DIR="$HOME_OFF/.config/openshell" OPENSHELL_KEYCHAIN_SERVICE="test-unused-svc" \
+  OPENSHELL_KEYS_FILE="$HOME_OFF/.config/openshell/keys.env" OPENSHELL_BUILDKIT_TLS_DIR="$BK_TLS" \
+  OPENSHELL_BIN="$TMP/fakebin/openshell-cap" OPENSHELL_CAP_ARGS="$TMP/wrap_args_off.txt" OPENSHELL_CAP_DO="$TMP/wrap_do_off.txt" \
+  GH_TOKEN="" GITHUB_TOKEN="" DIGITALOCEAN_ACCESS_TOKEN="" \
+  bash "$TMP/wrapbin/openshell-wrap-agy" >/dev/null 2>&1 || off_wrap_failed=1
+if [ "${off_wrap_failed:-0}" = 0 ] && [ -s "$TMP/wrap_args_off.txt" ] \
+  && [ ! -e "$HOME_OFF/.gemini/buildkit/ca.pem" ] && [ ! -e "$HOME_OFF/.gemini/buildkit/cert.pem" ] \
+  && [ ! -e "$HOME_OFF/.gemini/buildkit/key.pem" ] \
+  && [ ! -e "$HOME_OFF/.gemini/docker/buildx/current" ] \
+  && [ ! -e "$HOME_OFF/.gemini/docker/buildx/instances/openshell-remote" ] \
+  && ! grep -q '^BUILDKIT_HOST=' "$TMP/wrap_args_off.txt" \
+  && ! grep -q '^DOCKER_CONFIG=' "$TMP/wrap_args_off.txt" \
+  && ! grep -q '^BUILDX_BUILDER=' "$TMP/wrap_args_off.txt"; then
+  pass
+else
+  fail "BuildKit not default-off: certs synced, BUILDKIT_HOST/DOCKER_CONFIG/BUILDX_BUILDER set, or stale copies left behind"
+fi
+
+# 32. BuildKit opt-in with missing client PKI must fail loudly (no silent skip, no launch).
+HOME_NOPKI="$TMP/home_nopki"
+mkdir -p "$HOME_NOPKI/.gemini" "$HOME_NOPKI/.config/openshell"
+if env HOME="$HOME_NOPKI" XDG_CONFIG_HOME="$HOME_NOPKI/.config" XDG_DATA_HOME="$HOME_NOPKI/.local/share" \
+  OPENSHELL_CONFIG_DIR="$HOME_NOPKI/.config/openshell" OPENSHELL_KEYCHAIN_SERVICE="test-unused-svc" \
+  OPENSHELL_KEYS_FILE="$HOME_NOPKI/.config/openshell/keys.env" OPENSHELL_BUILDKIT=1 \
+  OPENSHELL_BUILDKIT_TLS_DIR="$TMP/no-such-pki" \
+  OPENSHELL_BIN="$TMP/fakebin/openshell-cap" OPENSHELL_CAP_ARGS="$TMP/wrap_args_nopki.txt" OPENSHELL_CAP_DO="$TMP/wrap_do_nopki.txt" \
+  GH_TOKEN="" GITHUB_TOKEN="" DIGITALOCEAN_ACCESS_TOKEN="" \
+  bash "$TMP/wrapbin/openshell-wrap-agy" >"$TMP/nopki_out.txt" 2>&1; then
+  nopki_rc=0
+else
+  nopki_rc=$?
+fi
+if [ "$nopki_rc" -ne 0 ] && [ ! -e "$TMP/wrap_args_nopki.txt" ] && grep -q 'OPENSHELL_BUILDKIT=1' "$TMP/nopki_out.txt"; then
+  pass
+else
+  fail "OPENSHELL_BUILDKIT=1 with missing client PKI did not fail loudly (rc=$nopki_rc)"
+fi
+
+# 33. Stale host-side kubeconfig copy is deleted when no source is selected (unset or OPENSHELL_KUBECONFIG=none).
+kube_stale_ok=1
+for kmode in unset none; do
+  h="$TMP/home_stale_$kmode"
+  rm -rf "$h"
+  mkdir -p "$h/.gemini/kube" "$h/.kube" "$h/.config/openshell"
+  printf 'stale-host-kube\n' > "$h/.gemini/kube/config"
+  printf 'ambient-kube\n' > "$h/.kube/config"
+  kval=""
+  if [ "$kmode" = none ]; then kval=none; fi
+  a="$TMP/wrap_args_stale_$kmode.txt"
+  env HOME="$h" XDG_CONFIG_HOME="$h/.config" XDG_DATA_HOME="$h/.local/share" \
+    OPENSHELL_CONFIG_DIR="$h/.config/openshell" OPENSHELL_KEYCHAIN_SERVICE="test-unused-svc" \
+    OPENSHELL_KEYS_FILE="$h/.config/openshell/keys.env" OPENSHELL_KUBECONFIG="$kval" \
+    OPENSHELL_BIN="$TMP/fakebin/openshell-cap" OPENSHELL_CAP_ARGS="$a" OPENSHELL_CAP_DO="$TMP/wrap_do_stale_$kmode.txt" \
+    GH_TOKEN="" GITHUB_TOKEN="" DIGITALOCEAN_ACCESS_TOKEN="" \
+    bash "$TMP/wrapbin/openshell-wrap-agy" >/dev/null 2>&1 || kube_stale_ok=0
+  if [ -e "$h/.gemini/kube/config" ] || [ ! -s "$a" ] || grep -q '^KUBECONFIG=' "$a"; then
+    kube_stale_ok=0
+  fi
+done
+if [ "$kube_stale_ok" = 1 ]; then pass; else fail "stale host kubeconfig copy survived with no source, or ambient ~/.kube/config was used"; fi
+
+# 34. Documentation: README describes the BuildKit opt-in, the policy block to add, the egress-bypass warning,
+# and that the kubeconfig fallback is gone.
+if grep -q 'OPENSHELL_BUILDKIT=1' "$REPO_ROOT/README.md" \
+  && grep -q 'bypass' "$REPO_ROOT/README.md" \
+  && grep -q 'host.openshell.internal' "$REPO_ROOT/README.md" \
+  && ! grep -q 'fallback `~/.kube/config`' "$REPO_ROOT/README.md"; then
+  pass
+else
+  fail "README missing BuildKit opt-in/bypass warning or still documents ~/.kube/config fallback"
+fi
+
 echo "setup-openshell tests: $PASS passed, $FAIL failed"
-[ "$FAIL" -eq 0 ] && [ "$PASS" -ge 49 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$PASS" -ge 56 ] || exit 1

@@ -319,10 +319,11 @@ install_default_config() {
 # - Bind mount #3: if \$PWD is a git worktree, mounts parent .git dir at /workspace/.git-common
 #   with GIT_DIR/GIT_WORK_TREE (using baked /sandbox/.agents from the VM image); otherwise mounts
 #   host ~/.agents read-only at /sandbox/.agents
-# - Kubeconfig synced from ~/.config/openshell/kubeconfig (fallback ~/.kube/config) to
-#   ~/${agent_dot}/kube/config (0600) and symlinked to /sandbox/.kube/config inside the VM
-# - Remote BuildKit client mTLS certs (client/ only; never CA/server keys) synced to
-#   ~/${agent_dot}/buildkit/ + buildx remote builder config written (opt-out: OPENSHELL_BUILDKIT=none)
+# - Kubeconfig synced ONLY from OPENSHELL_KUBECONFIG or ~/.config/openshell/kubeconfig (never ~/.kube/config)
+#   to ~/${agent_dot}/kube/config (0600) and symlinked to /sandbox/.kube/config inside the VM; any stale
+#   copy is deleted when no source is selected (OPENSHELL_KUBECONFIG=none disables)
+# - Remote BuildKit is OPT-IN (OPENSHELL_BUILDKIT=1): client mTLS certs (client/ only; never CA/server keys)
+#   synced to ~/${agent_dot}/buildkit/ + buildx remote builder config written. Otherwise stale copies are removed.
 # - DIGITALOCEAN_ACCESS_TOKEN resolved on the host and injected via --env-from (never on argv)
 # - Telemetry/stats disabled via env vars
 # - Private, VM-local dbus-run-session + gnome-keyring backed by ~/${agent_dot}/xdg-data/keyrings$(if [ "$agent" = "agy" ]; then printf '\n# - Rewrites host Orca --gemini-dir/--app-data-dir/--log-file/--add-dir paths into VM mounts\n#   and restores missing migrated conversation DBs into ~/.gemini/antigravity-cli'; fi)
@@ -349,13 +350,13 @@ case "\${OPENSHELL_KUBECONFIG:-}" in
   "")
     if [ -f "\${OPENSHELL_CONFIG_DIR:-${config_dir}}/kubeconfig" ] && [ -r "\${OPENSHELL_CONFIG_DIR:-${config_dir}}/kubeconfig" ]; then
       _kube_src="\${OPENSHELL_CONFIG_DIR:-${config_dir}}/kubeconfig"
-    elif [ -f "\$HOME/.kube/config" ] && [ -r "\$HOME/.kube/config" ]; then
-      _kube_src="\$HOME/.kube/config"
     fi
     ;;
   *)
     if [ -f "\${OPENSHELL_KUBECONFIG}" ] && [ -r "\${OPENSHELL_KUBECONFIG}" ]; then
       _kube_src="\${OPENSHELL_KUBECONFIG}"
+    else
+      echo "openshell-wrap-${agent}: OPENSHELL_KUBECONFIG is not a readable file; kubeconfig not synced" >&2
     fi
     ;;
 esac
@@ -367,45 +368,55 @@ if [ -d "\$HOME/${agent_dot}" ] && [ -n "\$_kube_src" ]; then
     cp -L "\$_kube_src" "\${_kube_dir}/config.tmp.\$\$" && chmod 0600 "\${_kube_dir}/config.tmp.\$\$" && mv -f "\${_kube_dir}/config.tmp.\$\$" "\${_kube_dir}/config"
   )
   _kube_synced=1
+elif [ -d "\$HOME/${agent_dot}" ]; then
+  rm -f "\$HOME/${agent_dot}/kube/config"
 fi
 _bk_synced=0
 _bk_port="\${OPENSHELL_BUILDKIT_PORT:-1234}"
 _bk_tls_dir="\${OPENSHELL_BUILDKIT_TLS_DIR:-\${XDG_STATE_HOME:-\$HOME/.local/state}/openshell/buildkit-tls}"
 case "\${OPENSHELL_BUILDKIT:-}" in
-  none|0|false|off)
-    _bk_synced=0
-    ;;
-  *)
-    if [ -d "\$HOME/${agent_dot}" ] \
-      && [ -r "\${_bk_tls_dir}/client/ca.pem" ] \
-      && [ -r "\${_bk_tls_dir}/client/cert.pem" ] \
-      && [ -r "\${_bk_tls_dir}/client/key.pem" ]; then
-      case "\$_bk_port" in
-        ''|0*|*[!0-9]*)
-          echo "openshell-wrap-${agent}: invalid OPENSHELL_BUILDKIT_PORT '\$_bk_port'" >&2
-          exit 1
-          ;;
-      esac
-      if [ "\$_bk_port" -lt 1 ] || [ "\$_bk_port" -gt 65535 ]; then
-        echo "openshell-wrap-${agent}: invalid OPENSHELL_BUILDKIT_PORT '\$_bk_port'" >&2
+  1)
+    for _bk_f in ca.pem cert.pem key.pem; do
+      if [ ! -r "\${_bk_tls_dir}/client/\${_bk_f}" ]; then
+        echo "openshell-wrap-${agent}: OPENSHELL_BUILDKIT=1 but client PKI is missing: \${_bk_tls_dir}/client/\${_bk_f} (run setup-openshell.sh, or unset OPENSHELL_BUILDKIT)" >&2
         exit 1
       fi
-      _bk_dst="\$HOME/${agent_dot}/buildkit"
-      _bx_dst="\$HOME/${agent_dot}/docker/buildx"
-      mkdir -p "\$_bk_dst" "\${_bx_dst}/instances"
-      chmod 0700 "\$_bk_dst" "\$HOME/${agent_dot}/docker" "\$_bx_dst" "\${_bx_dst}/instances"
-      (
-        umask 077
-        cp -L "\${_bk_tls_dir}/client/ca.pem" "\${_bk_dst}/ca.pem.tmp.\$\$" && chmod 0644 "\${_bk_dst}/ca.pem.tmp.\$\$" && mv -f "\${_bk_dst}/ca.pem.tmp.\$\$" "\${_bk_dst}/ca.pem"
-        cp -L "\${_bk_tls_dir}/client/cert.pem" "\${_bk_dst}/cert.pem.tmp.\$\$" && chmod 0644 "\${_bk_dst}/cert.pem.tmp.\$\$" && mv -f "\${_bk_dst}/cert.pem.tmp.\$\$" "\${_bk_dst}/cert.pem"
-        cp -L "\${_bk_tls_dir}/client/key.pem" "\${_bk_dst}/key.pem.tmp.\$\$" && chmod 0600 "\${_bk_dst}/key.pem.tmp.\$\$" && mv -f "\${_bk_dst}/key.pem.tmp.\$\$" "\${_bk_dst}/key.pem"
-        printf '%s\n' '{"Key":"unix:///var/run/docker.sock","Name":"openshell-remote","Global":false}' > "\${_bx_dst}/current.tmp.\$\$"
-        chmod 0600 "\${_bx_dst}/current.tmp.\$\$" && mv -f "\${_bx_dst}/current.tmp.\$\$" "\${_bx_dst}/current"
-        printf '%s\n' "{\"Name\":\"openshell-remote\",\"Driver\":\"remote\",\"Nodes\":[{\"Name\":\"openshell-remote0\",\"Endpoint\":\"tcp://host.openshell.internal:\${_bk_port}\",\"Platforms\":null,\"DriverOpts\":{\"cacert\":\"/sandbox/.buildkit/ca.pem\",\"cert\":\"/sandbox/.buildkit/cert.pem\",\"key\":\"/sandbox/.buildkit/key.pem\"},\"Flags\":null,\"Files\":null}],\"Dynamic\":false}" > "\${_bx_dst}/instances/openshell-remote.tmp.\$\$"
-        chmod 0600 "\${_bx_dst}/instances/openshell-remote.tmp.\$\$" && mv -f "\${_bx_dst}/instances/openshell-remote.tmp.\$\$" "\${_bx_dst}/instances/openshell-remote"
-      )
-      _bk_synced=1
+    done
+    case "\$_bk_port" in
+      ''|0*|*[!0-9]*)
+        echo "openshell-wrap-${agent}: invalid OPENSHELL_BUILDKIT_PORT '\$_bk_port'" >&2
+        exit 1
+        ;;
+    esac
+    if [ "\$_bk_port" -lt 1 ] || [ "\$_bk_port" -gt 65535 ]; then
+      echo "openshell-wrap-${agent}: invalid OPENSHELL_BUILDKIT_PORT '\$_bk_port'" >&2
+      exit 1
     fi
+    _bk_dst="\$HOME/${agent_dot}/buildkit"
+    _bx_dst="\$HOME/${agent_dot}/docker/buildx"
+    mkdir -p "\$_bk_dst" "\${_bx_dst}/instances"
+    chmod 0700 "\$_bk_dst" "\$HOME/${agent_dot}/docker" "\$_bx_dst" "\${_bx_dst}/instances"
+    (
+      umask 077
+      cp -L "\${_bk_tls_dir}/client/ca.pem" "\${_bk_dst}/ca.pem.tmp.\$\$" && chmod 0644 "\${_bk_dst}/ca.pem.tmp.\$\$" && mv -f "\${_bk_dst}/ca.pem.tmp.\$\$" "\${_bk_dst}/ca.pem"
+      cp -L "\${_bk_tls_dir}/client/cert.pem" "\${_bk_dst}/cert.pem.tmp.\$\$" && chmod 0644 "\${_bk_dst}/cert.pem.tmp.\$\$" && mv -f "\${_bk_dst}/cert.pem.tmp.\$\$" "\${_bk_dst}/cert.pem"
+      cp -L "\${_bk_tls_dir}/client/key.pem" "\${_bk_dst}/key.pem.tmp.\$\$" && chmod 0600 "\${_bk_dst}/key.pem.tmp.\$\$" && mv -f "\${_bk_dst}/key.pem.tmp.\$\$" "\${_bk_dst}/key.pem"
+      printf '%s\n' '{"Key":"unix:///var/run/docker.sock","Name":"openshell-remote","Global":false}' > "\${_bx_dst}/current.tmp.\$\$"
+      chmod 0600 "\${_bx_dst}/current.tmp.\$\$" && mv -f "\${_bx_dst}/current.tmp.\$\$" "\${_bx_dst}/current"
+      printf '%s\n' "{\"Name\":\"openshell-remote\",\"Driver\":\"remote\",\"Nodes\":[{\"Name\":\"openshell-remote0\",\"Endpoint\":\"tcp://host.openshell.internal:\${_bk_port}\",\"Platforms\":null,\"DriverOpts\":{\"cacert\":\"/sandbox/.buildkit/ca.pem\",\"cert\":\"/sandbox/.buildkit/cert.pem\",\"key\":\"/sandbox/.buildkit/key.pem\"},\"Flags\":null,\"Files\":null}],\"Dynamic\":false}" > "\${_bx_dst}/instances/openshell-remote.tmp.\$\$"
+      chmod 0600 "\${_bx_dst}/instances/openshell-remote.tmp.\$\$" && mv -f "\${_bx_dst}/instances/openshell-remote.tmp.\$\$" "\${_bx_dst}/instances/openshell-remote"
+    )
+    _bk_synced=1
+    ;;
+  ""|none|0|false|off)
+    _bk_synced=0
+    for _bk_stale in "\$HOME/${agent_dot}/buildkit/ca.pem" "\$HOME/${agent_dot}/buildkit/cert.pem" "\$HOME/${agent_dot}/buildkit/key.pem" "\$HOME/${agent_dot}/docker/buildx/current" "\$HOME/${agent_dot}/docker/buildx/instances/openshell-remote"; do
+      rm -f "\$_bk_stale"
+    done
+    ;;
+  *)
+    echo "openshell-wrap-${agent}: invalid OPENSHELL_BUILDKIT '\${OPENSHELL_BUILDKIT}' (use 1 to opt in; unset or none to disable)" >&2
+    exit 1
     ;;
 esac
 _pwd="\$(pwd -P)"
