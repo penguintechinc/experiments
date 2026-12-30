@@ -54,6 +54,7 @@ fn sqlite_row_to_preference(
         tenant_public_id,
         team_public_id: parse_opt_uuid(row, "team_public_id")?,
         owner_user_public_id: parse_opt_uuid(row, "owner_user_public_id")?,
+        workspace_path: row.try_get("", "workspace_path").unwrap_or_default(),
         scope_code: ScopeCode::try_from(scope_i16)?,
         domain_code: DomainCode::try_from(domain_i16)?,
         status_code: RecordStatus::try_from(status_i16)?,
@@ -87,6 +88,7 @@ fn sqlite_row_to_fact(row: &QueryResult, tenant_public_id: Uuid) -> DbResult<Fac
         tenant_public_id,
         team_public_id: parse_opt_uuid(row, "team_public_id")?,
         owner_user_public_id: parse_opt_uuid(row, "owner_user_public_id")?,
+        workspace_path: row.try_get("", "workspace_path").unwrap_or_default(),
         scope_code: ScopeCode::try_from(scope_i16)?,
         domain_code: DomainCode::try_from(domain_i16)?,
         status_code: RecordStatus::try_from(status_i16)?,
@@ -124,6 +126,7 @@ fn sqlite_row_to_team_lesson(
         tenant_public_id,
         team_public_id: parse_opt_uuid(row, "team_public_id")?,
         owner_user_public_id: parse_opt_uuid(row, "owner_user_public_id")?,
+        workspace_path: row.try_get("", "workspace_path").unwrap_or_default(),
         scope_code: ScopeCode::try_from(scope_i16)?,
         domain_code: DomainCode::try_from(domain_i16)?,
         lesson_kind: LessonKindCode::try_from(lesson_i16)?,
@@ -153,6 +156,11 @@ pub(crate) async fn upsert_preference(
     }
     let scope_code = input.scope_code.unwrap_or(ScopeCode::User);
     let domain_code = input.domain_code.unwrap_or(DomainCode::Ea);
+    let workspace_path = if scope_code == ScopeCode::User && domain_code == DomainCode::Ea {
+        String::new()
+    } else {
+        input.workspace_path.unwrap_or_default().trim().to_string()
+    };
     let _ = validate_embedding(input.embedding.as_ref())?;
     let embedding_vec = input.embedding.clone();
     let embedding_blob: Option<Vec<u8>> = embedding_vec.as_deref().map(encode_embedding_blob);
@@ -199,14 +207,16 @@ pub(crate) async fn upsert_preference(
                      LEFT JOIN preferences s ON s.id = p.superseded_by_id
                      WHERE p.tenant_id = $1
                        AND p.scope_code = $2
-                       AND p.key = $3
-                       AND p.content_hash = $4
-                       AND p.status_code = $5
+                       AND p.workspace_path = $3
+                       AND p.key = $4
+                       AND p.content_hash = $5
+                       AND p.status_code = $6
                      ORDER BY p.id DESC
                      LIMIT 1",
                     [
                         tenant_id.into(),
                         scope_code.as_i16().into(),
+                        workspace_path.clone().into(),
                         key.clone().into(),
                         content_hash.clone().into(),
                         RecordStatus::Active.as_i16().into(),
@@ -229,16 +239,17 @@ pub(crate) async fn upsert_preference(
                 .query_one_raw(Statement::from_sql_and_values(
                     DbBackend::Sqlite,
                     "INSERT INTO preferences (
-                        public_id, tenant_id, team_id, owner_user_id, scope_code, domain_code,
+                        public_id, tenant_id, team_id, owner_user_id, workspace_path, scope_code, domain_code,
                         status_code, key, title, content, embedding, content_hash, metadata,
                         created_at, updated_at
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14)
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15)
                     RETURNING id, public_id, created_at, updated_at",
                     [
                         new_pid.to_string().into(),
                         tenant_id.into(),
                         team_id.into(),
                         owner_id.into(),
+                        workspace_path.clone().into(),
                         scope_code.as_i16().into(),
                         domain_code.as_i16().into(),
                         RecordStatus::Active.as_i16().into(),
@@ -269,6 +280,7 @@ pub(crate) async fn upsert_preference(
                          WHERE tenant_id = $1
                            AND id <> $2
                            AND scope_code = $3
+                           AND workspace_path = $7
                            AND key = $4
                            AND status_code = $5
                            AND content_hash <> $6
@@ -280,6 +292,7 @@ pub(crate) async fn upsert_preference(
                             key.clone().into(),
                             RecordStatus::Active.as_i16().into(),
                             content_hash.clone().into(),
+                            workspace_path.clone().into(),
                         ],
                     ))
                     .await
@@ -317,6 +330,7 @@ pub(crate) async fn upsert_preference(
                     tenant_public_id,
                     team_public_id,
                     owner_user_public_id: owner_id.map(|_| user_public_id),
+                    workspace_path,
                     scope_code,
                     domain_code,
                     status_code: RecordStatus::Active,
@@ -352,6 +366,11 @@ pub(crate) async fn create_fact(
     }
     let scope_code = input.scope_code.unwrap_or(ScopeCode::Workspace);
     let domain_code = input.domain_code.unwrap_or(DomainCode::General);
+    let workspace_path = if scope_code == ScopeCode::User && domain_code == DomainCode::Ea {
+        String::new()
+    } else {
+        input.workspace_path.unwrap_or_default().trim().to_string()
+    };
     let source_harness = input.source_harness.unwrap_or(HarnessKind::GenericMcp);
     let _ = validate_embedding(input.embedding.as_ref())?;
     let embedding_vec = input.embedding.clone();
@@ -410,13 +429,15 @@ pub(crate) async fn create_fact(
                      LEFT JOIN facts s ON s.id = f.superseded_by_id
                      WHERE f.tenant_id = $1
                        AND f.scope_code = $2
-                       AND f.content_hash = $3
-                       AND f.status_code = $4
+                       AND f.workspace_path = $3
+                       AND f.content_hash = $4
+                       AND f.status_code = $5
                      ORDER BY f.id DESC
                      LIMIT 1",
                     [
                         tenant_id.into(),
                         scope_code.as_i16().into(),
+                        workspace_path.clone().into(),
                         content_hash.clone().into(),
                         RecordStatus::Active.as_i16().into(),
                     ],
@@ -438,16 +459,17 @@ pub(crate) async fn create_fact(
                 .query_one_raw(Statement::from_sql_and_values(
                     DbBackend::Sqlite,
                     "INSERT INTO facts (
-                        public_id, tenant_id, team_id, owner_user_id, scope_code, domain_code,
+                        public_id, tenant_id, team_id, owner_user_id, workspace_path, scope_code, domain_code,
                         status_code, source_harness, key, title, content, tags, file_refs,
                         embedding, content_hash, metadata, created_at, updated_at
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $17)
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $18)
                     RETURNING id, created_at, updated_at",
                     [
                         new_pid.to_string().into(),
                         tenant_id.into(),
                         team_id.into(),
                         owner_id.into(),
+                        workspace_path.clone().into(),
                         scope_code.as_i16().into(),
                         domain_code.as_i16().into(),
                         RecordStatus::Active.as_i16().into(),
@@ -481,6 +503,7 @@ pub(crate) async fn create_fact(
                          WHERE tenant_id = $1
                            AND id <> $2
                            AND scope_code = $3
+                           AND workspace_path = $7
                            AND (key = $4 OR title = $4)
                            AND status_code = $5
                            AND content_hash <> $6
@@ -492,6 +515,7 @@ pub(crate) async fn create_fact(
                             topic_key.into(),
                             RecordStatus::Active.as_i16().into(),
                             content_hash.clone().into(),
+                            workspace_path.clone().into(),
                         ],
                     ))
                     .await
@@ -529,6 +553,7 @@ pub(crate) async fn create_fact(
                     tenant_public_id,
                     team_public_id,
                     owner_user_public_id: owner_id.map(|_| user_public_id),
+                    workspace_path,
                     scope_code,
                     domain_code,
                     status_code: RecordStatus::Active,
@@ -566,6 +591,7 @@ pub(crate) async fn create_team_lesson(
     }
     let scope_code = input.scope_code.unwrap_or(ScopeCode::Team);
     let domain_code = input.domain_code.unwrap_or(DomainCode::Tpm);
+    let workspace_path = input.workspace_path.unwrap_or_default().trim().to_string();
     let lesson_kind = input.lesson_kind.unwrap_or(LessonKindCode::Convention);
     let _ = validate_embedding(input.embedding.as_ref())?;
     let embedding_vec = input.embedding.clone();
@@ -617,13 +643,15 @@ pub(crate) async fn create_team_lesson(
                      LEFT JOIN team_lessons s ON s.id = l.superseded_by_id
                      WHERE l.tenant_id = $1
                        AND l.scope_code = $2
-                       AND l.content_hash = $3
-                       AND l.status_code = $4
+                       AND l.workspace_path = $3
+                       AND l.content_hash = $4
+                       AND l.status_code = $5
                      ORDER BY l.id DESC
                      LIMIT 1",
                     [
                         tenant_id.into(),
                         scope_code.as_i16().into(),
+                        workspace_path.clone().into(),
                         content_hash.clone().into(),
                         RecordStatus::Active.as_i16().into(),
                     ],
@@ -645,16 +673,17 @@ pub(crate) async fn create_team_lesson(
                 .query_one_raw(Statement::from_sql_and_values(
                     DbBackend::Sqlite,
                     "INSERT INTO team_lessons (
-                        public_id, tenant_id, team_id, owner_user_id, scope_code, domain_code,
+                        public_id, tenant_id, team_id, owner_user_id, workspace_path, scope_code, domain_code,
                         lesson_kind, title, content, tags, file_refs, embedding,
                         content_hash, status_code, created_at, updated_at
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15)
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16)
                     RETURNING id, created_at, updated_at",
                     [
                         new_pid.to_string().into(),
                         tenant_id.into(),
                         team_id.into(),
                         owner_id.into(),
+                        workspace_path.clone().into(),
                         scope_code.as_i16().into(),
                         domain_code.as_i16().into(),
                         lesson_kind.as_i16().into(),
@@ -681,6 +710,7 @@ pub(crate) async fn create_team_lesson(
                     tenant_public_id,
                     team_public_id,
                     owner_user_public_id: owner_id.map(|_| user_public_id),
+                    workspace_path,
                     scope_code,
                     domain_code,
                     lesson_kind,
@@ -716,6 +746,7 @@ pub(crate) async fn create_entity(
         ));
     }
     let scope_code = input.scope_code.unwrap_or(ScopeCode::Workspace);
+    let workspace_path = input.workspace_path.unwrap_or_default().trim().to_string();
     let _ = validate_embedding(input.embedding.as_ref())?;
     let embedding_blob: Option<Vec<u8>> = input.embedding.as_deref().map(encode_embedding_blob);
     let summary = input.summary.trim().to_string();
@@ -752,13 +783,15 @@ pub(crate) async fn create_entity(
                      FROM entities
                      WHERE tenant_id = $1
                        AND scope_code = $2
-                       AND lower(kind) = lower($3)
-                       AND lower(name) = lower($4)
+                       AND workspace_path = $3
+                       AND lower(kind) = lower($4)
+                       AND lower(name) = lower($5)
                      ORDER BY id ASC
                      LIMIT 1",
                     [
                         tenant_id.into(),
                         scope_code.as_i16().into(),
+                        workspace_path.clone().into(),
                         kind.clone().into(),
                         name.clone().into(),
                     ],
@@ -788,6 +821,7 @@ pub(crate) async fn create_entity(
                     tenant_public_id,
                     team_public_id,
                     owner_user_public_id: owner_id.map(|_| user_public_id),
+                    workspace_path,
                     scope_code,
                     kind,
                     name,
@@ -802,15 +836,16 @@ pub(crate) async fn create_entity(
                 .query_one_raw(Statement::from_sql_and_values(
                     DbBackend::Sqlite,
                     "INSERT INTO entities (
-                        public_id, tenant_id, team_id, owner_user_id, scope_code,
+                        public_id, tenant_id, team_id, owner_user_id, workspace_path, scope_code,
                         kind, name, summary, embedding, created_at, updated_at
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
                     RETURNING created_at, updated_at",
                     [
                         new_pid.to_string().into(),
                         tenant_id.into(),
                         team_id.into(),
                         owner_id.into(),
+                        workspace_path.clone().into(),
                         scope_code.as_i16().into(),
                         kind.clone().into(),
                         name.clone().into(),
@@ -830,6 +865,7 @@ pub(crate) async fn create_entity(
                 tenant_public_id,
                 team_public_id,
                 owner_user_public_id: owner_id.map(|_| user_public_id),
+                workspace_path,
                 scope_code,
                 kind,
                 name,
@@ -854,6 +890,7 @@ pub(crate) async fn create_relationship(
         ));
     }
     let scope_code = input.scope_code.unwrap_or(ScopeCode::Workspace);
+    let workspace_path = input.workspace_path.unwrap_or_default().trim().to_string();
     let weight = input.weight.unwrap_or(1.0);
     let tenant_id = db.scope.tenant_id;
     let tenant_public_id = db.scope.tenant_public_id;
@@ -931,6 +968,7 @@ pub(crate) async fn create_relationship(
                 return Ok(RelationshipRecord {
                     public_id: parse_sqlite_uuid(&pid_str)?,
                     tenant_public_id,
+                    workspace_path,
                     scope_code,
                     from_entity_public_id: from_pid,
                     to_entity_public_id: to_pid,
@@ -946,14 +984,15 @@ pub(crate) async fn create_relationship(
             tx.execute_raw(Statement::from_sql_and_values(
                 DbBackend::Sqlite,
                 "INSERT INTO relationships (
-                    public_id, tenant_id, team_id, owner_user_id, scope_code,
+                    public_id, tenant_id, team_id, owner_user_id, workspace_path, scope_code,
                     from_entity_id, to_entity_id, relation, weight, status_code, created_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
                 [
                     new_pid.to_string().into(),
                     tenant_id.into(),
                     team_id.into(),
                     owner_id.into(),
+                    workspace_path.clone().into(),
                     scope_code.as_i16().into(),
                     from_id.into(),
                     to_id.into(),
@@ -969,6 +1008,7 @@ pub(crate) async fn create_relationship(
             Ok(RelationshipRecord {
                 public_id: new_pid,
                 tenant_public_id,
+                workspace_path,
                 scope_code,
                 from_entity_public_id: from_pid,
                 to_entity_public_id: to_pid,
@@ -982,14 +1022,19 @@ pub(crate) async fn create_relationship(
     .await
 }
 
-/// Lists graph entities from SQLite.
+/// Lists graph entities from SQLite, strictly scoped when `workspace_path` is `Some`.
 pub(crate) async fn list_entities(
     db: &ScopedDb,
+    workspace_path: Option<&str>,
     kind_filter: Option<&str>,
     limit: i64,
 ) -> DbResult<Vec<EntityRecord>> {
     let tenant_id = db.scope.tenant_id;
     let tenant_public_id = db.scope.tenant_public_id;
+    let ws_opt = workspace_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let kind_opt = kind_filter
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1002,16 +1047,22 @@ pub(crate) async fn list_entities(
                 .query_all_raw(Statement::from_sql_and_values(
                     DbBackend::Sqlite,
                     "SELECT e.public_id, t.public_id AS team_public_id,
-                            u.public_id AS owner_user_public_id, e.scope_code,
+                            u.public_id AS owner_user_public_id, e.workspace_path, e.scope_code,
                             e.kind, e.name, e.summary, e.created_at, e.updated_at
                      FROM entities e
                      LEFT JOIN teams t ON t.id = e.team_id
                      LEFT JOIN users u ON u.id = e.owner_user_id
                      WHERE e.tenant_id = $1
                        AND ($2 IS NULL OR lower(e.kind) = lower($2))
+                       AND ($3 IS NULL OR e.workspace_path = $3)
                      ORDER BY e.updated_at DESC, e.id DESC
-                     LIMIT $3",
-                    [tenant_id.into(), kind_opt.into(), capped.into()],
+                     LIMIT $4",
+                    [
+                        tenant_id.into(),
+                        kind_opt.into(),
+                        ws_opt.into(),
+                        capped.into(),
+                    ],
                 ))
                 .await
                 .map_err(DbError::from_db_err)?;
@@ -1027,6 +1078,7 @@ pub(crate) async fn list_entities(
                     tenant_public_id,
                     team_public_id: parse_opt_uuid(&row, "team_public_id")?,
                     owner_user_public_id: parse_opt_uuid(&row, "owner_user_public_id")?,
+                    workspace_path: row.try_get("", "workspace_path").unwrap_or_default(),
                     scope_code: ScopeCode::try_from(scope_i16)?,
                     kind: row.try_get("", "kind")?,
                     name: row.try_get("", "name")?,
@@ -1041,9 +1093,17 @@ pub(crate) async fn list_entities(
     .await
 }
 
-/// Lists active directed graph edges from SQLite.
-pub(crate) async fn list_graph_edges(db: &ScopedDb, limit: i64) -> DbResult<Vec<GraphEdgeHit>> {
+/// Lists active directed graph edges from SQLite, strictly scoped when `workspace_path` is `Some`.
+pub(crate) async fn list_graph_edges(
+    db: &ScopedDb,
+    workspace_path: Option<&str>,
+    limit: i64,
+) -> DbResult<Vec<GraphEdgeHit>> {
     let tenant_id = db.scope.tenant_id;
+    let ws_opt = workspace_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let capped = limit.clamp(1, 500);
     db.with_tx(|tx| {
         Box::pin(async move {
@@ -1057,11 +1117,13 @@ pub(crate) async fn list_graph_edges(db: &ScopedDb, limit: i64) -> DbResult<Vec<
                      JOIN entities ef ON ef.id = r.from_entity_id
                      JOIN entities et ON et.id = r.to_entity_id
                      WHERE r.tenant_id = $1 AND r.status_code = $2
+                       AND ($3 IS NULL OR (r.workspace_path = $3 AND ef.workspace_path = $3 AND et.workspace_path = $3))
                      ORDER BY r.id DESC
-                     LIMIT $3",
+                     LIMIT $4",
                     [
                         tenant_id.into(),
                         RecordStatus::Active.as_i16().into(),
+                        ws_opt.into(),
                         capped.into(),
                     ],
                 ))
@@ -1101,11 +1163,33 @@ pub(crate) async fn hybrid_recall(
     let fts_query = build_fts5_query(&query_text);
     let query_vec = query.query_embedding.clone();
     let allowed_domains: BTreeSet<i16> = allowed_memory_domains(&query.modes).into_iter().collect();
+    let allowed_task_domains: BTreeSet<i16> = crate::memory::allowed_task_domains(&query.modes)
+        .into_iter()
+        .collect();
     let scope_filter = query.scope_filter.map(ScopeCode::as_i16);
     let domain_filter = query.domain_filter.map(DomainCode::as_i16);
     let include_rules = query.modes.tpm;
+    let include_handoffs = query.modes.ea;
     let include_graph = query.modes.dev;
     let max_hops = i32::from(query.max_graph_hops.clamp(1, 2));
+    let workspace_path = query
+        .workspace_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let session_id = query
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let pane_id = query
+        .pane_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
 
     let tenant_id = db.scope.tenant_id;
     let tenant_public_id = db.scope.tenant_public_id;
@@ -1118,6 +1202,7 @@ pub(crate) async fn hybrid_recall(
                 tenant_public_id,
                 &fts_query,
                 query_vec.as_deref(),
+                workspace_path.as_deref(),
                 &allowed_domains,
                 scope_filter,
                 domain_filter,
@@ -1130,6 +1215,7 @@ pub(crate) async fn hybrid_recall(
                 run_sqlite_graph_traversal(
                     tx,
                     tenant_id,
+                    workspace_path.as_deref(),
                     &query_text,
                     query_vec.as_deref(),
                     max_hops,
@@ -1140,11 +1226,36 @@ pub(crate) async fn hybrid_recall(
                 Vec::new()
             };
 
+            let pending_handoffs = if include_handoffs {
+                crate::sqlite_kanban::fetch_pending_handoffs_scoped(
+                    tx,
+                    tenant_id,
+                    tenant_public_id,
+                    workspace_path.as_deref(),
+                    session_id.as_deref(),
+                    pane_id.as_deref(),
+                    limit as i64,
+                )
+                .await?
+            } else {
+                Vec::new()
+            };
+
+            let open_tasks = crate::sqlite_kanban::fetch_open_tasks_for_workspace(
+                tx,
+                tenant_id,
+                tenant_public_id,
+                workspace_path.as_deref(),
+                &allowed_task_domains,
+                limit as i64,
+            )
+            .await?;
+
             Ok(HybridRecallResult {
                 memories,
                 graph_edges,
-                pending_handoffs: Vec::new(),
-                open_tasks: Vec::new(),
+                pending_handoffs,
+                open_tasks,
                 active_rules: Vec::new(),
             })
         })
@@ -1176,6 +1287,7 @@ async fn run_sqlite_rrf_memory_query(
     tenant_public_id: Uuid,
     fts_query: &str,
     query_vec: Option<&[f32]>,
+    workspace_path: Option<&str>,
     allowed_domains: &BTreeSet<i16>,
     scope_filter: Option<i16>,
     domain_filter: Option<i16>,
@@ -1186,17 +1298,28 @@ async fn run_sqlite_rrf_memory_query(
         return Ok(Vec::new());
     }
     let active = RecordStatus::Active.as_i16();
+    let ws_opt = workspace_path.map(str::trim).filter(|s| !s.is_empty());
+    let user_scope = ScopeCode::User.as_i16();
+    let ea_domain = DomainCode::Ea.as_i16();
+    let tenant_scope = ScopeCode::Tenant.as_i16();
     let mut pool: HashMap<(&'static str, i64), SqliteMemoryCandidate> = HashMap::new();
 
-    // Load active preferences
+    // Load active preferences (strictly cross-repo only for User + EA)
     let pref_rows = tx
         .query_all_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
-            "SELECT id, public_id, scope_code, domain_code, status_code, title, content,
+            "SELECT id, public_id, workspace_path, scope_code, domain_code, status_code, title, content,
                     recall_count, embedding, created_at, updated_at
              FROM preferences
-             WHERE tenant_id = $1 AND status_code = $2",
-            [tenant_id.into(), active.into()],
+             WHERE tenant_id = $1 AND status_code = $2
+               AND ($3 IS NULL OR workspace_path = $3 OR (scope_code = $4 AND domain_code = $5))",
+            [
+                tenant_id.into(),
+                active.into(),
+                ws_opt.map(ToString::to_string).into(),
+                user_scope.into(),
+                ea_domain.into(),
+            ],
         ))
         .await
         .map_err(DbError::from_db_err)?;
@@ -1236,15 +1359,22 @@ async fn run_sqlite_rrf_memory_query(
         );
     }
 
-    // Load active facts
+    // Load active facts (strictly cross-repo only for User + EA)
     let fact_rows = tx
         .query_all_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
-            "SELECT id, public_id, scope_code, domain_code, status_code, title, content,
+            "SELECT id, public_id, workspace_path, scope_code, domain_code, status_code, title, content,
                     tags, file_refs, recall_count, embedding, created_at, updated_at
              FROM facts
-             WHERE tenant_id = $1 AND status_code = $2",
-            [tenant_id.into(), active.into()],
+             WHERE tenant_id = $1 AND status_code = $2
+               AND ($3 IS NULL OR workspace_path = $3 OR (scope_code = $4 AND domain_code = $5))",
+            [
+                tenant_id.into(),
+                active.into(),
+                ws_opt.map(ToString::to_string).into(),
+                user_scope.into(),
+                ea_domain.into(),
+            ],
         ))
         .await
         .map_err(DbError::from_db_err)?;
@@ -1286,15 +1416,20 @@ async fn run_sqlite_rrf_memory_query(
         );
     }
 
-    // Load active team lessons
+    // Load active team lessons (strictly intra-repo)
     let lesson_rows = tx
         .query_all_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
-            "SELECT id, public_id, scope_code, domain_code, status_code, lesson_kind,
+            "SELECT id, public_id, workspace_path, scope_code, domain_code, status_code, lesson_kind,
                     title, content, tags, file_refs, recall_count, embedding, created_at, updated_at
              FROM team_lessons
-             WHERE tenant_id = $1 AND status_code = $2",
-            [tenant_id.into(), active.into()],
+             WHERE tenant_id = $1 AND status_code = $2
+               AND ($3 IS NULL OR workspace_path = $3)",
+            [
+                tenant_id.into(),
+                active.into(),
+                ws_opt.map(ToString::to_string).into(),
+            ],
         ))
         .await
         .map_err(DbError::from_db_err)?;
@@ -1344,8 +1479,14 @@ async fn run_sqlite_rrf_memory_query(
                 "SELECT id, public_id, scope_code, domain_code, status_code, code, title,
                         description, pattern_glob, tags, embedding, created_at, updated_at
                  FROM arch_rules
-                 WHERE tenant_id = $1 AND status_code = $2",
-                [tenant_id.into(), active.into()],
+                 WHERE tenant_id = $1 AND status_code = $2
+                   AND ($3 IS NULL OR workspace_id = $3 OR (scope_code = $4 AND workspace_id = ''))",
+                [
+                    tenant_id.into(),
+                    active.into(),
+                    ws_opt.map(ToString::to_string).into(),
+                    tenant_scope.into(),
+                ],
             ))
             .await
             .map_err(DbError::from_db_err)?;
@@ -1485,19 +1626,25 @@ async fn run_sqlite_rrf_memory_query(
 async fn run_sqlite_graph_traversal(
     tx: &DatabaseTransaction,
     tenant_id: i64,
+    workspace_path: Option<&str>,
     query_text: &str,
     query_vec: Option<&[f32]>,
     max_hops: i32,
     limit: usize,
 ) -> DbResult<Vec<GraphEdgeHit>> {
     let q_lower = query_text.to_ascii_lowercase();
+    let ws_opt = workspace_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let entity_rows = tx
         .query_all_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             "SELECT id, public_id, kind, name, summary, embedding
              FROM entities
-             WHERE tenant_id = $1",
-            [tenant_id.into()],
+             WHERE tenant_id = $1
+               AND ($2 IS NULL OR workspace_path = $2)",
+            [tenant_id.into(), ws_opt.clone().into()],
         ))
         .await
         .map_err(DbError::from_db_err)?;
@@ -1559,8 +1706,13 @@ async fn run_sqlite_graph_traversal(
             DbBackend::Sqlite,
             "SELECT from_entity_id, to_entity_id, relation, weight
              FROM relationships
-             WHERE tenant_id = $1 AND status_code = $2",
-            [tenant_id.into(), RecordStatus::Active.as_i16().into()],
+             WHERE tenant_id = $1 AND status_code = $2
+               AND ($3 IS NULL OR workspace_path = $3)",
+            [
+                tenant_id.into(),
+                RecordStatus::Active.as_i16().into(),
+                ws_opt.into(),
+            ],
         ))
         .await
         .map_err(DbError::from_db_err)?;

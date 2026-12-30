@@ -10,6 +10,10 @@ use aa_agent::{
     build_sidecar_llm, harness_assignee_label,
 };
 use aa_auth::{AuthenticatedIdentity, Authenticator};
+use aa_db::sqlite_vec::{
+    decode_string_array, encode_embedding_blob, parse_sqlite_ts, parse_sqlite_uuid,
+    sqlite_now_rfc3339,
+};
 use aa_db::{
     BoardRecord, CreateBoardInput, CreateFactInput, CreateTaskInput, CreateTeamLessonInput,
     DatabaseConnection, DocWatchRecord, HybridRecallQuery, HybridRecallResult, MemoryKind,
@@ -824,6 +828,15 @@ impl AppState {
 
         let hook_lower = req.hook_event.trim().to_ascii_lowercase();
         let clean_prompt = clean_prompt_for_title(&req.prompt_text);
+        let is_subagent = req
+            .metadata
+            .iter()
+            .any(|kv| kv.key == "parent_session_id" && !kv.value.trim().is_empty());
+        let invocation_num = req
+            .metadata
+            .iter()
+            .find(|kv| kv.key == "invocation_num")
+            .and_then(|kv| kv.value.trim().parse::<u64>().ok());
 
         let mut all_changed: Vec<String> = Vec::new();
         for p in &req.changed_paths {
@@ -866,15 +879,19 @@ impl AppState {
             let session_task = cached_session_task_id
                 .and_then(|tid| existing_tasks.iter().find(|t| t.public_id == tid).cloned());
 
-            let branch_assignee_task = existing_tasks
-                .iter()
-                .find(|t| {
-                    !is_plan_task(t)
-                        && effective_branch.is_some()
-                        && t.branch == effective_branch
-                        && t.assigned_to == assignee
-                })
-                .cloned();
+            let branch_assignee_task = if is_subagent {
+                None
+            } else {
+                existing_tasks
+                    .iter()
+                    .find(|t| {
+                        !is_plan_task(t)
+                            && effective_branch.is_some()
+                            && t.branch == effective_branch
+                            && t.assigned_to == assignee
+                    })
+                    .cloned()
+            };
 
             let worktree_label = if git_info.worktree_path.is_empty() {
                 git_info.workspace_root.as_str()
@@ -887,6 +904,7 @@ impl AppState {
                     hook_lower.as_str(),
                     "userpromptsubmit" | "user_prompt_submit"
                 ) || (matches!(hook_lower.as_str(), "preinvocation" | "pre_invocation")
+                    && invocation_num.is_none_or(|n| n == 0)
                     && !clean_prompt.is_empty());
 
             if is_prompt_turn_start {
@@ -952,21 +970,25 @@ impl AppState {
             } else if (hook_lower == "posttooluse" || hook_lower == "post_tool_use")
                 && !all_changed.is_empty()
             {
-                let fallback_match = session_task.or(branch_assignee_task).or_else(|| {
-                    existing_tasks
-                        .iter()
-                        .find(|t| {
-                            !is_plan_task(t)
-                                && effective_branch.is_some()
-                                && t.branch == effective_branch
-                        })
-                        .or_else(|| {
-                            existing_tasks
-                                .iter()
-                                .find(|t| !is_plan_task(t) && t.assigned_to == assignee)
-                        })
-                        .cloned()
-                });
+                let fallback_match = if is_subagent {
+                    session_task
+                } else {
+                    session_task.or(branch_assignee_task).or_else(|| {
+                        existing_tasks
+                            .iter()
+                            .find(|t| {
+                                !is_plan_task(t)
+                                    && effective_branch.is_some()
+                                    && t.branch == effective_branch
+                            })
+                            .or_else(|| {
+                                existing_tasks
+                                    .iter()
+                                    .find(|t| !is_plan_task(t) && t.assigned_to == assignee)
+                            })
+                            .cloned()
+                    })
+                };
 
                 if let Some(task) = fallback_match {
                     if let Some(key) = session_key
@@ -1063,7 +1085,9 @@ impl AppState {
             }
         }
 
-        let mut dirty_watches = db.list_doc_watches(None).await?;
+        let ws_scope = (!git_info.workspace_root.trim().is_empty())
+            .then_some(git_info.workspace_root.as_str());
+        let mut dirty_watches = db.list_doc_watches(ws_scope).await?;
         if !all_changed.is_empty() && (hook_lower == "posttooluse" || hook_lower == "post_tool_use")
         {
             let change_hash = compute_content_hash(&all_changed.join(","));
@@ -1088,7 +1112,7 @@ impl AppState {
                 }
             }
             if doc_watch_modified {
-                dirty_watches = db.list_doc_watches(None).await?;
+                dirty_watches = db.list_doc_watches(ws_scope).await?;
                 let _ = self.reload_rule_matcher(db).await;
                 self.event_bus.publish(
                     tenant_id,
@@ -1123,6 +1147,28 @@ impl AppState {
         ctx: &proto::RequestContext,
         workspace_hint: Option<&str>,
     ) -> Result<Option<TaskRecord>, DaemonError> {
+        self.complete_auto_task_for_session_with_fallback(
+            db,
+            tenant_id,
+            team_id,
+            ctx,
+            workspace_hint,
+            true,
+        )
+        .await
+    }
+
+    /// Marks the active auto-tracked session task `Done`, optionally disabling
+    /// board-level `(branch, assignee)` fallback for isolated subagent sessions.
+    pub async fn complete_auto_task_for_session_with_fallback(
+        &self,
+        db: &ScopedDb,
+        tenant_id: &str,
+        team_id: &str,
+        ctx: &proto::RequestContext,
+        workspace_hint: Option<&str>,
+        allow_board_fallback: bool,
+    ) -> Result<Option<TaskRecord>, DaemonError> {
         if !self.config_snapshot().hooks.auto_kanban {
             return Ok(None);
         }
@@ -1153,6 +1199,8 @@ impl AppState {
                 Ok(_) | Err(aa_db::DbError::NotFound(_)) => None,
                 Err(err) => return Err(err.into()),
             }
+        } else if !allow_board_fallback {
+            return Ok(None);
         } else {
             let boards = db.list_boards().await?;
             let matched_board = boards.into_iter().find(|b| {
@@ -1363,13 +1411,28 @@ impl AppState {
             let tenant_db_id = db.scope().tenant_id;
             db.with_tx(|tx| {
                 Box::pin(async move {
-                    tx.execute_raw(Statement::from_sql_and_values(
-                        DbBackend::Postgres,
-                        "UPDATE tasks SET branch = NULL, updated_at = NOW()
-                         WHERE tenant_id = $1 AND public_id = $2",
-                        [tenant_db_id.into(), task_public_id.into()],
-                    ))
-                    .await
+                    let backend = tx.get_database_backend();
+                    if backend == DbBackend::Sqlite {
+                        tx.execute_raw(Statement::from_sql_and_values(
+                            DbBackend::Sqlite,
+                            "UPDATE tasks SET branch = NULL, updated_at = $1
+                             WHERE tenant_id = $2 AND public_id = $3",
+                            [
+                                sqlite_now_rfc3339().into(),
+                                tenant_db_id.into(),
+                                task_public_id.to_string().into(),
+                            ],
+                        ))
+                        .await
+                    } else {
+                        tx.execute_raw(Statement::from_sql_and_values(
+                            DbBackend::Postgres,
+                            "UPDATE tasks SET branch = NULL, updated_at = NOW()
+                             WHERE tenant_id = $1 AND public_id = $2",
+                            [tenant_db_id.into(), task_public_id.into()],
+                        ))
+                        .await
+                    }
                     .map_err(aa_db::DbError::from_db_err)?;
                     Ok(())
                 })
@@ -1380,7 +1443,7 @@ impl AppState {
         Ok(updated)
     }
 
-    /// Builds a compact XML `<state_anchor>` for `PreCompact` from tasks, handoffs, and diagnostics.
+    /// Builds a compact XML `<state_anchor>` for `PreCompact` from repo-scoped tasks, handoffs, and diagnostics.
     pub async fn build_state_anchor(
         &self,
         db: &ScopedDb,
@@ -1389,13 +1452,29 @@ impl AppState {
         workspace_root: &str,
         dirty_watches: &[DocWatchRecord],
     ) -> Result<String, DaemonError> {
-        let tasks = db
-            .list_tasks(TaskFilter {
+        let ws_opt = (!workspace_root.trim().is_empty()).then_some(workspace_root.trim());
+        let board_public_id = if let Some(ws) = ws_opt {
+            db.list_boards()
+                .await?
+                .into_iter()
+                .find(|b| b.workspace_path == ws)
+                .map(|b| b.public_id)
+        } else {
+            None
+        };
+        let tasks = if board_public_id.is_some() || ws_opt.is_none() {
+            db.list_tasks(TaskFilter {
+                board_public_id,
                 status_code: Some(TaskStatusCode::InProgress),
                 ..Default::default()
             })
+            .await?
+        } else {
+            Vec::new()
+        };
+        let handoffs = db
+            .list_handoffs_scoped(ws_opt, Some(session_id), None, false)
             .await?;
-        let handoffs = db.list_handoffs(None, true).await?;
         let open_diags = self.get_session_diagnostics(tenant_id, session_id);
 
         let mut lines = Vec::new();
@@ -1454,22 +1533,173 @@ impl AppState {
         Ok(lines.join("\n"))
     }
 
-    /// Lists raw non-query memory records across `preferences`, `facts`, and `team_lessons`.
-    pub async fn list_memories_raw(
+    /// Lists active non-query memory records across `preferences`, `facts`, and `team_lessons`,
+    /// enforcing strict cross-repo isolation when `workspace_path` is `Some` (only `User+Ea` crosses).
+    pub async fn list_memories_raw_scoped(
         &self,
         db: &ScopedDb,
+        workspace_path: Option<&str>,
         kind_filter: Option<&str>,
         scope_filter: Option<ScopeCode>,
         limit: i64,
     ) -> Result<Vec<MemoryDto>, DaemonError> {
+        let backend = db.pool().get_database_backend();
         let tenant_db_id = db.scope().tenant_id;
         let kind = kind_filter.map(|s| s.trim().to_ascii_lowercase());
         let scope_val = scope_filter.map(ScopeCode::as_i16);
         let cap = limit.clamp(1, 200);
+        let ws_opt = workspace_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let user_scope = ScopeCode::User.as_i16();
+        let ea_domain = DomainCode::Ea.as_i16();
+
+        if backend == DbBackend::Sqlite {
+            let rows = db
+                .with_tx(|tx| {
+                    Box::pin(async move {
+                        let mut out = Vec::new();
+                        let include_prefs = matches!(
+                            kind.as_deref(),
+                            None | Some("" | "all" | "preference" | "preferences")
+                        );
+                        let include_facts =
+                            matches!(kind.as_deref(), None | Some("" | "all" | "fact" | "facts"));
+                        let include_lessons = matches!(
+                            kind.as_deref(),
+                            None
+                                | Some(
+                                    "" | "all"
+                                        | "lesson"
+                                        | "lessons"
+                                        | "team_lesson"
+                                        | "team_lessons"
+                                )
+                        );
+                        if include_prefs {
+                            let res = tx
+                                .query_all_raw(Statement::from_sql_and_values(
+                                    DbBackend::Sqlite,
+                                    "SELECT public_id, scope_code, domain_code, title, content,
+                                            '[]' AS tags, '[]' AS file_refs, recall_count,
+                                            created_at, updated_at
+                                     FROM preferences
+                                     WHERE tenant_id = $1 AND status_code = $2
+                                       AND ($3 IS NULL OR scope_code = $3)
+                                       AND ($4 IS NULL OR workspace_path = $4 OR (scope_code = $5 AND domain_code = $6))
+                                     ORDER BY updated_at DESC
+                                     LIMIT $7",
+                                    [
+                                        tenant_db_id.into(),
+                                        RecordStatus::Active.as_i16().into(),
+                                        scope_val.into(),
+                                        ws_opt.clone().into(),
+                                        user_scope.into(),
+                                        ea_domain.into(),
+                                        cap.into(),
+                                    ],
+                                ))
+                                .await
+                                .map_err(aa_db::DbError::from_db_err)?;
+                            for row in res {
+                                out.push(sqlite_row_to_memory_dto(&row, "preference")?);
+                            }
+                        }
+                        if include_facts {
+                            let res = tx
+                                .query_all_raw(Statement::from_sql_and_values(
+                                    DbBackend::Sqlite,
+                                    "SELECT public_id, scope_code, domain_code, title, content,
+                                            tags, file_refs, recall_count, created_at, updated_at
+                                     FROM facts
+                                     WHERE tenant_id = $1 AND status_code = $2
+                                       AND ($3 IS NULL OR scope_code = $3)
+                                       AND ($4 IS NULL OR workspace_path = $4 OR (scope_code = $5 AND domain_code = $6))
+                                     ORDER BY updated_at DESC
+                                     LIMIT $7",
+                                    [
+                                        tenant_db_id.into(),
+                                        RecordStatus::Active.as_i16().into(),
+                                        scope_val.into(),
+                                        ws_opt.clone().into(),
+                                        user_scope.into(),
+                                        ea_domain.into(),
+                                        cap.into(),
+                                    ],
+                                ))
+                                .await
+                                .map_err(aa_db::DbError::from_db_err)?;
+                            for row in res {
+                                out.push(sqlite_row_to_memory_dto(&row, "fact")?);
+                            }
+                        }
+                        if include_lessons {
+                            let res = tx
+                                .query_all_raw(Statement::from_sql_and_values(
+                                    DbBackend::Sqlite,
+                                    "SELECT public_id, scope_code, domain_code, lesson_kind,
+                                            title, content, tags, file_refs, recall_count,
+                                            created_at, updated_at
+                                     FROM team_lessons
+                                     WHERE tenant_id = $1 AND status_code = $2
+                                       AND ($3 IS NULL OR scope_code = $3)
+                                       AND ($4 IS NULL OR workspace_path = $4)
+                                     ORDER BY updated_at DESC
+                                     LIMIT $5",
+                                    [
+                                        tenant_db_id.into(),
+                                        RecordStatus::Active.as_i16().into(),
+                                        scope_val.into(),
+                                        ws_opt.into(),
+                                        cap.into(),
+                                    ],
+                                ))
+                                .await
+                                .map_err(aa_db::DbError::from_db_err)?;
+                            for row in res {
+                                let kind_code: i16 = row.try_get("", "lesson_kind")?;
+                                let parsed_kind = LessonKindCode::try_from(kind_code)
+                                    .unwrap_or(LessonKindCode::Convention);
+                                let tags_s: String = row.try_get("", "tags")?;
+                                let tags: Vec<String> = serde_json::from_str(&tags_s).unwrap_or_default();
+                                let label = lesson_kind_slug(parsed_kind, &tags);
+                                out.push(sqlite_row_to_memory_dto(&row, label)?);
+                            }
+                        }
+                        Ok(out)
+                    })
+                })
+                .await?;
+            return Ok(rows);
+        }
 
         let rows = db
             .with_tx(|tx| {
                 Box::pin(async move {
+                    let backend = tx.get_database_backend();
+                    let is_sqlite = backend == DbBackend::Sqlite;
+                    let scope_clause = if is_sqlite {
+                        "($3 IS NULL OR scope_code = $3)"
+                    } else {
+                        "($3::smallint IS NULL OR scope_code = $3)"
+                    };
+                    let ws_pref_fact_clause = if is_sqlite {
+                        "($4 IS NULL OR workspace_path = $4 OR (scope_code = $5 AND domain_code = $6))"
+                    } else {
+                        "($4::text IS NULL OR workspace_path = $4 OR (scope_code = $5 AND domain_code = $6))"
+                    };
+                    let ws_lesson_clause = if is_sqlite {
+                        "($4 IS NULL OR workspace_path = $4)"
+                    } else {
+                        "($4::text IS NULL OR workspace_path = $4)"
+                    };
+                    let pref_empty_cols = if is_sqlite {
+                        "'[]' AS tags, '[]' AS file_refs"
+                    } else {
+                        "ARRAY[]::text[] AS tags, ARRAY[]::text[] AS file_refs"
+                    };
+
                     let mut out = Vec::new();
                     let include_prefs = matches!(
                         kind.as_deref(),
@@ -1486,70 +1716,86 @@ impl AppState {
                     );
 
                     if include_prefs {
-                        let sql = "SELECT public_id, scope_code, domain_code, title, content, ARRAY[]::text[] AS tags, ARRAY[]::text[] AS file_refs, recall_count, created_at, updated_at
-                                   FROM preferences
-                                   WHERE tenant_id = $1 AND status_code = $2
-                                     AND ($3::smallint IS NULL OR scope_code = $3)
-                                   ORDER BY updated_at DESC
-                                   LIMIT $4";
+                        let sql = format!(
+                            "SELECT public_id, scope_code, domain_code, title, content, {pref_empty_cols}, recall_count, created_at, updated_at
+                             FROM preferences
+                             WHERE tenant_id = $1 AND status_code = $2
+                               AND {scope_clause}
+                               AND {ws_pref_fact_clause}
+                             ORDER BY updated_at DESC
+                             LIMIT $7"
+                        );
                         let res = tx
                             .query_all_raw(Statement::from_sql_and_values(
-                                DbBackend::Postgres,
+                                backend,
                                 sql,
                                 [
                                     tenant_db_id.into(),
                                     RecordStatus::Active.as_i16().into(),
                                     scope_val.into(),
+                                    ws_opt.clone().into(),
+                                    user_scope.into(),
+                                    ea_domain.into(),
                                     cap.into(),
                                 ],
                             ))
                             .await
                             .map_err(aa_db::DbError::from_db_err)?;
                         for row in res {
-                            out.push(row_to_memory_dto(&row, "preference", None)?);
+                            out.push(row_to_memory_dto(&row, "preference", None, backend)?);
                         }
                     }
 
                     if include_facts {
-                        let sql = "SELECT public_id, scope_code, domain_code, title, content, tags, file_refs, recall_count, created_at, updated_at
-                                   FROM facts
-                                   WHERE tenant_id = $1 AND status_code = $2
-                                     AND ($3::smallint IS NULL OR scope_code = $3)
-                                   ORDER BY updated_at DESC
-                                   LIMIT $4";
+                        let sql = format!(
+                            "SELECT public_id, scope_code, domain_code, title, content, tags, file_refs, recall_count, created_at, updated_at
+                             FROM facts
+                             WHERE tenant_id = $1 AND status_code = $2
+                               AND {scope_clause}
+                               AND {ws_pref_fact_clause}
+                             ORDER BY updated_at DESC
+                             LIMIT $7"
+                        );
                         let res = tx
                             .query_all_raw(Statement::from_sql_and_values(
-                                DbBackend::Postgres,
+                                backend,
                                 sql,
                                 [
                                     tenant_db_id.into(),
                                     RecordStatus::Active.as_i16().into(),
                                     scope_val.into(),
+                                    ws_opt.clone().into(),
+                                    user_scope.into(),
+                                    ea_domain.into(),
                                     cap.into(),
                                 ],
                             ))
                             .await
                             .map_err(aa_db::DbError::from_db_err)?;
                         for row in res {
-                            out.push(row_to_memory_dto(&row, "fact", None)?);
+                            out.push(row_to_memory_dto(&row, "fact", None, backend)?);
                         }
                     }
 
                     if include_lessons {
-                        let sql = "SELECT public_id, scope_code, domain_code, lesson_kind, title, content, tags, file_refs, recall_count, created_at, updated_at
-                                   FROM team_lessons
-                                   WHERE tenant_id = $1 AND status_code = $2
-                                     AND ($3::smallint IS NULL OR scope_code = $3)
-                                   ORDER BY updated_at DESC
-                                   LIMIT $4";
+                        let sql = format!(
+                            "SELECT public_id, scope_code, domain_code, lesson_kind, title, content, tags, file_refs, recall_count, created_at, updated_at
+                             FROM team_lessons
+                             WHERE tenant_id = $1 AND status_code = $2
+                               AND {scope_clause}
+                               AND {ws_lesson_clause}
+                             ORDER BY updated_at DESC
+                             LIMIT $5"
+                        );
                         let res = tx
                             .query_all_raw(Statement::from_sql_and_values(
-                                DbBackend::Postgres,
+                                backend,
                                 sql,
                                 [
                                     tenant_db_id.into(),
                                     RecordStatus::Active.as_i16().into(),
                                     scope_val.into(),
+                                    ws_opt.into(),
                                     cap.into(),
                                 ],
                             ))
@@ -1559,9 +1805,9 @@ impl AppState {
                             let kind_code: i16 = row.try_get("", "lesson_kind")?;
                             let parsed_kind = LessonKindCode::try_from(kind_code)
                                 .unwrap_or(LessonKindCode::Convention);
-                            let tags: Vec<String> = row.try_get("", "tags")?;
+                            let tags = parse_db_string_vec(&row, "tags", backend)?;
                             let label = lesson_kind_slug(parsed_kind, &tags);
-                            out.push(row_to_memory_dto(&row, label, None)?);
+                            out.push(row_to_memory_dto(&row, label, None, backend)?);
                         }
                     }
 
@@ -1571,6 +1817,18 @@ impl AppState {
             .await?;
 
         Ok(rows)
+    }
+
+    /// Lists raw non-query memory records across `preferences`, `facts`, and `team_lessons`.
+    pub async fn list_memories_raw(
+        &self,
+        db: &ScopedDb,
+        kind_filter: Option<&str>,
+        scope_filter: Option<ScopeCode>,
+        limit: i64,
+    ) -> Result<Vec<MemoryDto>, DaemonError> {
+        self.list_memories_raw_scoped(db, None, kind_filter, scope_filter, limit)
+            .await
     }
 
     /// Lists knowledge graph relationship edges for the active tenant.
@@ -1584,6 +1842,7 @@ impl AppState {
         let edges = db
             .with_tx(|tx| {
                 Box::pin(async move {
+                    let backend = tx.get_database_backend();
                     let sql = "SELECT r.public_id, e_from.name AS from_name, r.relation, e_to.name AS to_name, r.scope_code, r.weight, r.created_at
                                FROM relationships r
                                JOIN entities e_from ON e_from.id = r.from_entity_id
@@ -1593,7 +1852,7 @@ impl AppState {
                                LIMIT $3";
                     let res = tx
                         .query_all_raw(Statement::from_sql_and_values(
-                            DbBackend::Postgres,
+                            backend,
                             sql,
                             [
                                 tenant_db_id.into(),
@@ -1605,13 +1864,13 @@ impl AppState {
                         .map_err(aa_db::DbError::from_db_err)?;
                     let mut out = Vec::with_capacity(res.len());
                     for row in res {
-                        let pid: Uuid = row.try_get("", "public_id")?;
+                        let pid = parse_db_uuid(&row, "public_id", backend)?;
                         let source: String = row.try_get("", "from_name")?;
                         let relation: String = row.try_get("", "relation")?;
                         let target: String = row.try_get("", "to_name")?;
                         let sc: i16 = row.try_get("", "scope_code")?;
                         let weight: f32 = row.try_get("", "weight")?;
-                        let created_at: OffsetDateTime = row.try_get("", "created_at")?;
+                        let created_at = parse_db_ts(&row, "created_at", backend)?;
                         let scope_enum = ScopeCode::try_from(sc).unwrap_or(ScopeCode::Workspace);
                         out.push(GraphEdgeDto {
                             id: pid.to_string(),
@@ -1651,9 +1910,15 @@ impl AppState {
                 let tenant_db_id = db.scope().tenant_id;
                 db.with_tx(|tx| {
                     Box::pin(async move {
+                        let backend = tx.get_database_backend();
+                        let pid_val: sea_orm::Value = if backend == DbBackend::Sqlite {
+                            handoff_public_id.to_string().into()
+                        } else {
+                            handoff_public_id.into()
+                        };
                         let res = tx
                             .execute_raw(Statement::from_sql_and_values(
-                                DbBackend::Postgres,
+                                backend,
                                 "UPDATE handoffs
                                  SET status_code = $1,
                                      to_pane_id = $2
@@ -1662,7 +1927,7 @@ impl AppState {
                                     RecordStatus::Draft.as_i16().into(),
                                     claimer.into(),
                                     tenant_db_id.into(),
-                                    handoff_public_id.into(),
+                                    pid_val,
                                 ],
                             ))
                             .await
@@ -1797,6 +2062,14 @@ impl AppState {
                 continue;
             }
 
+            let item_ws = parsed_meta
+                .as_ref()
+                .and_then(|m| m.get("workspace_path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
             let (dedup, proto_mem, rec_pub_id, rec_title) = if item.lesson_kind > 0 {
                 let lkind = LessonKindCode::try_from(item.lesson_kind as i16)
                     .unwrap_or(LessonKindCode::Convention);
@@ -1804,6 +2077,7 @@ impl AppState {
                     .create_team_lesson(CreateTeamLessonInput {
                         scope_code: Some(scope_code),
                         domain_code: Some(domain_code),
+                        workspace_path: item_ws,
                         lesson_kind: Some(lkind),
                         title,
                         content,
@@ -1850,6 +2124,7 @@ impl AppState {
                     .create_fact(CreateFactInput {
                         scope_code: Some(scope_code),
                         domain_code: Some(domain_code),
+                        workspace_path: item_ws,
                         key: (!item.external_id.trim().is_empty())
                             .then(|| item.external_id.trim().to_string()),
                         title,
@@ -1902,6 +2177,30 @@ impl AppState {
         for kv in &req.metadata {
             meta_map.insert(kv.key.clone(), Value::String(kv.value.clone()));
         }
+        let ctx_ref = req.context.as_ref();
+        let raw_ws = ctx_ref
+            .map(|c| c.workspace_root.trim())
+            .filter(|s| !s.is_empty());
+        let canonical_ws = match raw_ws {
+            Some(ws) => {
+                let gi = discover_git_info(ws).await;
+                if !gi.workspace_root.trim().is_empty() {
+                    Some(gi.workspace_root)
+                } else {
+                    Some(ws.to_string())
+                }
+            }
+            None => None,
+        };
+        let canonical_ws_opt = canonical_ws.as_deref();
+        let session_id = ctx_ref
+            .map(|c| c.session_id.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let pane_id = ctx_ref
+            .map(|c| c.pane_id.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
 
         match op.as_str() {
             "add" => {
@@ -1920,6 +2219,7 @@ impl AppState {
                     .create_fact(CreateFactInput {
                         scope_code: Some(scope_code),
                         domain_code: Some(domain_code),
+                        workspace_path: canonical_ws.clone(),
                         title,
                         content: req.content.trim().to_string(),
                         tags: req.tags.clone(),
@@ -1970,6 +2270,9 @@ impl AppState {
                         "mem0",
                         HybridRecallQuery {
                             query_text: req.query.clone(),
+                            workspace_path: canonical_ws.clone(),
+                            session_id,
+                            pane_id,
                             modes,
                             scope_filter: (req.scope_code > 0)
                                 .then(|| ScopeCode::try_from(req.scope_code as i16).ok())
@@ -2017,7 +2320,9 @@ impl AppState {
                 let scope = (req.scope_code > 0)
                     .then(|| ScopeCode::try_from(req.scope_code as i16).ok())
                     .flatten();
-                let raw = self.list_memories_raw(db, None, scope, limit).await?;
+                let raw = self
+                    .list_memories_raw_scoped(db, canonical_ws_opt, None, scope, limit)
+                    .await?;
                 let mut proto_mems = Vec::with_capacity(raw.len());
                 let mut json_items = Vec::with_capacity(raw.len());
                 for item in &raw {
@@ -2124,7 +2429,7 @@ impl AppState {
         let clean = sanitizer.sanitize_text(new_content).into_owned();
         let title = summarize_title(&clean, 72);
         let new_hash = compute_content_hash(&format!("{title}\n{clean}"));
-        let vec = self.try_embed_non_fatal(&clean).await.map(Vector::from);
+        let raw_vec = self.try_embed_non_fatal(&clean).await;
 
         let tenant_db_id = db.scope().tenant_id;
         let tenant_pub = db.scope().tenant_public_id;
@@ -2133,29 +2438,64 @@ impl AppState {
         let found = db
             .with_tx(|tx| {
                 Box::pin(async move {
+                    let backend = tx.get_database_backend();
+                    let is_sqlite = backend == DbBackend::Sqlite;
                     for table in ["facts", "preferences", "team_lessons"] {
-                        let extra_cols = if table == "preferences" {
-                            "ARRAY[]::text[] AS tags, ARRAY[]::text[] AS file_refs"
+                        let row_opt = if is_sqlite {
+                            let extra_cols = if table == "preferences" {
+                                "'[]' AS tags, '[]' AS file_refs"
+                            } else {
+                                "tags, file_refs"
+                            };
+                            let sql = format!(
+                                "UPDATE {table}
+                                 SET content = $1,
+                                     content_hash = $2,
+                                     embedding = COALESCE($3, embedding),
+                                     updated_at = $4
+                                 WHERE tenant_id = $5 AND public_id = $6 AND status_code = $7
+                                 RETURNING public_id, scope_code, domain_code, title, content, {extra_cols}, recall_count, created_at, updated_at"
+                            );
+                            let emb_blob: Option<Vec<u8>> =
+                                raw_vec.as_deref().map(encode_embedding_blob);
+                            tx.query_one_raw(Statement::from_sql_and_values(
+                                DbBackend::Sqlite,
+                                sql,
+                                [
+                                    clean_owned.clone().into(),
+                                    new_hash.clone().into(),
+                                    emb_blob.into(),
+                                    sqlite_now_rfc3339().into(),
+                                    tenant_db_id.into(),
+                                    public_id.to_string().into(),
+                                    RecordStatus::Active.as_i16().into(),
+                                ],
+                            ))
+                            .await
+                            .map_err(aa_db::DbError::from_db_err)?
                         } else {
-                            "tags, file_refs"
-                        };
-                        let sql = format!(
-                            "UPDATE {table}
-                             SET content = $1,
-                                 content_hash = $2,
-                                 embedding = COALESCE($3, embedding),
-                                 updated_at = NOW()
-                             WHERE tenant_id = $4 AND public_id = $5 AND status_code = $6
-                             RETURNING public_id, scope_code, domain_code, title, content, {extra_cols}, recall_count, created_at, updated_at"
-                        );
-                        if let Some(row) = tx
-                            .query_one_raw(Statement::from_sql_and_values(
+                            let extra_cols = if table == "preferences" {
+                                "ARRAY[]::text[] AS tags, ARRAY[]::text[] AS file_refs"
+                            } else {
+                                "tags, file_refs"
+                            };
+                            let sql = format!(
+                                "UPDATE {table}
+                                 SET content = $1,
+                                     content_hash = $2,
+                                     embedding = COALESCE($3, embedding),
+                                     updated_at = NOW()
+                                 WHERE tenant_id = $4 AND public_id = $5 AND status_code = $6
+                                 RETURNING public_id, scope_code, domain_code, title, content, {extra_cols}, recall_count, created_at, updated_at"
+                            );
+                            let emb_vec = raw_vec.clone().map(Vector::from);
+                            tx.query_one_raw(Statement::from_sql_and_values(
                                 DbBackend::Postgres,
                                 sql,
                                 [
                                     clean_owned.clone().into(),
                                     new_hash.clone().into(),
-                                    vec.clone().into(),
+                                    emb_vec.into(),
                                     tenant_db_id.into(),
                                     public_id.into(),
                                     RecordStatus::Active.as_i16().into(),
@@ -2163,16 +2503,17 @@ impl AppState {
                             ))
                             .await
                             .map_err(aa_db::DbError::from_db_err)?
-                        {
+                        };
+                        if let Some(row) = row_opt {
                             let sc: i16 = row.try_get("", "scope_code")?;
                             let dc: i16 = row.try_get("", "domain_code")?;
                             let r_title: String = row.try_get("", "title")?;
                             let r_content: String = row.try_get("", "content")?;
-                            let tags: Vec<String> = row.try_get("", "tags")?;
-                            let file_refs: Vec<String> = row.try_get("", "file_refs")?;
+                            let tags = parse_db_string_vec(&row, "tags", backend)?;
+                            let file_refs = parse_db_string_vec(&row, "file_refs", backend)?;
                             let recall_count: i32 = row.try_get("", "recall_count")?;
-                            let created_at: OffsetDateTime = row.try_get("", "created_at")?;
-                            let updated_at: OffsetDateTime = row.try_get("", "updated_at")?;
+                            let created_at = parse_db_ts(&row, "created_at", backend)?;
+                            let updated_at = parse_db_ts(&row, "updated_at", backend)?;
                             return Ok(Some(proto::MemoryRecord {
                                 id: public_id.to_string(),
                                 tenant_id: tenant_pub.to_string(),
@@ -2208,14 +2549,32 @@ impl AppState {
         let deleted = db
             .with_tx(|tx| {
                 Box::pin(async move {
+                    let backend = tx.get_database_backend();
                     for table in ["facts", "preferences", "team_lessons"] {
-                        let sql = format!(
-                            "UPDATE {table}
-                             SET status_code = $1, updated_at = NOW()
-                             WHERE tenant_id = $2 AND public_id = $3 AND status_code <> $1"
-                        );
-                        let res = tx
-                            .execute_raw(Statement::from_sql_and_values(
+                        let res = if backend == DbBackend::Sqlite {
+                            let sql = format!(
+                                "UPDATE {table}
+                                 SET status_code = $1, updated_at = $2
+                                 WHERE tenant_id = $3 AND public_id = $4 AND status_code <> $1"
+                            );
+                            tx.execute_raw(Statement::from_sql_and_values(
+                                DbBackend::Sqlite,
+                                sql,
+                                [
+                                    RecordStatus::Archived.as_i16().into(),
+                                    sqlite_now_rfc3339().into(),
+                                    tenant_db_id.into(),
+                                    public_id.to_string().into(),
+                                ],
+                            ))
+                            .await
+                        } else {
+                            let sql = format!(
+                                "UPDATE {table}
+                                 SET status_code = $1, updated_at = NOW()
+                                 WHERE tenant_id = $2 AND public_id = $3 AND status_code <> $1"
+                            );
+                            tx.execute_raw(Statement::from_sql_and_values(
                                 DbBackend::Postgres,
                                 sql,
                                 [
@@ -2225,7 +2584,8 @@ impl AppState {
                                 ],
                             ))
                             .await
-                            .map_err(aa_db::DbError::from_db_err)?;
+                        }
+                        .map_err(aa_db::DbError::from_db_err)?;
                         if res.rows_affected() > 0 {
                             return Ok(true);
                         }
@@ -2253,13 +2613,14 @@ impl AppState {
         let exists = db
             .with_tx(|tx| {
                 Box::pin(async move {
+                    let backend = tx.get_database_backend();
                     for table in ["facts", "preferences", "team_lessons"] {
                         let sql = format!(
                             "SELECT 1 AS hit FROM {table} WHERE tenant_id = $1 AND content_hash = $2 AND status_code = $3 LIMIT 1"
                         );
                         if tx
                             .query_one_raw(Statement::from_sql_and_values(
-                                DbBackend::Postgres,
+                                backend,
                                 sql,
                                 [
                                     tenant_db_id.into(),
@@ -2333,38 +2694,133 @@ async fn bump_table_counts(
     if ids.is_empty() {
         return Ok(());
     }
+    let backend = tx.get_database_backend();
     let session_inc = if increment_session { 1i32 } else { 0i32 };
-    let sql = format!(
-        "UPDATE {table}
-         SET recall_count = recall_count + 1,
-             session_count = session_count + $1
-         WHERE tenant_id = $2 AND public_id = ANY($3::uuid[])"
-    );
-    tx.execute_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        sql,
-        [session_inc.into(), tenant_db_id.into(), ids.to_vec().into()],
-    ))
-    .await
-    .map_err(aa_db::DbError::from_db_err)?;
+    if backend == DbBackend::Sqlite {
+        let placeholders: Vec<String> = (0..ids.len()).map(|idx| format!("${}", idx + 3)).collect();
+        let sql = format!(
+            "UPDATE {table}
+             SET recall_count = recall_count + 1,
+                 session_count = session_count + $1
+             WHERE tenant_id = $2 AND public_id IN ({})",
+            placeholders.join(", ")
+        );
+        let mut params: Vec<sea_orm::Value> = Vec::with_capacity(ids.len() + 2);
+        params.push(session_inc.into());
+        params.push(tenant_db_id.into());
+        for id in ids {
+            params.push(id.to_string().into());
+        }
+        tx.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            sql,
+            params,
+        ))
+        .await
+        .map_err(aa_db::DbError::from_db_err)?;
+    } else {
+        let sql = format!(
+            "UPDATE {table}
+             SET recall_count = recall_count + 1,
+                 session_count = session_count + $1
+             WHERE tenant_id = $2 AND public_id = ANY($3::uuid[])"
+        );
+        tx.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            sql,
+            [session_inc.into(), tenant_db_id.into(), ids.to_vec().into()],
+        ))
+        .await
+        .map_err(aa_db::DbError::from_db_err)?;
+    }
     Ok(())
+}
+
+fn sqlite_row_to_memory_dto(row: &QueryResult, kind_label: &str) -> aa_db::DbResult<MemoryDto> {
+    let pid_s: String = row.try_get("", "public_id")?;
+    let public_id = aa_db::sqlite_vec::parse_sqlite_uuid(&pid_s)?;
+    let sc: i16 = row.try_get("", "scope_code")?;
+    let dc: i16 = row.try_get("", "domain_code")?;
+    let title: String = row.try_get("", "title")?;
+    let content: String = row.try_get("", "content")?;
+    let tags_s: String = row.try_get("", "tags")?;
+    let refs_s: String = row.try_get("", "file_refs")?;
+    let recall_count: i32 = row.try_get("", "recall_count")?;
+    let cr_s: String = row.try_get("", "created_at")?;
+    let up_s: String = row.try_get("", "updated_at")?;
+    let scope_enum = ScopeCode::try_from(sc).unwrap_or(ScopeCode::Workspace);
+    let domain_enum = DomainCode::try_from(dc).unwrap_or(DomainCode::General);
+    Ok(MemoryDto {
+        id: public_id,
+        scope: scope_slug(scope_enum).to_string(),
+        scope_code: sc,
+        domain: domain_slug(domain_enum).to_string(),
+        domain_code: dc,
+        status: "active".to_string(),
+        kind: kind_label.to_string(),
+        title,
+        content,
+        tags: serde_json::from_str(&tags_s).unwrap_or_default(),
+        file_refs: serde_json::from_str(&refs_s).unwrap_or_default(),
+        recall_count,
+        relevance_score: None,
+        sanitized: false,
+        created_at: cr_s,
+        updated_at: up_s,
+    })
+}
+
+fn parse_db_uuid(row: &QueryResult, col: &str, backend: DbBackend) -> aa_db::DbResult<Uuid> {
+    if backend == DbBackend::Sqlite {
+        let raw: String = row.try_get("", col)?;
+        parse_sqlite_uuid(&raw)
+    } else {
+        Ok(row.try_get("", col)?)
+    }
+}
+
+fn parse_db_ts(
+    row: &QueryResult,
+    col: &str,
+    backend: DbBackend,
+) -> aa_db::DbResult<OffsetDateTime> {
+    if backend == DbBackend::Sqlite {
+        let raw: String = row.try_get("", col)?;
+        Ok(parse_sqlite_ts(&raw))
+    } else {
+        Ok(row.try_get("", col)?)
+    }
+}
+
+fn parse_db_string_vec(
+    row: &QueryResult,
+    col: &str,
+    backend: DbBackend,
+) -> aa_db::DbResult<Vec<String>> {
+    if backend == DbBackend::Sqlite {
+        let raw: String = row.try_get("", col)?;
+        Ok(decode_string_array(&raw))
+    } else {
+        Ok(row.try_get("", col)?)
+    }
 }
 
 fn row_to_memory_dto(
     row: &QueryResult,
     kind_label: &str,
     relevance_score: Option<f64>,
+    backend: DbBackend,
 ) -> aa_db::DbResult<MemoryDto> {
-    let public_id: Uuid = row.try_get("", "public_id")?;
+    let public_id = parse_db_uuid(row, "public_id", backend)?;
     let sc: i16 = row.try_get("", "scope_code")?;
     let dc: i16 = row.try_get("", "domain_code")?;
     let title: String = row.try_get("", "title")?;
     let content: String = row.try_get("", "content")?;
-    let tags: Vec<String> = row.try_get("", "tags")?;
-    let file_refs: Vec<String> = row.try_get("", "file_refs")?;
+    let tags = parse_db_string_vec(row, "tags", backend)?;
+    let file_refs = parse_db_string_vec(row, "file_refs", backend)?;
     let recall_count: i32 = row.try_get("", "recall_count")?;
-    let created_at: OffsetDateTime = row.try_get("", "created_at")?;
-    let updated_at: OffsetDateTime = row.try_get("", "updated_at")?;
+    let created_at = parse_db_ts(row, "created_at", backend)?;
+    let updated_at = parse_db_ts(row, "updated_at", backend)?;
 
     let scope_enum = ScopeCode::try_from(sc).unwrap_or(ScopeCode::Workspace);
     let domain_enum = DomainCode::try_from(dc).unwrap_or(DomainCode::General);
@@ -2708,5 +3164,222 @@ mod tests {
 
         let fallback = derive_auto_task_title("demo-repo", None, "", &[]);
         assert_eq!(fallback, "Active work in demo-repo");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sqlite_state_memory_graph_task_clear_handoff_and_bump_roundtrip() {
+        use aa_db::{
+            CreateEntityInput, CreateHandoffInput, CreateRelationshipInput, DbConfig, connect_pool,
+        };
+        use aa_migration::Migrator;
+        use aa_protocol::config::{AuthMode, LlmConfig};
+        use aa_protocol::flags::FlagClientOptions;
+        use sea_orm_migration::MigratorTrait;
+
+        let mut db_cfg = DbConfig::new("sqlite::memory:");
+        db_cfg.max_connections = 1;
+        db_cfg.min_connections = 1;
+        let pool = connect_pool(&db_cfg).await.unwrap();
+        Migrator::up(&pool, None).await.unwrap();
+
+        let scope = ScopedDb::resolve_local_scope(&pool, "default", "default", true)
+            .await
+            .unwrap();
+        let db = ScopedDb::new(pool.clone(), scope);
+
+        let mut cfg = AssistantConfig::default();
+        cfg.auth.mode = AuthMode::Local;
+        cfg.llm = LlmConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        let auth = Arc::new(Authenticator::new(cfg.auth.clone()).unwrap());
+        let flags = Arc::new(
+            FlagClient::new(FlagClientOptions {
+                cache_path: None,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let state = AppState::from_parts(cfg, pool, auth, flags, None, None)
+            .await
+            .unwrap();
+
+        let board = db
+            .create_board(CreateBoardInput {
+                workspace_path: Some("/tmp/ws".into()),
+                name: "ws".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let task = db
+            .create_task(CreateTaskInput {
+                board_public_id: board.public_id,
+                title: "Clear branch test".into(),
+                branch: Some("feature/x".into()),
+                assigned_to: Some("dev-1".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let cleared = state
+            .update_task_with_clear(&db, task.public_id, UpdateTaskInput::default(), true, true)
+            .await
+            .unwrap();
+        assert_eq!(cleared.branch, None);
+        assert_eq!(cleared.assigned_to, "unassigned");
+
+        let pref = db
+            .upsert_preference(UpsertPreferenceInput {
+                scope_code: Some(ScopeCode::User),
+                key: "style.rust".into(),
+                title: "Use Result".into(),
+                content: "Propagate errors cleanly".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let fact = db
+            .create_fact(CreateFactInput {
+                scope_code: Some(ScopeCode::Workspace),
+                title: "SQLite WAL".into(),
+                content: "WAL mode enabled on sqlite connections".into(),
+                tags: vec!["sqlite".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let lesson = db
+            .create_team_lesson(CreateTeamLessonInput {
+                scope_code: Some(ScopeCode::Team),
+                lesson_kind: Some(LessonKindCode::Convention),
+                title: "Zero fallback".into(),
+                content: "Fail loud when config missing".into(),
+                tags: vec!["safety".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let all_mems = state.list_memories_raw(&db, None, None, 50).await.unwrap();
+        assert_eq!(all_mems.len(), 3);
+        let prefs_only = state
+            .list_memories_raw(&db, Some("preference"), Some(ScopeCode::User), 50)
+            .await
+            .unwrap();
+        assert_eq!(prefs_only.len(), 1);
+        assert_eq!(prefs_only[0].id, pref.record.public_id);
+
+        let e1 = db
+            .create_entity(CreateEntityInput {
+                scope_code: Some(ScopeCode::Workspace),
+                kind: "crate".into(),
+                name: "aa-db".into(),
+                summary: "DB".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let e2 = db
+            .create_entity(CreateEntityInput {
+                scope_code: Some(ScopeCode::Workspace),
+                kind: "crate".into(),
+                name: "aa-daemon".into(),
+                summary: "Server".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        db.create_relationship(CreateRelationshipInput {
+            scope_code: Some(ScopeCode::Workspace),
+            workspace_path: None,
+            team_public_id: None,
+            from_entity_public_id: e2.public_id,
+            to_entity_public_id: e1.public_id,
+            relation: "uses".into(),
+            weight: Some(0.9),
+        })
+        .await
+        .unwrap();
+        let edges = state.list_graph_edges_raw(&db, 20).await.unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].relation, "uses");
+
+        assert!(
+            state
+                .memory_hash_exists(&db, &fact.record.content_hash)
+                .await
+                .unwrap()
+        );
+        let updated_mem = state
+            .update_memory_content(&db, fact.record.public_id, "WAL + busy_timeout enabled")
+            .await
+            .unwrap();
+        assert_eq!(updated_mem.content, "WAL + busy_timeout enabled");
+
+        let tenant_db_id = db.scope().tenant_id;
+        db.with_tx(|tx| {
+            let pid = pref.record.public_id;
+            let fid = fact.record.public_id;
+            let lid = lesson.record.public_id;
+            Box::pin(async move {
+                bump_table_counts(tx, "preferences", tenant_db_id, &[pid], true).await?;
+                bump_table_counts(tx, "facts", tenant_db_id, &[fid], true).await?;
+                bump_table_counts(tx, "team_lessons", tenant_db_id, &[lid], false).await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+
+        state
+            .soft_delete_memory(&db, fact.record.public_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .list_memories_raw(&db, Some("fact"), None, 20)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let handoff = db
+            .create_handoff(CreateHandoffInput {
+                from_session_id: "sess-1".into(),
+                title: "Switch to SQLite".into(),
+                summary: "Verify claims & acks".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let claimed = state
+            .ack_or_claim_handoff(
+                &db,
+                &db.scope().tenant_public_id.to_string(),
+                "default",
+                handoff.public_id,
+                "claim",
+                Some("pane-2".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(claimed.status_code, RecordStatus::Draft);
+        let acked = state
+            .ack_or_claim_handoff(
+                &db,
+                &db.scope().tenant_public_id.to_string(),
+                "default",
+                handoff.public_id,
+                "ack",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(acked.status_code, RecordStatus::Archived);
+
+        state.shutdown().await;
     }
 }

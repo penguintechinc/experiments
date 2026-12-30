@@ -342,6 +342,9 @@ impl SidecarWorker {
                     .upsert_preference(UpsertPreferenceInput {
                         scope_code: scope.or(Some(ScopeCode::User)),
                         domain_code: Some(DomainCode::Ea),
+                        workspace_path: (!job.workspace_root.trim().is_empty()
+                            && scope.unwrap_or(ScopeCode::User) != ScopeCode::User)
+                            .then(|| job.workspace_root.clone()),
                         key,
                         title,
                         content,
@@ -365,6 +368,8 @@ impl SidecarWorker {
                     .create_fact(CreateFactInput {
                         scope_code: scope.or(Some(ScopeCode::Workspace)),
                         domain_code: Some(DomainCode::Ea),
+                        workspace_path: (!job.workspace_root.trim().is_empty())
+                            .then(|| job.workspace_root.clone()),
                         source_harness: Some(job.harness),
                         title,
                         content,
@@ -401,6 +406,8 @@ impl SidecarWorker {
                         .create_fact(CreateFactInput {
                             scope_code: Some(ScopeCode::Workspace),
                             domain_code: Some(DomainCode::Ea),
+                            workspace_path: (!job.workspace_root.trim().is_empty())
+                                .then(|| job.workspace_root.clone()),
                             source_harness: Some(job.harness),
                             title,
                             content,
@@ -453,6 +460,8 @@ impl SidecarWorker {
                     .create_team_lesson(CreateTeamLessonInput {
                         scope_code: scope.or(Some(ScopeCode::Team)),
                         domain_code: Some(DomainCode::Tpm),
+                        workspace_path: (!job.workspace_root.trim().is_empty())
+                            .then(|| job.workspace_root.clone()),
                         lesson_kind: Some(kind),
                         title,
                         content,
@@ -707,6 +716,9 @@ Keep lists empty when nothing novel or reusable was observed.";
                     .upsert_preference(UpsertPreferenceInput {
                         scope_code: Some(scope),
                         domain_code: Some(DomainCode::Ea),
+                        workspace_path: (!job.workspace_root.trim().is_empty()
+                            && scope != ScopeCode::User)
+                            .then(|| job.workspace_root.clone()),
                         key,
                         title: pref.title,
                         content: pref.content,
@@ -733,6 +745,8 @@ Keep lists empty when nothing novel or reusable was observed.";
                     .create_fact(CreateFactInput {
                         scope_code: Some(scope),
                         domain_code: Some(DomainCode::Ea),
+                        workspace_path: (!job.workspace_root.trim().is_empty())
+                            .then(|| job.workspace_root.clone()),
                         source_harness: Some(job.harness),
                         title: fact.title,
                         content: fact.content,
@@ -764,6 +778,8 @@ Keep lists empty when nothing novel or reusable was observed.";
                     .create_fact(CreateFactInput {
                         scope_code: Some(ScopeCode::Workspace),
                         domain_code: Some(DomainCode::Dev),
+                        workspace_path: (!job.workspace_root.trim().is_empty())
+                            .then(|| job.workspace_root.clone()),
                         source_harness: Some(job.harness),
                         title: note.title,
                         content: note.content,
@@ -792,6 +808,8 @@ Keep lists empty when nothing novel or reusable was observed.";
                 let rec = db
                     .create_entity(CreateEntityInput {
                         scope_code: Some(ScopeCode::Workspace),
+                        workspace_path: (!job.workspace_root.trim().is_empty())
+                            .then(|| job.workspace_root.clone()),
                         kind,
                         name: ent.name.clone(),
                         summary: ent.summary,
@@ -806,15 +824,28 @@ Keep lists empty when nothing novel or reusable was observed.";
                 if rel.relation.trim().is_empty() {
                     continue;
                 }
-                let from_id =
-                    ensure_entity_uuid(db, &mut entity_ids, rel.from.trim(), &self.embedder)
-                        .await?;
-                let to_id =
-                    ensure_entity_uuid(db, &mut entity_ids, rel.to.trim(), &self.embedder).await?;
+                let from_id = ensure_entity_uuid(
+                    db,
+                    &mut entity_ids,
+                    &job.workspace_root,
+                    rel.from.trim(),
+                    &self.embedder,
+                )
+                .await?;
+                let to_id = ensure_entity_uuid(
+                    db,
+                    &mut entity_ids,
+                    &job.workspace_root,
+                    rel.to.trim(),
+                    &self.embedder,
+                )
+                .await?;
                 if let (Some(from_uuid), Some(to_uuid)) = (from_id, to_id) {
                     let _ = db
                         .create_relationship(CreateRelationshipInput {
                             scope_code: Some(ScopeCode::Workspace),
+                            workspace_path: (!job.workspace_root.trim().is_empty())
+                                .then(|| job.workspace_root.clone()),
                             team_public_id: None,
                             from_entity_public_id: from_uuid,
                             to_entity_public_id: to_uuid,
@@ -843,6 +874,8 @@ Keep lists empty when nothing novel or reusable was observed.";
                     .create_team_lesson(CreateTeamLessonInput {
                         scope_code: Some(ScopeCode::Team),
                         domain_code: Some(DomainCode::Tpm),
+                        workspace_path: (!job.workspace_root.trim().is_empty())
+                            .then(|| job.workspace_root.clone()),
                         lesson_kind: Some(lesson_kind),
                         title: lesson.title,
                         content: lesson.content,
@@ -987,6 +1020,8 @@ Keep lists empty when nothing novel or reusable was observed.";
             .create_team_lesson(CreateTeamLessonInput {
                 scope_code: Some(ScopeCode::Team),
                 domain_code: Some(DomainCode::Tpm),
+                workspace_path: (!job.workspace_root.trim().is_empty())
+                    .then(|| job.workspace_root.clone()),
                 lesson_kind: Some(LessonKindCode::Debugging),
                 title,
                 content,
@@ -1052,9 +1087,9 @@ Keep lists empty when nothing novel or reusable was observed.";
                 .await
                 .ok()
                 .and_then(|boards| {
-                    boards
-                        .into_iter()
-                        .find(|b| !job.workspace_root.is_empty() && b.workspace_path == job.workspace_root)
+                    boards.into_iter().find(|b| {
+                        !job.workspace_root.is_empty() && b.workspace_path == job.workspace_root
+                    })
                 })
                 .map(|b| b.public_id)
         };
@@ -1152,6 +1187,7 @@ Keep lists empty when nothing novel or reusable was observed.";
 async fn ensure_entity_uuid(
     db: &ScopedDb,
     entity_ids: &mut HashMap<String, Uuid>,
+    workspace_root: &str,
     raw_name: &str,
     embedder: &Option<Arc<dyn EmbeddingProvider>>,
 ) -> Result<Option<Uuid>, AgentError> {
@@ -1169,6 +1205,7 @@ async fn ensure_entity_uuid(
     let created = db
         .create_entity(CreateEntityInput {
             scope_code: Some(ScopeCode::Workspace),
+            workspace_path: (!workspace_root.trim().is_empty()).then(|| workspace_root.to_string()),
             kind: "component".to_string(),
             name: raw_name.to_string(),
             summary: String::new(),
@@ -1730,14 +1767,8 @@ mod tests {
         let llm: Arc<dyn SidecarLlm> = Arc::new(OllamaLlm::from_config(&llm_cfg).unwrap());
         let flags = Arc::new(FlagClient::new(FlagClientOptions::default()).unwrap());
 
-        let (handle, join) = SidecarWorker::spawn(
-            app_db.clone(),
-            llm_cfg,
-            flags,
-            None,
-            Some(llm),
-            16,
-        );
+        let (handle, join) =
+            SidecarWorker::spawn(app_db.clone(), llm_cfg, flags, None, Some(llm), 16);
 
         handle
             .try_enqueue(TurnReviewJob {

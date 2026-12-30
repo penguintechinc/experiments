@@ -6,15 +6,17 @@ use std::sync::Arc;
 
 use aa_auth::AuthenticatedIdentity;
 use aa_db::{
-    CreateArchRuleInput, CreateBoardInput, CreateFactInput, CreateHandoffInput, CreateTaskInput,
-    CreateTaskNoteInput, CreateTeamLessonInput, HybridRecallQuery, ScopedDb, TaskFilter,
-    UpdateTaskInput, UpsertPreferenceInput,
+    CreateArchRuleInput, CreateBoardInput, CreateFactInput, CreateForumPostInput,
+    CreateHandoffInput, CreateTaskInput, CreateTaskNoteInput, CreateTeamLessonInput,
+    HybridRecallQuery, ScopedDb, SendDirectMessageInput, TaskFilter, UpdateTaskInput,
+    UpsertForumTopicInput, UpsertPreferenceInput,
 };
 use aa_distiller::{DistillOptions, approve_and_write_skill, dismiss_candidate, run_distillation};
 use aa_guardrails::validate_rule_pattern;
 use aa_protocol::config::AuthMode;
 use aa_protocol::enums::{
-    DomainCode, HarnessKind, LessonKindCode, NoteKindCode, ScopeCode, SeverityCode,
+    AuthorKindCode, DomainCode, ForumPostKindCode, HarnessKind, LessonKindCode, NoteKindCode,
+    ScopeCode, SeverityCode,
 };
 use aa_protocol::proto::assistant_event;
 use aa_sync::{GhCliClient, sync_board};
@@ -99,6 +101,19 @@ pub fn build_http_router(state: Arc<AppState>, webui_dir: Option<PathBuf>) -> Ro
         )
         .route("/api/v1/handoffs", get(list_handoffs).post(create_handoff))
         .route("/api/v1/handoffs/{id}/ack", post(ack_handoff))
+        .route(
+            "/api/v1/forums/topics",
+            get(list_forum_topics).post(upsert_forum_topic),
+        )
+        .route(
+            "/api/v1/forums/posts",
+            get(list_forum_posts).post(create_forum_post),
+        )
+        .route(
+            "/api/v1/dms",
+            get(list_direct_messages).post(send_direct_message),
+        )
+        .route("/api/v1/dms/{id}/ack", post(ack_direct_message))
         .route("/api/v1/panes", get(list_panes))
         .route("/api/v1/activities", get(list_panes))
         .route("/api/v1/memories", get(list_memories).post(create_memory))
@@ -481,6 +496,48 @@ async fn get_utcp_manual(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "description": "Toggle EA, TPM, and DEV assistant modes independently.",
                 "inputs": { "type": "object", "properties": { "ea_enabled": { "type": "boolean" }, "tpm_enabled": { "type": "boolean" }, "dev_enabled": { "type": "boolean" } } },
                 "tool_call_template": { "call_template_type": "http", "http_method": "PATCH", "url": format!("{base}/api/v1/modes") }
+            },
+            {
+                "name": "aa.forums.topics.list",
+                "description": "List intra-repo forum topics for a canonical workspace_path.",
+                "inputs": { "type": "object", "properties": { "workspace_path": { "type": "string" }, "limit": { "type": "integer" } }, "required": ["workspace_path"] },
+                "tool_call_template": { "call_template_type": "http", "http_method": "GET", "url": format!("{base}/api/v1/forums/topics") }
+            },
+            {
+                "name": "aa.forums.topics.upsert",
+                "description": "Create or update an intra-repo forum topic (strictly scoped by workspace_path).",
+                "inputs": { "type": "object", "properties": { "workspace_path": { "type": "string" }, "slug": { "type": "string" }, "title": { "type": "string" }, "description": { "type": "string" }, "pinned": { "type": "boolean" } }, "required": ["workspace_path", "slug"] },
+                "tool_call_template": { "call_template_type": "http", "http_method": "POST", "url": format!("{base}/api/v1/forums/topics") }
+            },
+            {
+                "name": "aa.forums.posts.list",
+                "description": "Read intra-repo forum posts (pinned operator directives sort first).",
+                "inputs": { "type": "object", "properties": { "workspace_path": { "type": "string" }, "topic_slug": { "type": "string" }, "topic_id": { "type": "string" }, "limit": { "type": "integer" } }, "required": ["workspace_path"] },
+                "tool_call_template": { "call_template_type": "http", "http_method": "GET", "url": format!("{base}/api/v1/forums/posts") }
+            },
+            {
+                "name": "aa.forums.posts.create",
+                "description": "Post an intra-repo update, context note, plan, or operator directive to a forum topic.",
+                "inputs": { "type": "object", "properties": { "workspace_path": { "type": "string" }, "topic_slug": { "type": "string" }, "topic_id": { "type": "string" }, "body": { "type": "string" }, "post_kind": { "type": "string" }, "author_kind": { "type": "string" }, "pinned": { "type": "boolean" } }, "required": ["workspace_path", "body"] },
+                "tool_call_template": { "call_template_type": "http", "http_method": "POST", "url": format!("{base}/api/v1/forums/posts") }
+            },
+            {
+                "name": "aa.dms.list",
+                "description": "List unicast Direct Messages by recipient session/pane (or all for operator audit when omitted).",
+                "inputs": { "type": "object", "properties": { "to_session_id": { "type": "string" }, "to_pane_id": { "type": "string" }, "unread_only": { "type": "boolean" }, "limit": { "type": "integer" } } },
+                "tool_call_template": { "call_template_type": "http", "http_method": "GET", "url": format!("{base}/api/v1/dms") }
+            },
+            {
+                "name": "aa.dms.send",
+                "description": "Send a unicast Direct Message (intra-repo or inter-repo; broadcast rejected).",
+                "inputs": { "type": "object", "properties": { "to_session_id": { "type": "string" }, "to_pane_id": { "type": "string" }, "to_workspace_path": { "type": "string" }, "from_session_id": { "type": "string" }, "from_workspace_path": { "type": "string" }, "subject": { "type": "string" }, "body": { "type": "string" }, "author_kind": { "type": "string" } }, "required": ["body"] },
+                "tool_call_template": { "call_template_type": "http", "http_method": "POST", "url": format!("{base}/api/v1/dms") }
+            },
+            {
+                "name": "aa.dms.ack",
+                "description": "Acknowledge / mark a Direct Message as read.",
+                "inputs": { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] },
+                "tool_call_template": { "call_template_type": "http", "http_method": "POST", "url": format!("{base}/api/v1/dms/{{id}}/ack") }
             }
         ]
     }))
@@ -1048,6 +1105,296 @@ async fn ack_handoff(
         )
         .await?;
     Ok(Json(json!({ "handoff": HandoffDto::from(&updated) })))
+}
+
+async fn list_forum_topics(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Json<Value>, DaemonError> {
+    let (_id, db) = resolve_read_db(&state, &headers).await?;
+    let params = parse_query_params(&uri);
+    let ws = params
+        .get("workspace_path")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            DaemonError::InvalidInput("workspace_path query parameter is required".to_string())
+        })?;
+    let limit = params
+        .get("limit")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(50)
+        .clamp(1, 200);
+    let topics = db.list_forum_topics(&ws, limit).await?;
+    Ok(Json(json!({ "topics": topics })))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpsertForumTopicPayload {
+    board_id: Option<Uuid>,
+    workspace_path: String,
+    slug: String,
+    title: Option<String>,
+    description: Option<String>,
+    pinned: Option<bool>,
+    created_by: Option<String>,
+    linked_task_ids: Option<Vec<String>>,
+    linked_memory_ids: Option<Vec<String>>,
+}
+
+async fn upsert_forum_topic(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<UpsertForumTopicPayload>,
+) -> Result<Response, DaemonError> {
+    let (id, db) = resolve_write_db(&state, &headers).await?;
+    let topic = db
+        .upsert_forum_topic(UpsertForumTopicInput {
+            board_public_id: body.board_id,
+            workspace_path: body.workspace_path,
+            slug: body.slug,
+            title: body.title.unwrap_or_default(),
+            description: body.description.unwrap_or_default(),
+            pinned: body.pinned.unwrap_or(false),
+            created_by: body.created_by.unwrap_or_else(|| "operator".to_string()),
+            linked_task_ids: body.linked_task_ids.unwrap_or_default(),
+            linked_memory_ids: body.linked_memory_ids.unwrap_or_default(),
+        })
+        .await?;
+    state.event_bus().publish(
+        id.tenant_public_id.to_string(),
+        "default",
+        "forum.topic.updated",
+        json!({
+            "id": topic.public_id,
+            "slug": topic.slug,
+            "workspace_path": topic.workspace_path,
+            "pinned": topic.pinned,
+        }),
+    );
+    Ok((StatusCode::CREATED, Json(json!({ "topic": topic }))).into_response())
+}
+
+async fn list_forum_posts(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Json<Value>, DaemonError> {
+    let (_id, db) = resolve_read_db(&state, &headers).await?;
+    let params = parse_query_params(&uri);
+    let ws = params
+        .get("workspace_path")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            DaemonError::InvalidInput("workspace_path query parameter is required".to_string())
+        })?;
+    let topic_slug = params
+        .get("topic_slug")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let topic_id = match params.get("topic_id").filter(|s| !s.trim().is_empty()) {
+        Some(raw) => Some(
+            Uuid::parse_str(raw.trim())
+                .map_err(|_| DaemonError::InvalidInput(format!("invalid topic_id UUID `{raw}`")))?,
+        ),
+        None => None,
+    };
+    let limit = params
+        .get("limit")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(50)
+        .clamp(1, 200);
+    let posts = db
+        .list_forum_posts(&ws, topic_slug, topic_id, limit)
+        .await?;
+    Ok(Json(json!({ "posts": posts })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateForumPostPayload {
+    topic_id: Option<Uuid>,
+    topic_slug: Option<String>,
+    topic_title: Option<String>,
+    workspace_path: String,
+    author_kind: Option<String>,
+    author_id: Option<String>,
+    harness: Option<String>,
+    post_kind: Option<String>,
+    body: String,
+    file_refs: Option<Vec<String>>,
+    task_ids: Option<Vec<String>>,
+    memory_ids: Option<Vec<String>>,
+    pinned: Option<bool>,
+}
+
+async fn create_forum_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<CreateForumPostPayload>,
+) -> Result<Response, DaemonError> {
+    let (id, db) = resolve_write_db(&state, &headers).await?;
+    let author_kind = body
+        .author_kind
+        .as_deref()
+        .and_then(|s| s.parse::<AuthorKindCode>().ok())
+        .unwrap_or(AuthorKindCode::Operator);
+    let post_kind = body
+        .post_kind
+        .as_deref()
+        .and_then(|s| s.parse::<ForumPostKindCode>().ok())
+        .unwrap_or(if author_kind == AuthorKindCode::Operator {
+            ForumPostKindCode::OperatorDirective
+        } else {
+            ForumPostKindCode::Update
+        });
+    let harness_kind = body
+        .harness
+        .as_deref()
+        .and_then(parse_harness_name)
+        .unwrap_or(HarnessKind::GenericMcp);
+    let post = db
+        .create_forum_post(CreateForumPostInput {
+            topic_public_id: body.topic_id,
+            topic_slug: body.topic_slug,
+            topic_title: body.topic_title,
+            workspace_path: body.workspace_path,
+            author_kind: Some(author_kind),
+            author_id: body.author_id.unwrap_or_else(|| "operator".to_string()),
+            harness_kind: Some(harness_kind),
+            post_kind: Some(post_kind),
+            body: body.body,
+            file_refs: body.file_refs.unwrap_or_default(),
+            task_ids: body.task_ids.unwrap_or_default(),
+            memory_ids: body.memory_ids.unwrap_or_default(),
+            pinned: body.pinned.unwrap_or(false),
+        })
+        .await?;
+    state.event_bus().publish(
+        id.tenant_public_id.to_string(),
+        "default",
+        "forum.post.created",
+        json!({
+            "id": post.public_id,
+            "topic_id": post.topic_public_id,
+            "topic_slug": post.topic_slug,
+            "workspace_path": post.workspace_path,
+            "author_kind": post.author_kind.as_str(),
+            "post_kind": post.post_kind.as_str(),
+            "pinned": post.pinned,
+        }),
+    );
+    Ok((StatusCode::CREATED, Json(json!({ "post": post }))).into_response())
+}
+
+async fn list_direct_messages(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Json<Value>, DaemonError> {
+    let (_id, db) = resolve_read_db(&state, &headers).await?;
+    let params = parse_query_params(&uri);
+    let to_session_id = params
+        .get("to_session_id")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let to_pane_id = params
+        .get("to_pane_id")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let unread_only = params.get("unread_only").is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes"
+        )
+    });
+    let limit = params
+        .get("limit")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(50)
+        .clamp(1, 200);
+    let messages = db
+        .list_direct_messages(to_session_id, to_pane_id, unread_only, limit)
+        .await?;
+    Ok(Json(json!({ "messages": messages })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SendDirectMessagePayload {
+    from_session_id: Option<String>,
+    from_pane_id: Option<String>,
+    from_workspace_path: Option<String>,
+    from_harness: Option<String>,
+    author_kind: Option<String>,
+    to_session_id: Option<String>,
+    to_pane_id: Option<String>,
+    to_workspace_path: Option<String>,
+    subject: Option<String>,
+    body: String,
+}
+
+async fn send_direct_message(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<SendDirectMessagePayload>,
+) -> Result<Response, DaemonError> {
+    let (id, db) = resolve_write_db(&state, &headers).await?;
+    let author_kind = body
+        .author_kind
+        .as_deref()
+        .and_then(|s| s.parse::<AuthorKindCode>().ok())
+        .unwrap_or(AuthorKindCode::Operator);
+    let from_harness = body
+        .from_harness
+        .as_deref()
+        .and_then(parse_harness_name)
+        .unwrap_or(HarnessKind::GenericMcp);
+    let message = db
+        .send_direct_message(SendDirectMessageInput {
+            from_session_id: body
+                .from_session_id
+                .unwrap_or_else(|| "operator".to_string()),
+            from_pane_id: body.from_pane_id,
+            from_workspace_path: body.from_workspace_path,
+            from_harness: Some(from_harness),
+            author_kind: Some(author_kind),
+            to_session_id: body.to_session_id,
+            to_pane_id: body.to_pane_id,
+            to_workspace_path: body.to_workspace_path,
+            subject: body.subject.unwrap_or_default(),
+            body: body.body,
+        })
+        .await?;
+    state.event_bus().publish(
+        id.tenant_public_id.to_string(),
+        "default",
+        "dm.created",
+        json!({
+            "id": message.public_id,
+            "from_session_id": message.from_session_id,
+            "to_session_id": message.to_session_id,
+            "to_pane_id": message.to_pane_id,
+            "cross_repo": message.cross_repo,
+        }),
+    );
+    Ok((StatusCode::CREATED, Json(json!({ "message": message }))).into_response())
+}
+
+async fn ack_direct_message(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(dm_id): AxumPath<Uuid>,
+) -> Result<Json<Value>, DaemonError> {
+    let (id, db) = resolve_write_db(&state, &headers).await?;
+    let message = db.ack_direct_message(dm_id).await?;
+    state.event_bus().publish(
+        id.tenant_public_id.to_string(),
+        "default",
+        "dm.acked",
+        json!({ "id": message.public_id }),
+    );
+    Ok(Json(json!({ "message": message })))
 }
 
 async fn list_panes(

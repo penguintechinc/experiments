@@ -476,6 +476,7 @@ pub async fn scan_workspace_code_graph_incremental(
         let rec = db
             .create_entity(CreateEntityInput {
                 scope_code: Some(ScopeCode::Workspace),
+                workspace_path: (!root_str.trim().is_empty()).then(|| root_str.clone()),
                 kind: node.kind,
                 name: node.name,
                 summary: node.summary,
@@ -508,6 +509,7 @@ pub async fn scan_workspace_code_graph_incremental(
             let _ = db
                 .create_relationship(CreateRelationshipInput {
                     scope_code: Some(ScopeCode::Workspace),
+                    workspace_path: (!root_str.trim().is_empty()).then(|| root_str.clone()),
                     team_public_id: None,
                     from_entity_public_id: from_id,
                     to_entity_public_id: to_id,

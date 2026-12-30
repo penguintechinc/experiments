@@ -1,4 +1,4 @@
-//! 5-harness lifecycle hook adapter (`aa hook <claude|codex|antigravity|opencode|orca> <event>`)
+//! 5-harness lifecycle hook adapter (`aia hook <claude|codex|antigravity|opencode|orca> <event>`)
 //! normalizing stdin JSON into canonical `HookHttpRequest` envelopes and emitting
 //! exact per-harness stdout JSON without ever emitting empty stdout.
 
@@ -59,7 +59,7 @@ impl HookHarness {
     }
 }
 
-/// Runs `aa hook <harness> <event>`, reading stdin JSON and printing the exact
+/// Runs `aia hook <harness> <event>`, reading stdin JSON and printing the exact
 /// harness-formatted JSON response to stdout.
 pub async fn run_hook_command(
     harness: HookHarness,
@@ -100,6 +100,7 @@ pub async fn run_hook_command(
 
     let stop_hook_active = stdin_json
         .get("stop_hook_active")
+        .or_else(|| stdin_json.get("continuationActive"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
@@ -135,12 +136,58 @@ pub async fn run_hook_command(
     Ok(())
 }
 
+/// Optional environment variable snapshot injected into hook normalization for
+/// race-free unit testing without mutating process-global state.
+#[derive(Debug, Default, Clone)]
+pub struct HookEnvOverrides<'a> {
+    pub workspace_root: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub antigravity_conversation_id: Option<&'a str>,
+    pub antigravity_root_conversation_id: Option<&'a str>,
+    pub subagent_id: Option<&'a str>,
+    pub orca_pane_key: Option<&'a str>,
+    pub pane_id: Option<&'a str>,
+}
+
 /// Normalizes harness-specific stdin JSON into a canonical [`HookHttpRequest`].
 pub fn normalize_stdin_to_hook_request(
     harness: HookHarness,
     event: &str,
     stdin: &Value,
     config: &AssistantConfig,
+) -> HookHttpRequest {
+    let ws_env = std::env::var("AA_WORKSPACE_ROOT").ok();
+    let sess_env = std::env::var("AA_SESSION_ID").ok();
+    let agy_conv_env = std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok();
+    let agy_root_env = std::env::var("ANTIGRAVITY_ROOT_CONVERSATION_ID").ok();
+    let subagent_env = std::env::var("AA_SUBAGENT_ID").ok();
+    let orca_pane_env = std::env::var("ORCA_PANE_KEY").ok();
+    let pane_env = std::env::var("AA_PANE_ID").ok();
+
+    normalize_stdin_with_env(
+        harness,
+        event,
+        stdin,
+        config,
+        &HookEnvOverrides {
+            workspace_root: non_empty_ref(&ws_env),
+            session_id: non_empty_ref(&sess_env),
+            antigravity_conversation_id: non_empty_ref(&agy_conv_env),
+            antigravity_root_conversation_id: non_empty_ref(&agy_root_env),
+            subagent_id: non_empty_ref(&subagent_env),
+            orca_pane_key: non_empty_ref(&orca_pane_env),
+            pane_id: non_empty_ref(&pane_env),
+        },
+    )
+}
+
+/// Normalizes harness-specific stdin JSON using explicit environment overrides.
+pub fn normalize_stdin_with_env(
+    harness: HookHarness,
+    event: &str,
+    stdin: &Value,
+    config: &AssistantConfig,
+    env: &HookEnvOverrides<'_>,
 ) -> HookHttpRequest {
     let workspace_root = first_non_empty_str(
         stdin,
@@ -152,10 +199,12 @@ pub fn normalize_stdin_to_hook_request(
             "worktree",
         ],
     )
+    .or_else(|| first_non_empty_array_str(stdin, &["workspacePaths", "workspace_paths"]))
     .or_else(|| {
-        std::env::var("AA_WORKSPACE_ROOT")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        env.workspace_root
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
     })
     .or_else(|| {
         std::env::current_dir()
@@ -166,34 +215,88 @@ pub fn normalize_stdin_to_hook_request(
 
     let base_session_id = first_non_empty_str(
         stdin,
-        &["session_id", "sessionId", "conversation_id", "thread_id"],
+        &[
+            "session_id",
+            "sessionId",
+            "conversation_id",
+            "conversationId",
+            "thread_id",
+        ],
     )
     .or_else(|| {
-        std::env::var("AA_SESSION_ID")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        env.session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    })
+    .or_else(|| {
+        (harness == HookHarness::Antigravity)
+            .then_some(env.antigravity_conversation_id)
+            .flatten()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
     })
     .unwrap_or_else(|| "default".to_string());
 
+    let root_conversation_id =
+        first_non_empty_str(stdin, &["root_conversation_id", "rootConversationId"]).or_else(|| {
+            (harness == HookHarness::Antigravity)
+                .then_some(env.antigravity_root_conversation_id)
+                .flatten()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        });
+
     let canonical_event = canonical_hook_event(event);
-    let agent_id =
-        first_non_empty_str(stdin, &["agent_id", "subagent_id", "agentId", "subagentId"]).or_else(
-            || {
-                std::env::var("AA_SUBAGENT_ID")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            },
-        );
-    let agent_type =
-        first_non_empty_str(stdin, &["agent_type", "subagent_type", "agentType", "role"]);
+    let agent_id = first_non_empty_str(
+        stdin,
+        &[
+            "agent_id",
+            "subagent_id",
+            "agentId",
+            "subagentId",
+            "workerName",
+            "worker_name",
+            "rosterName",
+            "roster_name",
+        ],
+    )
+    .or_else(|| {
+        env.subagent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    });
+    let agent_type = first_non_empty_str(
+        stdin,
+        &[
+            "agent_type",
+            "subagent_type",
+            "agentType",
+            "role",
+            "workerName",
+            "worker_name",
+            "rosterName",
+            "roster_name",
+        ],
+    );
     let explicit_parent_sid = first_non_empty_str(
         stdin,
         &[
             "parent_session_id",
             "parentSessionId",
             "parent_conversation_id",
+            "parentConversationId",
         ],
-    );
+    )
+    .or_else(|| {
+        root_conversation_id
+            .as_ref()
+            .filter(|root| *root != &base_session_id && base_session_id != "default")
+            .cloned()
+    });
 
     let mut metadata: std::collections::BTreeMap<String, String> = Default::default();
     let is_subagent_event = matches!(canonical_event.as_str(), "SubagentStart" | "SubagentStop");
@@ -210,6 +313,11 @@ pub fn normalize_stdin_to_hook_request(
         if let Some(ref at) = agent_type {
             metadata.insert("agent_type".to_string(), at.clone());
         }
+        if let Some(ref root_cid) = root_conversation_id
+            && root_cid != &parent_sid
+        {
+            metadata.insert("root_session_id".to_string(), root_cid.clone());
+        }
         format!("{parent_sid}::subagent::{aid}")
     } else if let Some(ref parent_sid) = explicit_parent_sid {
         metadata.insert("parent_session_id".to_string(), parent_sid.clone());
@@ -217,39 +325,113 @@ pub fn normalize_stdin_to_hook_request(
         if let Some(ref at) = agent_type {
             metadata.insert("agent_type".to_string(), at.clone());
         }
+        if let Some(ref root_cid) = root_conversation_id
+            && root_cid != parent_sid
+        {
+            metadata.insert("root_session_id".to_string(), root_cid.clone());
+        }
         base_session_id.clone()
     } else {
         base_session_id.clone()
     };
 
-    let base_pane_id = first_non_empty_str(stdin, &["pane_id", "orca_pane_key", "terminal_id"])
-        .or_else(|| {
-            std::env::var("ORCA_PANE_KEY")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .or_else(|| {
-            std::env::var("AA_PANE_ID")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or_else(|| format!("{}:{base_session_id}", harness.as_label()));
+    let invocation_num = stdin
+        .get("invocationNum")
+        .or_else(|| stdin.get("invocation_num"))
+        .and_then(Value::as_u64);
+    if let Some(n) = invocation_num {
+        metadata.insert("invocation_num".to_string(), n.to_string());
+    }
+    if let Some(reason) = first_non_empty_str(stdin, &["terminationReason", "termination_reason"]) {
+        metadata.insert("termination_reason".to_string(), reason);
+    }
+    let initial_num_steps = stdin
+        .get("initialNumSteps")
+        .or_else(|| stdin.get("initial_num_steps"))
+        .and_then(Value::as_u64);
 
-    let pane_id = if let Some(ref aid) = effective_agent_id {
-        format!("{base_pane_id}::subagent::{aid}")
+    let subagent_pane_id_suffix = effective_agent_id.as_deref().or_else(|| {
+        explicit_parent_sid
+            .as_ref()
+            .map(|_| base_session_id.as_str())
+    });
+
+    let explicit_base_pane_id =
+        first_non_empty_str(stdin, &["pane_id", "orca_pane_key", "terminal_id"])
+            .or_else(|| {
+                env.orca_pane_key
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
+            .or_else(|| {
+                env.pane_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            });
+
+    let pane_id = if let Some(base_pane_id) = explicit_base_pane_id {
+        if let Some(suffix) = subagent_pane_id_suffix {
+            format!("{base_pane_id}::subagent::{suffix}")
+        } else {
+            base_pane_id
+        }
+    } else if let Some(ref aid) = effective_agent_id {
+        let pane_anchor = explicit_parent_sid.as_deref().unwrap_or(&base_session_id);
+        format!("{}:{pane_anchor}::subagent::{aid}", harness.as_label())
+    } else if let Some(ref parent_sid) = explicit_parent_sid {
+        format!(
+            "{}:{parent_sid}::subagent::{base_session_id}",
+            harness.as_label()
+        )
     } else {
-        base_pane_id
+        format!("{}:{base_session_id}", harness.as_label())
     };
 
-    let tool_name =
-        first_non_empty_str(stdin, &["tool_name", "tool", "toolName"]).unwrap_or_default();
-    let prompt_text = first_non_empty_str(
+    let tool_call_obj = stdin.get("toolCall").or_else(|| stdin.get("tool_call"));
+    let tool_name = first_non_empty_str(stdin, &["tool_name", "tool", "toolName"])
+        .or_else(|| {
+            tool_call_obj.and_then(|tc| first_non_empty_str(tc, &["name", "toolName", "tool_name"]))
+        })
+        .unwrap_or_default();
+
+    let tool_input = stdin
+        .get("tool_input")
+        .or_else(|| stdin.get("arguments"))
+        .or_else(|| stdin.get("input"))
+        .or_else(|| stdin.get("args"))
+        .cloned()
+        .or_else(|| {
+            tool_call_obj.and_then(|tc| {
+                tc.get("args")
+                    .or_else(|| tc.get("arguments"))
+                    .or_else(|| tc.get("input"))
+                    .cloned()
+                    .or_else(|| {
+                        tc.get("argumentsJson")
+                            .or_else(|| tc.get("arguments_json"))
+                            .and_then(Value::as_str)
+                            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    })
+            })
+        });
+    let tool_output = stdin
+        .get("tool_output")
+        .or_else(|| stdin.get("tool_response"))
+        .or_else(|| stdin.get("result"))
+        .or_else(|| stdin.get("output"))
+        .cloned();
+
+    let mut prompt_text = first_non_empty_str(
         stdin,
         &[
             "prompt_text",
             "prompt",
             "user_prompt",
             "userMessage",
+            "lastUserInput",
+            "last_user_input",
             "message",
             "last_assistant_message",
             "summary",
@@ -257,19 +439,6 @@ pub fn normalize_stdin_to_hook_request(
     )
     .map(|s| truncate_chars(&s, 2_000))
     .unwrap_or_default();
-
-    let tool_input = stdin
-        .get("tool_input")
-        .or_else(|| stdin.get("arguments"))
-        .or_else(|| stdin.get("input"))
-        .or_else(|| stdin.get("args"))
-        .cloned();
-    let tool_output = stdin
-        .get("tool_output")
-        .or_else(|| stdin.get("tool_response"))
-        .or_else(|| stdin.get("result"))
-        .or_else(|| stdin.get("output"))
-        .cloned();
 
     let mut changed_paths = Vec::new();
     if let Some(arr) = stdin.get("changed_paths").and_then(Value::as_array) {
@@ -292,23 +461,74 @@ pub fn normalize_stdin_to_hook_request(
             .or_else(|| changed_paths.first().cloned())
             .unwrap_or_default();
 
-    let command_line = first_non_empty_str(stdin, &["command_line", "command"])
+    let command_line = first_non_empty_str(stdin, &["command_line", "command", "CommandLine"])
         .or_else(|| {
-            tool_input
-                .as_ref()
-                .and_then(|v| first_non_empty_str(v, &["command", "cmd"]))
+            tool_input.as_ref().and_then(|v| {
+                first_non_empty_str(v, &["command", "cmd", "CommandLine", "command_line"])
+            })
         })
         .map(|s| truncate_chars(&s, 500))
         .unwrap_or_default();
 
-    let tool_output_summary = first_non_empty_str(stdin, &["tool_output_summary"])
-        .or_else(|| {
-            tool_output.as_ref().map(|v| match v {
-                Value::String(s) => truncate_chars(s.trim(), 400),
-                other => truncate_chars(&other.to_string(), 400),
-            })
+    let mut tool_output_summary = first_non_empty_str(
+        stdin,
+        &[
+            "tool_output_summary",
+            "last_assistant_message",
+            "lastAssistantMessage",
+            "error",
+        ],
+    )
+    .map(|s| truncate_chars(&s, 1_200))
+    .or_else(|| {
+        tool_output.as_ref().map(|v| match v {
+            Value::String(s) => truncate_chars(s.trim(), 400),
+            other => truncate_chars(&other.to_string(), 400),
         })
-        .unwrap_or_default();
+    })
+    .or_else(|| {
+        tool_input
+            .as_ref()
+            .and_then(|v| extract_message_tool_summary(&tool_name, v))
+    })
+    .unwrap_or_default();
+
+    let should_tail_transcript = matches!(
+        canonical_event.as_str(),
+        "SessionStart"
+            | "PreInvocation"
+            | "PostInvocation"
+            | "Stop"
+            | "SubagentStart"
+            | "SubagentStop"
+    ) && !(canonical_event == "PreInvocation"
+        && invocation_num.is_some_and(|n| n > 0));
+
+    if should_tail_transcript
+        && let Some(transcript_path) =
+            first_non_empty_str(stdin, &["transcriptPath", "transcript_path"])
+        && let Some(tail) =
+            read_transcript_tail(std::path::Path::new(&transcript_path), initial_num_steps)
+    {
+        if let Some(msg) = tail.latest_inbound_message {
+            let trimmed_msg = truncate_chars(&msg, 2_000);
+            let prefer_fresh_inbound = canonical_event == "PreInvocation"
+                && invocation_num.is_none_or(|n| n == 0)
+                && tail.fresh_inbound_after_last_model
+                && trimmed_msg != prompt_text;
+            if prompt_text.is_empty() || prefer_fresh_inbound {
+                prompt_text = trimmed_msg;
+            }
+        }
+        if matches!(
+            canonical_event.as_str(),
+            "PostInvocation" | "Stop" | "SubagentStop"
+        ) && tool_output_summary.is_empty()
+            && let Some(out) = tail.latest_model_output
+        {
+            tool_output_summary = truncate_chars(&out, 1_600);
+        }
+    }
 
     let git_branch = first_non_empty_str(stdin, &["git_branch"])
         .unwrap_or_else(|| read_git_branch(&PathBuf::from(&workspace_root)));
@@ -673,7 +893,7 @@ fn render_additional_context(resp: &HookHttpResponse) -> String {
 
     if !sections.is_empty() {
         sections.push(
-            "Agentic Assistant MCP: more memories, tasks, and code-graph context available via `aa_discover` / `aa_exec` (or `aa` CLI)."
+            "Agentic Assistant MCP: more memories, tasks, and code-graph context available via `aa_discover` / `aa_exec` (or `aia` CLI). Use repo `forum` topics for intra-repo context, plans, tasks, and swarm updates (operator-monitored). Use `dm` strictly for unicast point-to-point messages (intra- or inter-repo). Only EA preferences and explicit DMs cross repo boundaries."
                 .to_string(),
         );
     }
@@ -765,6 +985,406 @@ fn first_non_empty_str(obj: &Value, keys: &[&str]) -> Option<String> {
     None
 }
 
+const MAX_TRANSCRIPT_TAIL_BYTES: u64 = 65_536;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct TranscriptTail {
+    latest_inbound_message: Option<String>,
+    fresh_inbound_after_last_model: bool,
+    latest_model_output: Option<String>,
+}
+
+fn non_empty_ref(opt: &Option<String>) -> Option<&str> {
+    opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn first_non_empty_array_str(obj: &Value, keys: &[&str]) -> Option<String> {
+    let map = obj.as_object()?;
+    for key in keys {
+        if let Some(arr) = map.get(*key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_message_or_swarm_tool(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "send_message" | "post_message" | "swarm" | "invoke_subagent"
+    ) || lower.contains("message")
+        || lower.contains("board")
+        || lower.contains("swarm")
+}
+
+fn extract_arg_str(obj: &Value, keys: &[&str]) -> Option<String> {
+    let map = obj.as_object()?;
+    for key in keys {
+        if let Some(raw) = map.get(*key).and_then(Value::as_str) {
+            let unquoted = unwrap_json_string_literal(raw);
+            let trimmed = unquoted.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn unwrap_json_string_literal(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && trimmed.starts_with('"')
+        && trimmed.ends_with('"')
+        && let Ok(parsed) = serde_json::from_str::<String>(trimmed)
+    {
+        return parsed;
+    }
+    raw.to_string()
+}
+
+fn extract_message_tool_summary(tool_name: &str, tool_input: &Value) -> Option<String> {
+    if !is_message_or_swarm_tool(tool_name) {
+        return None;
+    }
+    let body = extract_arg_str(
+        tool_input,
+        &[
+            "Message", "message", "brief", "Brief", "Prompt", "prompt", "content", "Content",
+            "text", "Text", "body", "Body", "summary", "Summary",
+        ],
+    )?;
+    let lower = tool_name.trim().to_ascii_lowercase();
+    let formatted = if lower == "swarm" || lower.contains("swarm") {
+        let action = extract_arg_str(tool_input, &["action", "Action"]).unwrap_or_default();
+        let name = extract_arg_str(tool_input, &["name", "Name"]).unwrap_or_default();
+        let label = [action.as_str(), name.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if label.is_empty() {
+            format!("[swarm] {body}")
+        } else {
+            format!("[swarm {label}] {body}")
+        }
+    } else if lower == "send_message" {
+        if let Some(recipient) = extract_arg_str(tool_input, &["Recipient", "recipient"]) {
+            format!("[to {recipient}] {body}")
+        } else {
+            body
+        }
+    } else if lower == "invoke_subagent" {
+        if let Some(role) = extract_arg_str(
+            tool_input,
+            &["Role", "role", "TypeName", "type_name", "typeName"],
+        ) {
+            format!("[subagent {role}] {body}")
+        } else {
+            body
+        }
+    } else {
+        body
+    };
+    Some(truncate_chars(&formatted, 1_200))
+}
+
+fn read_transcript_tail(
+    path: &std::path::Path,
+    initial_num_steps: Option<u64>,
+) -> Option<TranscriptTail> {
+    use std::io::{Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let skipped_head = file_len > MAX_TRANSCRIPT_TAIL_BYTES;
+    if skipped_head {
+        file.seek(SeekFrom::Start(file_len - MAX_TRANSCRIPT_TAIL_BYTES))
+            .ok()?;
+    }
+
+    let mut buf = Vec::new();
+    file.take(MAX_TRANSCRIPT_TAIL_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let raw = String::from_utf8_lossy(&buf);
+    let content = if skipped_head {
+        raw.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        raw.as_ref()
+    };
+
+    let mut entries = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+            && val.is_object()
+        {
+            entries.push(val);
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+
+    let mut last_inbound_idx: Option<usize> = None;
+    let mut latest_inbound_message: Option<String> = None;
+    let mut last_model_idx: Option<usize> = None;
+    let mut model_outputs: Vec<(usize, Option<u64>, String)> = Vec::new();
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if let Some(msg) = extract_inbound_message(entry) {
+            last_inbound_idx = Some(idx);
+            latest_inbound_message = Some(msg);
+        }
+        if let Some(out) = extract_model_output(entry) {
+            last_model_idx = Some(idx);
+            let step_idx = entry
+                .get("step_index")
+                .or_else(|| entry.get("stepIndex"))
+                .and_then(Value::as_u64);
+            model_outputs.push((idx, step_idx, out));
+        } else if entry
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("PLANNER_RESPONSE"))
+        {
+            last_model_idx = Some(idx);
+        }
+    }
+
+    let fresh_inbound_after_last_model = match (last_inbound_idx, last_model_idx) {
+        (Some(_), None) => true,
+        (Some(in_idx), Some(mod_idx)) => in_idx > mod_idx,
+        (None, _) => false,
+    };
+
+    let latest_model_output = if let Some(min_step) = initial_num_steps {
+        model_outputs
+            .iter()
+            .rev()
+            .find(|(_, step, _)| step.is_some_and(|s| s >= min_step))
+            .map(|(_, _, text)| text.clone())
+    } else if let Some(in_idx) = last_inbound_idx {
+        model_outputs
+            .iter()
+            .rev()
+            .find(|(idx, _, _)| *idx > in_idx)
+            .or_else(|| model_outputs.last())
+            .map(|(_, _, text)| text.clone())
+    } else {
+        model_outputs.last().map(|(_, _, text)| text.clone())
+    };
+
+    Some(TranscriptTail {
+        latest_inbound_message,
+        fresh_inbound_after_last_model,
+        latest_model_output,
+    })
+}
+
+fn is_hook_injected_system_message(obj: &Value, text: &str) -> bool {
+    if obj
+        .get("source")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("SYSTEM_SDK"))
+    {
+        return true;
+    }
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("the following is a <system_message>")
+        || lower.starts_with("the following system message was injected")
+        || lower.contains("<assistant_context>")
+}
+
+fn extract_inbound_message(obj: &Value) -> Option<String> {
+    let source_upper = obj
+        .get("source")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_default();
+    let type_upper = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_default();
+    let role_lower = obj
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    if matches!(source_upper.as_str(), "MODEL" | "ASSISTANT" | "SYSTEM_SDK")
+        || matches!(type_upper.as_str(), "PLANNER_RESPONSE" | "GENERIC")
+        || matches!(role_lower.as_str(), "assistant" | "tool")
+    {
+        return None;
+    }
+
+    let raw_text = first_non_empty_str(obj, &["content", "message", "text"])?;
+    if is_hook_injected_system_message(obj, &raw_text) {
+        return None;
+    }
+
+    let is_known_inbound_type = matches!(
+        type_upper.as_str(),
+        "USER_INPUT"
+            | "MESSAGE"
+            | "AGENT_MESSAGE"
+            | "SWARM_MESSAGE"
+            | "BOARD_MESSAGE"
+            | "INCOMING_MESSAGE"
+            | "INTER_AGENT_MESSAGE"
+            | "PEER_MESSAGE"
+            | "SUBAGENT_MESSAGE"
+            | "PROMPT"
+    ) || (type_upper == "SYSTEM_MESSAGE"
+        && matches!(
+            source_upper.as_str(),
+            "SWARM" | "AGENT" | "COORDINATOR" | "BOARD" | "PEER" | "SUBAGENT"
+        ))
+        || role_lower == "user"
+        || !raw_text.trim().is_empty();
+
+    if !is_known_inbound_type {
+        return None;
+    }
+
+    let cleaned = clean_transcript_inbound_text(&raw_text);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn clean_transcript_inbound_text(raw: &str) -> String {
+    let mut text = strip_xml_section(raw, "<additional_metadata", "</additional_metadata>");
+    text = strip_xml_section(&text, "<user_settings_change", "</user_settings_change>");
+    if let Some(inner) = extract_xml_section_inner(&text, "<user_request", "</user_request>") {
+        text = inner;
+    }
+    text.trim().to_string()
+}
+
+fn strip_xml_section(input: &str, open_prefix: &str, close_tag: &str) -> String {
+    let mut out = input.to_string();
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some(start) = lower.find(open_prefix) else {
+            break;
+        };
+        if !out.is_char_boundary(start) {
+            break;
+        }
+        let Some(gt_rel) = lower[start..].find('>') else {
+            out.truncate(start);
+            break;
+        };
+        let content_start = start + gt_rel + 1;
+        if let Some(close_rel) = lower[content_start..].find(close_tag) {
+            let block_end = content_start + close_rel + close_tag.len();
+            if out.is_char_boundary(block_end) {
+                out.replace_range(start..block_end, "");
+                continue;
+            }
+        }
+        out.truncate(start);
+        break;
+    }
+    out
+}
+
+fn extract_xml_section_inner(input: &str, open_prefix: &str, close_tag: &str) -> Option<String> {
+    let lower = input.to_ascii_lowercase();
+    let start = lower.find(open_prefix)?;
+    if !input.is_char_boundary(start) {
+        return None;
+    }
+    let gt_rel = lower[start..].find('>')?;
+    let content_start = start + gt_rel + 1;
+    if !input.is_char_boundary(content_start) {
+        return None;
+    }
+    if let Some(close_rel) = lower[content_start..].find(close_tag) {
+        let end = content_start + close_rel;
+        if input.is_char_boundary(end) {
+            return Some(input[content_start..end].to_string());
+        }
+    }
+    Some(input[content_start..].to_string())
+}
+
+fn extract_model_output(obj: &Value) -> Option<String> {
+    let source_upper = obj
+        .get("source")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_default();
+    let type_upper = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_default();
+    let role_lower = obj
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    let is_model_turn = type_upper == "PLANNER_RESPONSE"
+        || (source_upper == "MODEL" && type_upper != "GENERIC")
+        || role_lower == "assistant";
+    if !is_model_turn {
+        return None;
+    }
+
+    let mut parts = Vec::new();
+    if let Some(text) = first_non_empty_str(obj, &["content", "text", "message"]) {
+        parts.push(text);
+    }
+
+    if let Some(calls) = obj
+        .get("tool_calls")
+        .or_else(|| obj.get("toolCalls"))
+        .and_then(Value::as_array)
+    {
+        for call in calls {
+            let name =
+                first_non_empty_str(call, &["name", "toolName", "tool_name"]).unwrap_or_default();
+            let args = call
+                .get("args")
+                .or_else(|| call.get("arguments"))
+                .or_else(|| call.get("input"))
+                .cloned()
+                .or_else(|| {
+                    call.get("argumentsJson")
+                        .or_else(|| call.get("arguments_json"))
+                        .and_then(Value::as_str)
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                });
+            if let Some(arg_val) = args
+                && let Some(summary) = extract_message_tool_summary(&name, &arg_val)
+            {
+                parts.push(summary);
+            }
+        }
+    }
+
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
 fn collect_paths_from_value(val: &Value, out: &mut Vec<String>) {
     let Some(obj) = val.as_object() else {
         return;
@@ -773,26 +1393,41 @@ fn collect_paths_from_value(val: &Value, out: &mut Vec<String>) {
         "filePath",
         "file_path",
         "path",
+        "Path",
         "notebook_path",
         "target_file",
+        "TargetFile",
+        "AbsolutePath",
+        "DirectoryPath",
+        "SearchPath",
+        "ScriptPath",
     ] {
         if let Some(s) = obj.get(key).and_then(Value::as_str) {
-            let trimmed = s.trim();
+            let unquoted = unwrap_json_string_literal(s);
+            let trimmed = unquoted.trim();
             if !trimmed.is_empty() {
                 push_unique(out, trimmed.to_string());
             }
         }
     }
-    if let Some(arr) = obj.get("paths").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                push_unique(out, s.to_string());
+    for key in ["paths", "Paths"] {
+        if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let unquoted = unwrap_json_string_literal(s);
+                    let trimmed = unquoted.trim();
+                    if !trimmed.is_empty() {
+                        push_unique(out, trimmed.to_string());
+                    }
+                }
             }
         }
     }
-    if let Some(arr) = obj.get("edits").and_then(Value::as_array) {
-        for item in arr {
-            collect_paths_from_value(item, out);
+    for key in ["edits", "Edits"] {
+        if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+            for item in arr {
+                collect_paths_from_value(item, out);
+            }
         }
     }
 }

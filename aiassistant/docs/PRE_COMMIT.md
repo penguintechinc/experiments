@@ -19,7 +19,7 @@ make pre-commit
 3. **`make build`**
    - `cargo build --workspace --locked`
 4. **`make smoke-test`**
-   - Verifies built binaries (`aa`, `aa-server`), Compose/VMM template syntax, and OTel telemetry checks
+   - Verifies unified binary (`aia`), Compose/VMM template syntax, and OTel telemetry checks
 5. **`make test`**
    - Rust workspace test suite (coverage >= 90%) + `make webui-test`
 

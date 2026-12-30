@@ -164,7 +164,65 @@ pub struct ModesUpdateResponse {
     pub queued_offline: bool,
 }
 
-/// Common request context JSON representation carried on UDS HTTP envelopes.
+/// WebSocket RPC request frame sent over `wss://.../v1/ws`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EdgeWsRequest {
+    /// Caller-supplied request correlation identifier echoed in [`EdgeWsResponse`].
+    pub id: String,
+    /// Authenticated route name (`health`, `modes.get`, `modes.update`, `hook`, `action`, `handoffs`, `evaluate`, `mem0`, `auth.mint`).
+    pub route: String,
+    /// JSON route payload.
+    #[serde(default)]
+    pub payload: serde_json::Value,
+}
+
+/// WebSocket RPC response frame emitted by `aia edge`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EdgeWsResponse {
+    /// Echoed request correlation identifier.
+    pub id: String,
+    /// HTTP-equivalent status code (`200`, `400`, `401`, `403`, `404`, `502`).
+    pub status: u16,
+    /// Successful JSON payload when `status` is `2xx`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+    /// Error summary when `status >= 400`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Request payload for `POST /v1/auth/mint` (WS route `"auth.mint"`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MintEdgeTokenRequest {
+    /// Target subject identity for the attenuated token (defaults to caller `sub`).
+    pub subject: Option<String>,
+    /// Requested scopes (each MUST already be granted to the caller).
+    pub scopes: Vec<String>,
+    /// Optional team restriction (defaults to caller's teams).
+    pub teams: Vec<String>,
+    /// Token lifetime in seconds (`60..=86400`, default `3600`).
+    pub ttl_secs: Option<i64>,
+}
+
+/// Response payload for `POST /v1/auth/mint` (WS route `"auth.mint"`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MintEdgeTokenResponse {
+    /// Operation success flag.
+    pub ok: bool,
+    /// Signed attenuated JWT bearer token.
+    pub token: String,
+    /// Bound `sub` claim.
+    pub subject: String,
+    /// Bound tenant UUID (`tenant` claim).
+    pub tenant_id: String,
+    /// Granted scopes embedded in the minted token.
+    pub scopes: Vec<String>,
+    /// Expiration timestamp in Unix seconds.
+    pub expires_at_unix: i64,
+}
+
+/// Common request context JSON representation carried on WSS/HTTPS envelopes.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct RequestContextJson {
@@ -401,10 +459,16 @@ impl HookHttpRequest {
                     changed_paths.push(p);
                 }
             }
-            if command_line.is_empty()
-                && let Some(cmd) = tool_input.get("command").and_then(|v| v.as_str())
-            {
-                command_line = truncate_chars(cmd.trim(), 500);
+            if command_line.is_empty() {
+                for cmd_key in ["command", "CommandLine", "cmd", "command_line"] {
+                    if let Some(cmd) = tool_input.get(cmd_key).and_then(|v| v.as_str()) {
+                        let trimmed = cmd.trim();
+                        if !trimmed.is_empty() {
+                            command_line = truncate_chars(trimmed, 500);
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -1785,16 +1849,27 @@ fn enum_label_or<T: std::fmt::Display, E>(res: Result<T, E>, fallback: &str) -> 
 }
 
 fn extract_paths_from_json(value: &serde_json::Value) -> Vec<String> {
-    let Some(obj) = value.as_object() else {
-        return Vec::new();
-    };
     let mut found = Vec::new();
+    collect_paths_from_json(value, &mut found);
+    found
+}
+
+fn collect_paths_from_json(value: &serde_json::Value, found: &mut Vec<String>) {
+    let Some(obj) = value.as_object() else {
+        return;
+    };
     for key in [
         "filePath",
         "file_path",
         "path",
+        "Path",
         "notebook_path",
         "target_file",
+        "TargetFile",
+        "AbsolutePath",
+        "DirectoryPath",
+        "SearchPath",
+        "ScriptPath",
     ] {
         if let Some(raw) = obj.get(key).and_then(|v| v.as_str()) {
             let trimmed = raw.trim();
@@ -1803,17 +1878,25 @@ fn extract_paths_from_json(value: &serde_json::Value) -> Vec<String> {
             }
         }
     }
-    if let Some(arr) = obj.get("paths").and_then(|v| v.as_array()) {
-        for item in arr {
-            if let Some(raw) = item.as_str() {
-                let trimmed = raw.trim();
-                if !trimmed.is_empty() && !found.iter().any(|p| p == trimmed) {
-                    found.push(trimmed.to_string());
+    for key in ["paths", "Paths"] {
+        if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(raw) = item.as_str() {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() && !found.iter().any(|p| p == trimmed) {
+                        found.push(trimmed.to_string());
+                    }
                 }
             }
         }
     }
-    found
+    for key in ["edits", "Edits"] {
+        if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                collect_paths_from_json(item, found);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

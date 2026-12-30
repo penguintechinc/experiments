@@ -236,6 +236,10 @@ impl PaneTracker {
                 if entry.tenant_id != input.tenant_id || entry.team_id != input.team_id {
                     continue;
                 }
+                if !input.workspace_id.trim().is_empty() && entry.workspace_id != input.workspace_id
+                {
+                    continue;
+                }
                 if !input.pane_id.is_empty() && entry.pane_id == input.pane_id {
                     continue;
                 }
@@ -251,6 +255,10 @@ impl PaneTracker {
                     "prompt"
                         | "userpromptsubmit"
                         | "user_prompt_submit"
+                        | "preinvocation"
+                        | "pre_invocation"
+                        | "postinvocation"
+                        | "post_invocation"
                         | "tool_use"
                         | "pretooluse"
                         | "pre_tool_use"
@@ -616,13 +624,25 @@ impl SubagentTracker {
                     rec.task_summary = action;
                 }
             }
-            "pretooluse" | "pre_tool_use" | "preinvocation" | "pre_invocation" => {
+            "pretooluse" | "pre_tool_use" => {
                 rec.status = SubagentStatus::Running;
                 if !action.is_empty() {
                     rec.in_flight_action = Some(action);
                 }
             }
-            "posttooluse" | "post_tool_use" | "postinvocation" | "post_invocation" => {
+            "preinvocation" | "pre_invocation" => {
+                if rec.status != SubagentStatus::Running {
+                    rec.handoff_persisted = false;
+                }
+                rec.status = SubagentStatus::Running;
+                if !action.is_empty() {
+                    if rec.task_summary.is_empty() {
+                        rec.task_summary = action.clone();
+                    }
+                    rec.in_flight_action = Some(action);
+                }
+            }
+            "posttooluse" | "post_tool_use" => {
                 rec.status = SubagentStatus::Running;
                 let completed = if !action.is_empty() {
                     action
@@ -631,6 +651,22 @@ impl SubagentTracker {
                 };
                 rec.in_flight_action = None;
                 if !completed.is_empty() {
+                    if rec.completed_actions.len() >= MAX_SUBAGENT_ACTIONS {
+                        rec.completed_actions.pop_front();
+                    }
+                    rec.completed_actions.push_back(completed);
+                }
+            }
+            "postinvocation" | "post_invocation" => {
+                rec.status = SubagentStatus::Running;
+                let completed = if !action.is_empty() {
+                    action
+                } else {
+                    rec.in_flight_action.take().unwrap_or_default()
+                };
+                rec.in_flight_action = None;
+                if !completed.is_empty() {
+                    rec.stop_summary = completed.clone();
                     if rec.completed_actions.len() >= MAX_SUBAGENT_ACTIONS {
                         rec.completed_actions.pop_front();
                     }
@@ -836,6 +872,185 @@ mod tests {
             tracker
                 .collect_parent_reports("t1", "parent-1", Some(40_000))
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn pane_tracker_treats_pre_and_post_invocation_as_active_peers() {
+        let tracker = PaneTracker::new(60);
+        let _ = tracker.record_and_inspect(
+            RecordPaneActivityInput {
+                tenant_id: "t1".into(),
+                team_id: "default".into(),
+                workspace_id: "/ws".into(),
+                pane_id: "pane::subagent::w1".into(),
+                session_id: "w1".into(),
+                harness: HarnessKind::GeminiCli,
+                activity_kind: "preinvocation".into(),
+                summary: "Audit auth".into(),
+                active_file_path: None,
+                tool_name: None,
+                git_branch: None,
+                touched_paths: vec![],
+            },
+            &[],
+        );
+        let out = tracker.record_and_inspect(
+            RecordPaneActivityInput {
+                tenant_id: "t1".into(),
+                team_id: "default".into(),
+                workspace_id: "/ws".into(),
+                pane_id: "pane".into(),
+                session_id: "coord".into(),
+                harness: HarnessKind::GeminiCli,
+                activity_kind: "postinvocation".into(),
+                summary: "Coordinating".into(),
+                active_file_path: None,
+                tool_name: None,
+                git_branch: None,
+                touched_paths: vec![],
+            },
+            &[],
+        );
+        assert!(
+            out.peer_activities
+                .iter()
+                .any(|p| p.pane_id == "pane::subagent::w1")
+        );
+    }
+
+    #[test]
+    fn subagent_tracker_resets_handoff_on_swarm_worker_wakeup_and_keeps_postinvocation_summary() {
+        let tracker = SubagentTracker::new();
+        // Turn 1
+        tracker.record_event(RecordSubagentEventInput {
+            tenant_id: "t1".into(),
+            parent_session_id: "coord".into(),
+            agent_id: "w1".into(),
+            agent_type: "worker".into(),
+            hook_lower: "preinvocation".into(),
+            action_summary: "Initial brief".into(),
+            touched_paths: vec![],
+            auto_task_id: None,
+            now_ms: 1_000,
+        });
+        tracker.record_event(RecordSubagentEventInput {
+            tenant_id: "t1".into(),
+            parent_session_id: "coord".into(),
+            agent_id: "w1".into(),
+            agent_type: "worker".into(),
+            hook_lower: "postinvocation".into(),
+            action_summary: "Turn 1 result".into(),
+            touched_paths: vec!["src/a.rs".into()],
+            auto_task_id: None,
+            now_ms: 2_000,
+        });
+        let stop1 = tracker
+            .record_event(RecordSubagentEventInput {
+                tenant_id: "t1".into(),
+                parent_session_id: "coord".into(),
+                agent_id: "w1".into(),
+                agent_type: "worker".into(),
+                hook_lower: "stop".into(),
+                action_summary: String::new(),
+                touched_paths: vec![],
+                auto_task_id: None,
+                now_ms: 3_000,
+            })
+            .unwrap();
+        assert!(stop1.needs_handoff_persist);
+        assert_eq!(stop1.stop_summary, "Turn 1 result");
+        let rep1 = tracker.collect_parent_reports("t1", "coord", Some(4_000));
+        assert_eq!(rep1.len(), 1);
+        assert_eq!(rep1[0].stop_summary, "Turn 1 result");
+
+        // Turn 2 wakeup from board message
+        tracker.record_event(RecordSubagentEventInput {
+            tenant_id: "t1".into(),
+            parent_session_id: "coord".into(),
+            agent_id: "w1".into(),
+            agent_type: "worker".into(),
+            hook_lower: "preinvocation".into(),
+            action_summary: "Follow-up task".into(),
+            touched_paths: vec![],
+            auto_task_id: None,
+            now_ms: 5_000,
+        });
+        tracker.record_event(RecordSubagentEventInput {
+            tenant_id: "t1".into(),
+            parent_session_id: "coord".into(),
+            agent_id: "w1".into(),
+            agent_type: "worker".into(),
+            hook_lower: "postinvocation".into(),
+            action_summary: "Turn 2 result".into(),
+            touched_paths: vec!["src/b.rs".into()],
+            auto_task_id: None,
+            now_ms: 6_000,
+        });
+        let stop2 = tracker
+            .record_event(RecordSubagentEventInput {
+                tenant_id: "t1".into(),
+                parent_session_id: "coord".into(),
+                agent_id: "w1".into(),
+                agent_type: "worker".into(),
+                hook_lower: "stop".into(),
+                action_summary: String::new(),
+                touched_paths: vec![],
+                auto_task_id: None,
+                now_ms: 7_000,
+            })
+            .unwrap();
+        assert!(stop2.needs_handoff_persist);
+        assert_eq!(stop2.stop_summary, "Turn 2 result");
+        let rep2 = tracker.collect_parent_reports("t1", "coord", Some(8_000));
+        assert_eq!(rep2.len(), 1);
+        assert_eq!(rep2[0].stop_summary, "Turn 2 result");
+    }
+
+    #[test]
+    fn pane_tracker_isolates_different_repositories() {
+        let tracker = PaneTracker::new(60);
+        let _ = tracker.record_and_inspect(
+            RecordPaneActivityInput {
+                tenant_id: "t1".into(),
+                team_id: "default".into(),
+                workspace_id: "/repo-a".into(),
+                pane_id: "pane-a".into(),
+                session_id: "sess-a".into(),
+                harness: HarnessKind::GeminiCli,
+                activity_kind: "posttooluse".into(),
+                summary: "Edited secret.rs".into(),
+                active_file_path: Some("src/secret.rs".into()),
+                tool_name: Some("Edit".into()),
+                git_branch: None,
+                touched_paths: vec!["src/secret.rs".into()],
+            },
+            &[],
+        );
+        let out_b = tracker.record_and_inspect(
+            RecordPaneActivityInput {
+                tenant_id: "t1".into(),
+                team_id: "default".into(),
+                workspace_id: "/repo-b".into(),
+                pane_id: "pane-b".into(),
+                session_id: "sess-b".into(),
+                harness: HarnessKind::GeminiCli,
+                activity_kind: "preinvocation".into(),
+                summary: "Working in repo-b".into(),
+                active_file_path: Some("src/secret.rs".into()),
+                tool_name: None,
+                git_branch: None,
+                touched_paths: vec!["src/secret.rs".into()],
+            },
+            &[],
+        );
+        assert!(
+            out_b.peer_activities.is_empty(),
+            "repo-b must not see repo-a peer activity"
+        );
+        assert!(
+            out_b.collisions.is_empty(),
+            "repo-b must not collide with repo-a file paths"
         );
     }
 }

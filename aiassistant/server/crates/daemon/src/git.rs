@@ -140,6 +140,10 @@ async fn git_stdout(cwd: &Path, args: &[&str]) -> Option<String> {
         return None;
     }
     let output = Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
         .arg("-C")
         .arg(cwd)
         .args(args)

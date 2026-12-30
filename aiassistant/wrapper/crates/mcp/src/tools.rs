@@ -39,7 +39,7 @@ pub fn aa_discover_tool_definition() -> Value {
 pub fn aa_exec_tool_definition() -> Value {
     json!({
         "name": "aa_exec",
-        "description": "Execute 1..N Agentic Assistant actions in one round-trip (resources: memory, graph, task, note, rule, handoff, activity, status).",
+        "description": "Execute 1..N Agentic Assistant actions in one round-trip (resources: memory, graph, task, note, forum, dm, rule, handoff, activity, status). Use `forum` for intra-repo coordination/context/plans (operator-monitored); use `dm` strictly for unicast point-to-point messages (intra- or inter-repo).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -77,7 +77,9 @@ pub fn discover_catalog(query: Option<&str>) -> Value {
         json!({ "resource": "memory", "verbs": ["search", "list", "create", "update", "delete"], "mode": "ea+dev", "http": "GET/POST /api/v1/memories", "summary": "Preferences, facts, and DEV preferred-library notes" }),
         json!({ "resource": "task", "verbs": ["list", "create", "update", "complete", "delete"], "mode": "tpm", "http": "GET/POST /api/v1/tasks", "summary": "Worktree-shared Kanban tasks (.TODO/.PLAN + 5m Done age-off)" }),
         json!({ "resource": "note", "verbs": ["create", "list"], "mode": "ea+tpm", "http": "POST /api/v1/tasks/{id}/notes", "summary": "Task/session notes" }),
-        json!({ "resource": "handoff", "verbs": ["list", "handoff", "claim"], "mode": "ea+tpm", "http": "GET/POST /api/v1/handoffs", "summary": "Cross-harness agent handoff packages" }),
+        json!({ "resource": "forum", "verbs": ["topics", "posts", "post", "list", "read", "create"], "mode": "ea+tpm", "http": "GET/POST /api/v1/forums/topics | GET/POST /api/v1/forums/posts", "summary": "Intra-repo message boards for context, memories, tasks, plans, swarm updates, and pinned operator directives (strictly repo-scoped)" }),
+        json!({ "resource": "dm", "verbs": ["send", "inbox", "ack", "list"], "mode": "ea+tpm", "http": "GET/POST /api/v1/dms | POST /api/v1/dms/{id}/ack", "summary": "Unicast point-to-point Direct Messages (intra- or inter-repo; broadcast forbidden—use repo forum instead)" }),
+        json!({ "resource": "handoff", "verbs": ["list", "handoff", "claim"], "mode": "ea+tpm", "http": "GET/POST /api/v1/handoffs", "summary": "Cross-harness agent handoff packages (unicast crosses repos; unaddressed stays intra-repo)" }),
         json!({ "resource": "rule", "verbs": ["list", "create"], "mode": "tpm", "http": "GET/POST /api/v1/rules", "summary": "Architectural rules & doc watches" }),
         json!({ "resource": "activity", "verbs": ["list"], "mode": "tpm", "http": "GET /api/v1/panes", "summary": "Live cross-pane activity radar" }),
         json!({ "resource": "status", "verbs": ["get", "update"], "mode": "all", "http": "GET/PATCH /api/v1/modes | GET /api/v1/utcp", "summary": "Toggle ea/tpm/dev modes or fetch UTCP manual" }),
@@ -103,14 +105,14 @@ pub fn discover_catalog(query: Option<&str>) -> Value {
 pub fn assistant_tool_definition() -> Value {
     json!({
         "name": "assistant",
-        "description": "Unified Agentic Assistant (EA + TPM + DEV) action across memories, code graph, tasks, notes, rules, proposals, packages, doc watches, handoffs, pane activities, and status.",
+        "description": "Unified Agentic Assistant (EA + TPM + DEV) action across memories, code graph, tasks, notes, intra-repo forums, unicast DMs, rules, proposals, packages, doc watches, handoffs, pane activities, and status. Use `forum` for intra-repo context/plans/tasks and `dm` strictly for unicast point-to-point messages.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "resource": {
                     "type": "string",
                     "enum": [
-                        "memory", "graph", "task", "note", "rule", "proposal",
+                        "memory", "graph", "task", "note", "forum", "dm", "rule", "proposal",
                         "package", "doc_watch", "handoff", "activity", "status"
                     ],
                     "description": "Target assistant resource"
@@ -119,7 +121,8 @@ pub fn assistant_tool_definition() -> Value {
                     "type": "string",
                     "enum": [
                         "search", "list", "get", "scan", "create", "update",
-                        "delete", "claim", "complete", "handoff", "distill"
+                        "delete", "claim", "complete", "handoff", "distill",
+                        "topics", "posts", "post", "read", "send", "inbox", "ack"
                     ],
                     "description": "Operation verb to execute"
                 },
