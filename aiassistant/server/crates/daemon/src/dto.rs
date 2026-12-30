@@ -466,6 +466,8 @@ pub struct PaneActivityDto {
     pub id: Uuid,
     /// Pane identifier (`ORCA_PANE_KEY` or editor pane ID).
     pub pane_id: String,
+    /// Workspace root path the pane reported (empty when unknown).
+    pub workspace_id: String,
     /// Session identifier.
     pub session_id: String,
     /// Harness slug (`claude`, `opencode`, `codex`, `cli`).
@@ -495,6 +497,7 @@ impl From<&PaneSnapshot> for PaneActivityDto {
         Self {
             id: p.id,
             pane_id: p.pane_id.clone(),
+            workspace_id: p.workspace_id.clone(),
             session_id: p.session_id.clone(),
             harness: harness_slug(p.harness).to_string(),
             harness_kind: p.harness.as_i32(),

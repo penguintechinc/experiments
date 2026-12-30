@@ -110,6 +110,7 @@ export type ActivityItem = {
   tool_name?: string | null
   git_branch?: string | null
   touched_paths?: string[]
+  workspace_id?: string | null
   occurred_at?: string
   occurred_at_unix_ms?: number
 }
@@ -1758,6 +1759,37 @@ export function selectBoardIdByBranch(
 }
 
 /**
+ * Keeps only items labelled for the current board/workspace. Tasks must match `activeBoardId`;
+ * handoffs must reference a task on that board; activities must report the workspace path.
+ * Unlabelled items and everything when no board/workspace is active are dropped.
+ */
+export function scopeItemsToBoard(params: {
+  tasks: readonly TaskItem[]
+  handoffs: readonly HandoffItem[]
+  activities: readonly ActivityItem[]
+  activeBoardId: string | null
+  workspacePath: string | null
+}): { tasks: TaskItem[]; handoffs: HandoffItem[]; activities: ActivityItem[] } {
+  const { tasks, handoffs, activities, activeBoardId, workspacePath } = params
+  if (!activeBoardId) {
+    return { tasks: [], handoffs: [], activities: [] }
+  }
+  const boardTasks = tasks.filter(t => t.board_id === activeBoardId)
+  const boardTaskIds = new Set(boardTasks.map(t => t.id))
+  const scopedHandoffs = handoffs.filter(h =>
+    (h.task_ids ?? []).some(id => boardTaskIds.has(id)),
+  )
+  const normWs = workspacePath ? normalizePathForCompare(workspacePath) : null
+  const scopedActivities = normWs
+    ? activities.filter(a => {
+        const ws = typeof a.workspace_id === 'string' ? a.workspace_id.trim() : ''
+        return ws.length > 0 && normalizePathForCompare(ws) === normWs
+      })
+    : []
+  return { tasks: boardTasks, handoffs: scopedHandoffs, activities: scopedActivities }
+}
+
+/**
  * Filters out expired `done` tasks client-side whenever `expires_in_secs <= 0` or age exceeds `doneRetentionSecs`.
  */
 export function filterActiveTasks(
@@ -2126,12 +2158,16 @@ async function buildPanelSnapshot(params: {
   }
 
   const autoMatchedBoardId = autoMatch.matched ? autoMatch.boardId : branchBoardId
-  const boardScopedTasks = activeBoardId
-    ? rawTasks.filter(t => !t.board_id || t.board_id === activeBoardId)
-    : rawTasks
-  const tasks = filterActiveTasks(boardScopedTasks, doneRetentionSecs, fetchedAtMs)
-  const handoffs = extractArrayField<HandoffItem>(handoffsRaw, 'handoffs').slice(0, 40)
-  const activities = extractArrayField<ActivityItem>(activitiesRaw, 'activities').slice(0, 40)
+  const scoped = scopeItemsToBoard({
+    tasks: rawTasks,
+    handoffs: extractArrayField<HandoffItem>(handoffsRaw, 'handoffs'),
+    activities: extractArrayField<ActivityItem>(activitiesRaw, 'activities'),
+    activeBoardId,
+    workspacePath: displayWorkspacePath,
+  })
+  const tasks = filterActiveTasks(scoped.tasks, doneRetentionSecs, fetchedAtMs)
+  const handoffs = scoped.handoffs.slice(0, 40)
+  const activities = scoped.activities.slice(0, 40)
 
   return {
     url: baseUrl,

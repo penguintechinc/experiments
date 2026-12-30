@@ -9,6 +9,7 @@ import activate, {
   matchWorkspaceEntry,
   parseGitRemoteSlug,
   resolveGitRepoIdentity,
+  scopeItemsToBoard,
   selectActiveBoardId,
   selectBoardIdByBranch,
   type BoardItem,
@@ -505,5 +506,76 @@ describe('activate + getSnapshot end-to-end board switching', () => {
         process.env.AA_EDGE_JWT = prevEdgeJwt
       }
     }
+  })
+})
+
+describe('scopeItemsToBoard', () => {
+  const taskOn = (id: string, boardId: string | null): TaskItem =>
+    ({ id, board_id: boardId, status: 'todo', title: id, assigned_to: 'claude' }) as unknown as TaskItem
+  const handoffFor = (id: string, taskIds: string[]) =>
+    ({ id, task_ids: taskIds }) as unknown as import('../src/worker.ts').HandoffItem
+  const activityFor = (id: string, workspaceId: string | null | undefined) =>
+    ({ id, workspace_id: workspaceId }) as unknown as import('../src/worker.ts').ActivityItem
+
+  it('keeps only tasks on the active board, with linked handoffs and workspace-matched activities', () => {
+    const out = scopeItemsToBoard({
+      tasks: [taskOn('t1', 'b1'), taskOn('t2', 'b2')],
+      handoffs: [handoffFor('h1', ['t1']), handoffFor('h2', ['t2'])],
+      activities: [activityFor('a1', '/repo/a'), activityFor('a2', '/repo/b')],
+      activeBoardId: 'b1',
+      workspacePath: '/repo/a',
+    })
+    assert.deepEqual(out.tasks.map(t => t.id), ['t1'])
+    assert.deepEqual(out.handoffs.map(h => h.id), ['h1'])
+    assert.deepEqual(out.activities.map(a => a.id), ['a1'])
+  })
+
+  it('returns empty lists when no board is active', () => {
+    const out = scopeItemsToBoard({
+      tasks: [taskOn('t1', 'b1'), taskOn('t2', null)],
+      handoffs: [handoffFor('h1', ['t1'])],
+      activities: [activityFor('a1', '/repo/a')],
+      activeBoardId: null,
+      workspacePath: '/repo/a',
+    })
+    assert.deepEqual(out, { tasks: [], handoffs: [], activities: [] })
+  })
+
+  it('hides unlabelled tasks, handoffs on them, and unlabelled activities', () => {
+    const out = scopeItemsToBoard({
+      tasks: [taskOn('t1', null), taskOn('t2', undefined as unknown as null)],
+      handoffs: [handoffFor('h1', ['t1'])],
+      activities: [activityFor('a1', null), activityFor('a2', '   '), activityFor('a3', undefined)],
+      activeBoardId: 'b1',
+      workspacePath: '/repo/a',
+    })
+    assert.deepEqual(out.tasks, [])
+    assert.deepEqual(out.handoffs, [])
+    assert.deepEqual(out.activities, [])
+  })
+
+  it('hides tasks, handoffs, and activities belonging to another board or workspace', () => {
+    const out = scopeItemsToBoard({
+      tasks: [taskOn('t-other', 'b2')],
+      handoffs: [handoffFor('h-other', ['t-other'])],
+      activities: [activityFor('a-other', '/repo/b')],
+      activeBoardId: 'b1',
+      workspacePath: '/repo/a',
+    })
+    assert.deepEqual(out.tasks, [])
+    assert.deepEqual(out.handoffs, [])
+    assert.deepEqual(out.activities, [])
+  })
+
+  it('hides activities when no workspace path is known', () => {
+    const out = scopeItemsToBoard({
+      tasks: [taskOn('t1', 'b1')],
+      handoffs: [],
+      activities: [activityFor('a1', '/repo/a')],
+      activeBoardId: 'b1',
+      workspacePath: null,
+    })
+    assert.deepEqual(out.activities, [])
+    assert.deepEqual(out.tasks.map(t => t.id), ['t1'])
   })
 })

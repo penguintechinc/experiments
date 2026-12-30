@@ -1467,8 +1467,9 @@
         const snap = state.snapshot
         const boardId = state.selectedBoardId || snap.activeBoardId
         const raw = Array.isArray(snap.tasks) ? snap.tasks : []
+        if (!boardId) return []
         return raw.filter(task => {
-          if (boardId && task.board_id && task.board_id !== boardId) {
+          if (task.board_id !== boardId) {
             return false
           }
           if (columnForStatus(task.status) === 'done') {
@@ -1652,7 +1653,7 @@
           boardSelect.value = state.selectedBoardId
         }
 
-        const allTasks = Array.isArray(snap.tasks) ? snap.tasks : []
+        const allTasks = getBoardTasks(Date.now())
         const defaultAssignees = ['claude', 'codex', 'agy', 'opencode', 'orca', 'human']
         const assigneeSet = {}
         for (let i = 0; i < defaultAssignees.length; i++) {
