@@ -87,8 +87,9 @@ main() {
     shift
     case "$subcmd" in
       plugin|mcp|harness|kube|ps|stop|clean|daemon|session|upgrade) ;;
+      cleanup|prune) subcmd="clean" ;;
       *)
-        printf 'gwshell-wsl-entry: unsupported subcommand %s (expected plugin, mcp, harness, kube, ps, stop, clean, daemon, session, or upgrade)\n' "$subcmd" >&2
+        printf 'gwshell-wsl-entry: unsupported subcommand %s (expected plugin, mcp, harness, kube, ps, stop, clean, cleanup, prune, daemon, session, or upgrade)\n' "$subcmd" >&2
         exit 2
         ;;
     esac

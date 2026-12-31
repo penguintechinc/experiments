@@ -50,8 +50,14 @@ pub fn terminate_process(pid: u32) -> Result<(), String> {
     Err(format!("failed to send SIGTERM to pid {pid}: {err}"))
 }
 
+/// Grace period before an orphaned `running` record with no reported PID may be reaped.
+pub const STARTING_GRACE_SECS: u64 = 60;
+
 /// Scans `sandboxes` and cleans dead, exited, or age-expired entries.
 ///
+/// When `all` is `true`, removes all `exited`/`stopped` entries and dead-PID
+/// `running` entries immediately, while sparing freshly registering sandboxes
+/// (`status == "running"` and `pid == None`) for [`STARTING_GRACE_SECS`].
 /// Removes stale proxy handles and per-sandbox socket directories, logs counts
 /// via `tracing::info!`, and returns `(examined, cleaned, skipped)`.
 pub fn reap_sandboxes(
@@ -69,7 +75,13 @@ pub fn reap_sandboxes(
         let stale_by_age = age_secs >= max_age_secs;
 
         let should_clean = if all {
-            !alive || entry.record.status != "running"
+            if entry.record.status != "running" {
+                !alive
+            } else if entry.record.pid.is_some() {
+                !alive
+            } else {
+                age_secs >= STARTING_GRACE_SECS
+            }
         } else if entry.record.pid.is_some() {
             !alive
         } else {
@@ -126,4 +138,135 @@ pub fn reap_sandboxes(
     let skipped = examined.saturating_sub(cleaned);
     tracing::info!(examined, cleaned, skipped, "sandbox reaper sweep complete");
     (examined, cleaned, skipped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gshell_core::ipc::SandboxRecord;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    fn make_sandbox(id: &str, status: &str, pid: Option<u32>, age_secs: u64) -> ManagedSandbox {
+        let now = unix_time_secs();
+        let ts = now.saturating_sub(age_secs);
+        ManagedSandbox {
+            record: SandboxRecord {
+                sandbox_id: id.to_string(),
+                name: None,
+                pid,
+                workdir: "/tmp/ws".to_string(),
+                policy_path: "/tmp/policy.yaml".to_string(),
+                egress_uds: None,
+                egress_tcp: None,
+                hmac_secret_redacted: "abcd****wxyz".to_string(),
+                created_at_secs: ts,
+                last_activity_secs: ts,
+                status: status.to_string(),
+                agent: Some("claude".to_string()),
+                orca: None,
+                gshell_version: Some("0.1.0".to_string()),
+                guest_fingerprint: None,
+                features: Vec::new(),
+            },
+            proxy: None,
+            mcp_bridge: None,
+            mcp_gateway: None,
+            git_sign: None,
+            kube_proxy: None,
+            orca_bot_rpc: None,
+            orca_bot_mcp: None,
+            git_cred: None,
+            socket_dir: PathBuf::from(format!("/nonexistent/gshell-reaper-test-{id}")),
+            policy_overlays: Vec::new(),
+            no_overlays: false,
+            extra_binary_aliases: BTreeMap::new(),
+            agent_kind: None,
+            policy_stamp: Vec::new(),
+        }
+    }
+
+    fn exited_child_pid() -> u32 {
+        let mut child = Command::new("true").spawn().expect("spawn true");
+        let pid = child.id();
+        let _ = child.wait().expect("wait true");
+        pid
+    }
+
+    #[test]
+    fn test_reap_all_removes_exited_stopped_and_dead_running() {
+        let dead_pid = exited_child_pid();
+        let live_pid = std::process::id();
+        let mut map = BTreeMap::new();
+        map.insert(
+            "gs-exited".into(),
+            make_sandbox("gs-exited", "exited", None, 0),
+        );
+        map.insert(
+            "gs-stopped".into(),
+            make_sandbox("gs-stopped", "stopped", None, 0),
+        );
+        map.insert(
+            "gs-dead".into(),
+            make_sandbox("gs-dead", "running", Some(dead_pid), 0),
+        );
+        map.insert(
+            "gs-live".into(),
+            make_sandbox("gs-live", "running", Some(live_pid), 0),
+        );
+
+        let (examined, cleaned, skipped) = reap_sandboxes(&mut map, 3600, true);
+        assert_eq!((examined, cleaned, skipped), (4, 3, 1));
+        assert!(map.contains_key("gs-live"));
+        assert!(!map.contains_key("gs-exited"));
+        assert!(!map.contains_key("gs-stopped"));
+        assert!(!map.contains_key("gs-dead"));
+    }
+
+    #[test]
+    fn test_reap_all_spares_freshly_starting_and_reaps_abandoned() {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "gs-starting".into(),
+            make_sandbox("gs-starting", "running", None, 0),
+        );
+        map.insert(
+            "gs-abandoned".into(),
+            make_sandbox("gs-abandoned", "running", None, STARTING_GRACE_SECS + 5),
+        );
+
+        let (examined, cleaned, skipped) = reap_sandboxes(&mut map, 3600, true);
+        assert_eq!((examined, cleaned, skipped), (2, 1, 1));
+        assert!(map.contains_key("gs-starting"));
+        assert!(!map.contains_key("gs-abandoned"));
+    }
+
+    #[test]
+    fn test_reap_age_filtered_preserves_recent_inactive_and_removes_expired_and_dead() {
+        let dead_pid = exited_child_pid();
+        let mut map = BTreeMap::new();
+        map.insert(
+            "gs-recent-exited".into(),
+            make_sandbox("gs-recent-exited", "exited", None, 10),
+        );
+        map.insert(
+            "gs-recent-stopped".into(),
+            make_sandbox("gs-recent-stopped", "stopped", None, 10),
+        );
+        map.insert(
+            "gs-old-exited".into(),
+            make_sandbox("gs-old-exited", "exited", None, 3700),
+        );
+        map.insert(
+            "gs-dead-pid".into(),
+            make_sandbox("gs-dead-pid", "running", Some(dead_pid), 0),
+        );
+
+        let (examined, cleaned, skipped) = reap_sandboxes(&mut map, 3600, false);
+        assert_eq!((examined, cleaned, skipped), (4, 2, 2));
+        assert!(map.contains_key("gs-recent-exited"));
+        assert!(map.contains_key("gs-recent-stopped"));
+        assert!(!map.contains_key("gs-old-exited"));
+        assert!(!map.contains_key("gs-dead-pid"));
+    }
 }

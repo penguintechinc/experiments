@@ -154,4 +154,7 @@ test('parsePs retains outdated metadata while stripping secrets, and new command
   const cmdIds = manifest.contributes.commands.map((c) => c.id)
   assert.ok(cmdIds.includes('gvisor-sandboxes.reload-policy'))
   assert.ok(cmdIds.includes('gvisor-sandboxes.upgrade-sandboxes'))
+  assert.ok(cmdIds.includes('gvisor-sandboxes.clean'))
+  const eventNames = manifest.contributes.events.map((e) => e.on)
+  assert.ok(eventNames.includes('workspace.changed'))
 })

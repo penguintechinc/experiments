@@ -338,3 +338,141 @@ test('sandboxes.upgrade keeps failed resumptions in pendingResume', async () => 
   assert.match(res.message, /NOT resumed \(session s2\)/)
   assert.deepEqual(f.world.storage.pendingResume.map((p) => p.sessionId), ['s2'])
 })
+
+test('inactiveCount includes exited native chats and clean removes exited and stopped only', async () => {
+  const running = sandbox(1, { status: 'running' })
+  const exited = sandbox(2, { status: 'exited', pid: null })
+  const stopped = sandbox(3, { status: 'stopped', pid: null })
+  const exitedChat = sandbox(4, { status: 'exited', pid: null, orca: { pane_key: null } })
+  const f = fixture({ sandboxes: [running, exited, stopped, exitedChat] })
+
+  const before = await f.controller.state()
+  assert.equal(before.inactiveCount, 3)
+  assert.equal(before.nativeChatRunning, 0)
+
+  const res = await f.perform('clean')
+  assert.equal(res.ok, true, res.message)
+  assert.match(res.message, /Removed 3 exited\/stopped sandbox\(es\) \(1 active kept\)\./)
+  assert.deepEqual(f.world.sandboxes.map((s) => s.sandbox_id), [running.sandbox_id])
+
+  const after = await f.controller.state()
+  assert.equal(after.inactiveCount, 0)
+  const noop = await f.perform('clean')
+  assert.equal(noop.ok, true)
+  assert.equal(noop.message, 'No exited or stopped sandboxes to clean.')
+})
+
+test('clean refuses freshly starting sandboxes but allows abandoned pid:null entries', async () => {
+  const nowSecs = Math.floor(Date.now() / 1000)
+  const freshStarting = sandbox(1, { status: 'running', pid: null, created_at_secs: nowSecs })
+  const stopped = sandbox(2, { status: 'stopped', pid: null })
+  const blocked = fixture({ sandboxes: [freshStarting, stopped] })
+  const blockedRes = await blocked.perform('clean')
+  assert.equal(blockedRes.ok, false)
+  assert.match(blockedRes.message, /still starting/)
+  assert.equal(blocked.world.sandboxes.length, 2)
+
+  const abandoned = sandbox(3, { status: 'running', pid: null, created_at_secs: nowSecs - 120 })
+  const allowed = fixture({ sandboxes: [abandoned, sandbox(4, { status: 'exited', pid: null })] })
+  const allowedRes = await allowed.perform('clean')
+  assert.equal(allowedRes.ok, true, allowedRes.message)
+  assert.match(allowedRes.message, /Removed 1 exited\/stopped sandbox\(es\) \(1 active kept\)\./)
+})
+
+test('currentWorktree correlates open tabs, native chat via workdirTag, and hides paths/secrets', async () => {
+  const linkedSb = sandbox(1, {
+    name: 'claude-main',
+    agent: 'claude',
+    gshell_version: '0.2.0',
+    features: ['git_cred', 'kube_live_seed']
+  })
+  const nativeChat = sandbox(2, {
+    name: 'agy-chat',
+    agent: 'agy',
+    workdir: '/home/u/project/',
+    orca: { pane_key: null, workspace_id: null, worktree_id: null, tab_id: null }
+  })
+  const exitedSb = sandbox(3, { status: 'exited', pid: null })
+  const otherWs = sandbox(4, {
+    workdir: '/home/u/other',
+    orca: { pane_key: 'pane-4', workspace_id: 'ws2', worktree_id: 'ws2', tab_id: 't4' }
+  })
+  const context = {
+    workspaceId: 'ws1',
+    displayName: 'gvisor-sandbox',
+    branch: 'PenguinzTech/experiment/gvisor',
+    terminals: [
+      { id: 'term-1', title: 'Claude tab' },
+      { id: 'term-shell', title: 'zsh' }
+    ]
+  }
+  const f = fixture({
+    sandboxes: [linkedSb, nativeChat, exitedSb, otherWs],
+    agents: [{ terminalId: 'term-1', agent: 'claude', state: 'working', sessionId: 'sess-1' }],
+    context
+  })
+
+  const st = await f.controller.state()
+  const cw = st.currentWorktree
+  assert.ok(cw)
+  assert.equal(cw.displayName, 'gvisor-sandbox')
+  assert.equal(cw.branch, 'PenguinzTech/experiment/gvisor')
+  assert.equal(cw.inactiveSandboxes, 1)
+  assert.equal(cw.tabs.length, 2)
+  assert.equal(cw.tabs[0].sandbox.id, linkedSb.sandbox_id)
+  assert.equal(cw.tabs[0].sandbox.name, 'claude-main')
+  assert.equal(cw.tabs[0].sandbox.status, 'running')
+  assert.equal(cw.tabs[0].sandbox.gshellVersion, '0.2.0')
+  assert.deepEqual(cw.tabs[0].sandbox.features, ['git_cred', 'kube_live_seed'])
+  assert.equal(cw.tabs[0].sandbox.canRestart, true)
+  assert.equal(cw.tabs[1].sandbox, null)
+  assert.equal(cw.tabs[1].unattributed, false)
+  assert.equal(cw.otherSandboxes.length, 1)
+  assert.equal(cw.otherSandboxes[0].id, nativeChat.sandbox_id)
+  assert.equal(cw.otherSandboxes[0].isNativeChat, true)
+
+  const serialized = JSON.stringify(st)
+  for (const leak of ['hmac', 'abcd', 'sock', 'egress', '9999', 'policy', '/home/u', 'workdirTag']) {
+    assert.ok(!serialized.includes(leak), leak)
+  }
+})
+
+test('currentWorktree marks ambiguous agent tab as unattributed instead of no gVisor', async () => {
+  const s1 = sandbox(1, { agent: 'claude', orca: { pane_key: 'p1', workspace_id: 'ws1', worktree_id: 'ws1', tab_id: 'x1' } })
+  const s2 = sandbox(2, { agent: 'claude', orca: { pane_key: 'p2', workspace_id: 'ws1', worktree_id: 'ws1', tab_id: 'x2' } })
+  const context = {
+    workspaceId: 'ws1',
+    displayName: 'my-feature',
+    branch: 'main',
+    terminals: [{ id: 'term-1', title: 'Claude 1' }]
+  }
+  const f = fixture({
+    sandboxes: [s1, s2],
+    agents: [{ terminalId: 'term-1', agent: 'claude', state: 'done', sessionId: 's1' }],
+    context
+  })
+  const st = await f.controller.state()
+  assert.equal(st.currentWorktree.tabs[0].sandbox, null)
+  assert.equal(st.currentWorktree.tabs[0].unattributed, true)
+  assert.equal(st.currentWorktree.otherSandboxes.length, 2)
+})
+
+test('setFocusedContext posts state.changed and focusTerminal validates terminalId', async () => {
+  const f = fixture()
+  const nextCtx = {
+    workspaceId: 'ws1',
+    displayName: 'switched-wt',
+    branch: 'feature/x',
+    terminals: [{ id: 'term-9', title: 'Shell' }]
+  }
+  f.world.context = undefined
+  f.controller.setFocusedContext(nextCtx)
+  assert.equal(f.posts.length, 1)
+  const st = await f.controller.state()
+  assert.equal(st.currentWorktree.displayName, 'switched-wt')
+  assert.equal(st.currentWorktree.tabs[0].terminalId, 'term-9')
+
+  await assert.rejects(f.controller.focusTerminal({ terminalId: '' }), /Invalid/)
+  await f.controller.focusTerminal({ terminalId: 'term-9' })
+  assert.deepEqual(f.did('terminal.focus')[0][1], { terminalId: 'term-9' })
+})

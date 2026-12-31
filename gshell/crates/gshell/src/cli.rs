@@ -888,7 +888,7 @@ where
         }
         "ps" => parse_ps(rest),
         "stop" => parse_stop(rest),
-        "clean" => parse_clean(rest),
+        "clean" | "cleanup" | "prune" => parse_clean(rest),
         "logs" => parse_logs(rest),
         "policy" => parse_policy(rest),
         "tools" => parse_tools(rest),
@@ -1213,12 +1213,14 @@ fn parse_stop(args: &[String]) -> Result<CliCommand, String> {
     })
 }
 
-/// Parses `gshell clean [--max-age-hours <n>] [--all] [--json]`.
+/// Parses `gshell clean [--max-age-hours <n>] [--all] [--json]` (aliases: `cleanup`, `prune`).
 ///
-/// Defaults `--max-age-hours` to 24 when omitted.
+/// Deletes all exited, stopped, and dead-PID sandboxes by default (`all = true`).
+/// Passing `--max-age-hours <n>` without `--all` enables age-filtered reaping.
 fn parse_clean(args: &[String]) -> Result<CliCommand, String> {
     let mut max_age_hours = 24u64;
-    let mut all = false;
+    let mut max_age_explicit = false;
+    let mut all_explicit = false;
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
@@ -1229,13 +1231,15 @@ fn parse_clean(args: &[String]) -> Result<CliCommand, String> {
                 max_age_hours = raw
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --max-age-hours value: {raw}"))?;
+                max_age_explicit = true;
             }
-            "--all" => all = true,
+            "--all" => all_explicit = true,
             "--json" => json = true,
             other => return Err(format!("unknown argument for `gshell clean`: {other}")),
         }
         i += 1;
     }
+    let all = all_explicit || !max_age_explicit;
     Ok(CliCommand::Clean {
         max_age_hours,
         all,
@@ -2724,7 +2728,7 @@ pub fn usage_text() -> String {
         "  gshell ps [--json]",
         "  gshell stop <sandbox_id>",
         "  gshell session <ls|list|stop <name>|--all|clean> [--json]",
-        "  gshell clean [--max-age-hours <n>] [--all] [--json]",
+        "  gshell clean [--max-age-hours <n>] [--all] [--json]   (aliases: cleanup, prune; removes exited/stopped by default)",
         "  gshell logs [--sandbox <id>] [--limit <n>] [--json]",
         "  gshell policy lint [<policy.yaml>] [--overlay <path>...] [--no-overlays] [--json]",
         "  gshell tools <list|verify|sync|install> [<tool>] [--manifest <tools.yaml>]",
@@ -2781,4 +2785,63 @@ pub fn find_executable_on_path(binary: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_clean_defaults_aliases_and_flags() {
+        assert_eq!(
+            parse_cli(["clean"].into_iter().map(String::from)).expect("clean"),
+            CliCommand::Clean {
+                max_age_hours: 24,
+                all: true,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_cli(["cleanup", "--json"].into_iter().map(String::from)).expect("cleanup"),
+            CliCommand::Clean {
+                max_age_hours: 24,
+                all: true,
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_cli(["prune"].into_iter().map(String::from)).expect("prune"),
+            CliCommand::Clean {
+                max_age_hours: 24,
+                all: true,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_cli(
+                ["clean", "--max-age-hours", "12"]
+                    .into_iter()
+                    .map(String::from)
+            )
+            .expect("clean max-age"),
+            CliCommand::Clean {
+                max_age_hours: 12,
+                all: false,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_cli(
+                ["clean", "--max-age-hours", "12", "--all"]
+                    .into_iter()
+                    .map(String::from)
+            )
+            .expect("clean max-age all"),
+            CliCommand::Clean {
+                max_age_hours: 12,
+                all: true,
+                json: false,
+            }
+        );
+    }
 }

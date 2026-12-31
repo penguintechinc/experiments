@@ -516,6 +516,24 @@ fn prune_orphan_recovery_records(state_dir: &Path, sandboxes: &BTreeMap<String, 
     }
 }
 
+/// Removes orphan per-sandbox directories whose IDs are absent from `sandboxes`.
+fn prune_orphan_sandbox_dirs(state_dir: &Path, sandboxes: &BTreeMap<String, ManagedSandbox>) {
+    for subdir in ["sandboxes", "kube-seed", "kube-internal"] {
+        let root = state_dir.join(subdir);
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !sandboxes.contains_key(&name)
+                && entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false)
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
 /// Redacts an HMAC secret to its first 4 and last 4 characters for persistence.
 ///
 /// Never writes raw signing secrets to `sandboxes.json` or logs.
@@ -702,6 +720,7 @@ pub fn run_daemon(config: DaemonConfig, telemetry: TelemetryHandle) -> Result<()
                     guard.trim_audit_buffer();
                     if cleaned > 0 {
                         prune_orphan_recovery_records(&guard.config.state_dir, &guard.sandboxes);
+                        prune_orphan_sandbox_dirs(&guard.config.state_dir, &guard.sandboxes);
                         if let Err(err) = guard.sync_and_persist() {
                             tracing::error!(error = %err, "failed persisting state after reap");
                         }
@@ -1037,17 +1056,11 @@ fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -> Daem
         DaemonRequest::CleanSandboxes { max_age_secs, all } => {
             let (examined, cleaned, skipped) =
                 reaper::reap_sandboxes(&mut guard.sandboxes, max_age_secs, all);
-            if cleaned > 0 {
+            if cleaned > 0 || all {
                 prune_orphan_recovery_records(&guard.config.state_dir, &guard.sandboxes);
-                let kube_seed_root = guard.config.state_dir.join("kube-seed");
-                if let Ok(entries) = fs::read_dir(&kube_seed_root) {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        if !guard.sandboxes.contains_key(&name) {
-                            let _ = fs::remove_dir_all(entry.path());
-                        }
-                    }
-                }
+                prune_orphan_sandbox_dirs(&guard.config.state_dir, &guard.sandboxes);
+            }
+            if cleaned > 0 {
                 if let Err(err) = guard.sync_and_persist() {
                     return DaemonResponse::Error { message: err };
                 }

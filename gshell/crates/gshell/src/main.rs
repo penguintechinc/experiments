@@ -336,9 +336,11 @@ fn cmd_stop(sandbox_id: &str) -> Result<i32, String> {
 
 /// Triggers stale sandbox reaping on `gshelld` (`gshell clean`).
 ///
-/// Reports examined, cleaned, and skipped counts in text or JSON.
+/// Cleans stale persistent session bundles first, then sweeps exited, stopped,
+/// or age-expired sandbox records and reports counts in text or JSON.
 fn cmd_clean(max_age_hours: u64, all: bool, json_out: bool) -> Result<i32, String> {
     let sock = default_control_socket_path();
+    let stale_sessions_cleaned = session::clean_stale_sessions(&sock).unwrap_or(0);
     match send_daemon_request(
         &sock,
         &DaemonRequest::CleanSandboxes {
@@ -358,11 +360,18 @@ fn cmd_clean(max_age_hours: u64, all: bool, json_out: bool) -> Result<i32, Strin
                         "examined": examined,
                         "cleaned": cleaned,
                         "skipped": skipped,
+                        "stale_sessions_cleaned": stale_sessions_cleaned,
                     }))
                     .map_err(|e| format!("failed serializing clean report: {e}"))?
                 );
+            } else if stale_sessions_cleaned > 0 {
+                println!(
+                    "Cleaned {cleaned} exited/stopped sandbox(es) and {stale_sessions_cleaned} stale session(s) (examined={examined} cleaned={cleaned} skipped={skipped} stale_sessions_cleaned={stale_sessions_cleaned})"
+                );
             } else {
-                println!("examined={examined} cleaned={cleaned} skipped={skipped}");
+                println!(
+                    "Cleaned {cleaned} exited/stopped sandbox(es) (examined={examined} cleaned={cleaned} skipped={skipped})"
+                );
             }
             Ok(0)
         }
