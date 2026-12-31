@@ -120,13 +120,14 @@ export function isWorkspaceContext(value) {
   )
 }
 
-function toTabSandbox(record, link, overrides, platform, isWrapperOverride) {
+function toTabSandbox(record, link, overrides, platform, isWrapperOverride, sessionKey = null) {
   const linked = Boolean(link?.linked)
   const canRestart =
-    linked &&
-    Boolean(link.sessionId) &&
-    typeof isWrapperOverride === 'function' &&
-    isWrapperOverride(overrides, link.agent, platform)
+    Boolean(sessionKey) ||
+    (linked &&
+      Boolean(link.sessionId) &&
+      typeof isWrapperOverride === 'function' &&
+      isWrapperOverride(overrides, link.agent, platform))
   return {
     id: record.id,
     name: record.name ?? null,
@@ -139,6 +140,7 @@ function toTabSandbox(record, link, overrides, platform, isWrapperOverride) {
     outdatedReason: record.outdatedReason ?? null,
     features: Array.isArray(record.features) ? record.features : [],
     isNativeChat: isNativeChat(record),
+    sessionKey,
     canRestart,
     canStartFresh: linked
   }
@@ -156,6 +158,7 @@ export function resolveWorktreeTabs({
   workspaces = [],
   agents = [],
   sessions = new Map(),
+  persistentSessions = new Map(),
   links = {},
   overrides = null,
   platform = process.platform,
@@ -257,14 +260,30 @@ export function resolveWorktreeTabs({
 
   const otherSandboxes = runningWorktree
     .filter((r) => !matchedSandboxIds.has(r.id))
-    .map((r) => toTabSandbox(r, sessions.get(r.id), overrides, platform, isWrapperOverride))
+    .map((r) =>
+      toTabSandbox(
+        r,
+        sessions.get(r.id),
+        overrides,
+        platform,
+        isWrapperOverride,
+        persistentSessions.get(r.id) ?? null
+      )
+    )
   const otherNonNative = otherSandboxes.filter((s) => !s.isNativeChat)
 
   const tabs = terminals.map((t) => {
     const agentRow = agentByTerminal.get(t.id) ?? null
     const matched = matchedByTerminal.get(t.id) ?? null
     const sandbox = matched
-      ? toTabSandbox(matched, sessions.get(matched.id), overrides, platform, isWrapperOverride)
+      ? toTabSandbox(
+          matched,
+          sessions.get(matched.id),
+          overrides,
+          platform,
+          isWrapperOverride,
+          persistentSessions.get(matched.id) ?? null
+        )
       : null
     const unattributed =
       !sandbox &&

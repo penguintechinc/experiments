@@ -2,7 +2,7 @@
 // allow list, so secret prefixes and socket, proxy and policy paths never leave here.
 import { createHash } from 'node:crypto'
 import { posix } from 'node:path'
-import { assertSandboxId, isSandboxId } from './ids.mjs'
+import { assertSandboxId, assertSessionKey, isSandboxId, isSessionKey } from './ids.mjs'
 
 const text = (v) => (typeof v === 'string' && v.length > 0 ? v : null)
 
@@ -55,6 +55,28 @@ export function parsePs(stdout) {
   return data.filter((r) => r && isSandboxId(r.sandbox_id)).map(toRecord)
 }
 
+export function parseSessionLs(stdout) {
+  let data
+  try {
+    data = JSON.parse(stdout)
+  } catch {
+    throw new Error('gshell session ls --json did not return JSON')
+  }
+  if (!Array.isArray(data)) throw new Error('gshell session ls --json did not return a list')
+  const map = new Map()
+  for (const item of data) {
+    if (
+      item &&
+      item.status === 'running' &&
+      isSandboxId(item.sandbox_id) &&
+      isSessionKey(item.session_key)
+    ) {
+      map.set(item.sandbox_id, item.session_key)
+    }
+  }
+  return map
+}
+
 /** An Orca launch without a terminal pane: a native chat session. */
 export const isNativeChat = (record) => Boolean(record.orca && !record.orca.paneKey)
 
@@ -62,6 +84,8 @@ export function createGshell({ run, bin }) {
   const call = async (args) => run(await bin(), args)
   return {
     ps: async () => parsePs(await call(['ps', '--json'])),
+    sessionLs: async () => parseSessionLs(await call(['session', 'ls', '--json'])),
+    sessionRestart: async (key) => void (await call(['session', 'restart', assertSessionKey(key)])),
     stop: async (id) => void (await call(['stop', assertSandboxId(id)])),
     // --all removes every exited, stopped, or dead-PID sandbox record.
     async clean() {

@@ -1,6 +1,7 @@
 // Identifiers and the gshell <-> Orca agent name mapping.
 
 export const SANDBOX_ID = /^gs-[0-9a-f]{12}$/
+export const SESSION_KEY = /^[a-z0-9][a-z0-9_-]{0,63}$/
 
 export function isSandboxId(value) {
   return typeof value === 'string' && SANDBOX_ID.test(value)
@@ -8,6 +9,15 @@ export function isSandboxId(value) {
 
 export function assertSandboxId(value) {
   if (!isSandboxId(value)) throw new Error('invalid sandbox id')
+  return value
+}
+
+export function isSessionKey(value) {
+  return typeof value === 'string' && SESSION_KEY.test(value)
+}
+
+export function assertSessionKey(value) {
+  if (!isSessionKey(value)) throw new Error('invalid session key')
   return value
 }
 

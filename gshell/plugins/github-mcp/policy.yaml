@@ -2,6 +2,8 @@ mcp_servers:
   github:
     transport: http
     url: https://api.githubcopilot.com/mcp/
+    headers:
+      X-MCP-Toolsets: default,actions
     auth:
       mode: github_oauth2
     isolation:
