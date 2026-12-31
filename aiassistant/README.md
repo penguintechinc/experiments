@@ -10,8 +10,9 @@ Cross-harness AI **Executive Assistant (EA)**, **Technical Program Manager / Kan
   - **EA**: Personal preferences, facts, notes, and cross-session semantic/FTS recall with cosine `>= 0.90` contradiction superseding.
   - **TPM**: Worktree-shared Kanban boards/tasks (with 5-minute `done` age-off and `.TODO`/`.PLAN` import), cross-pane collision radar, agent handoffs, architectural guardrails, doc watches, and team lessons.
   - **DEV**: Lightweight hybrid top-level code structure & library dependency graph (`repository -> crate/package/service -> library`), refreshed incrementally via SHA-256 manifest hashing on manifest edits and mutating `git`/`gh`/package-manager commands.
-- **First-Class Subagent Support & Crash Recovery**:
-  - Wires `SubagentStart`/`SubagentStop` and `agent_id` scoping across Kanban, RAG, DEV graph, and peer-collision radar.
+- **First-Class Subagent Support, Swarm Isolation & Crash Recovery**:
+  - Wires `SubagentStart`/`SubagentStop` and `agent_id` scoping across Kanban, RAG, DEV graph, and peer-collision radar, including Antigravity swarm sub-agent tracking.
+  - Enforces cross-repo isolation and adds intra-repo forums and unicast DMs for multi-agent coordination.
   - Tracks live subagent breadcrumbs (`touched_files`, `completed_actions`, `in_flight_action`), auto-detects stalled/crashed subagents, marks their Kanban card `blocked`, persists a DB handoff, and injects a `Subagent Progress / Crash Recovery` report into the parent session.
 - **Storage Backends**:
   - **Embedded SQLite (Default / Active)**: Zero-Docker local storage (`~/.local/share/agentic-assistant/aa.db` when `DB_TYPE`/`DATABASE_URL` are unset; WAL + FTS5 + pure-Rust exact cosine RRF).
