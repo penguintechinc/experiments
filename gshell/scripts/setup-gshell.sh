@@ -196,6 +196,10 @@ atomic_install() {
   local mode="$1" src="$2" dst="$3" dst_dir tmp
   dst_dir="$(dirname "$dst")"
   mkdir -p "$dst_dir"
+  if [ -f "$dst" ] && [ ! -L "$dst" ] && cmp -s "$src" "$dst"; then
+    chmod "$mode" "$dst" 2>/dev/null || true
+    return 0
+  fi
   tmp="$(mktemp "${dst_dir}/.$(basename "$dst").tmp.XXXXXX")"
   if ! install -m "$mode" "$src" "$tmp" || ! mv -f "$tmp" "$dst"; then
     rm -f "$tmp"
@@ -1545,7 +1549,8 @@ EOF
       prev_hashes="$(cat "$hash_file" 2>/dev/null || true)"
     fi
     if systemctl --user is-active --quiet penguintech-gshelld.service \
-      && [ -n "$prev_hashes" ] && [ "$cur_hashes" = "$prev_hashes" ]; then
+      && [ -n "$prev_hashes" ] && [ "$cur_hashes" = "$prev_hashes" ] \
+      && ! "${dest}/gshell" doctor 2>/dev/null | grep -qF "WARN: running gshelld"; then
       ok "gshelld unchanged; skipping restart"
       return 0
     fi
