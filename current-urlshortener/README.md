@@ -91,11 +91,14 @@ make dev                      # Start development environment
 
 ## 📖 Documentation
 
-- **Getting Started**: [docs/development/](docs/development/)
-- **API Reference**: [docs/api/](docs/api/)
-- **Deployment Guide**: [docs/deployment/](docs/deployment/)
-- **Architecture Overview**: [docs/architecture/](docs/architecture/)
-- **License Integration**: [docs/licensing/](docs/licensing/)
+| Guide | Contents |
+|---|---|
+| [docs/USAGE.md](docs/USAGE.md) | Feature overview and usage |
+| [docs/API.md](docs/API.md) | REST/gRPC API reference |
+| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Local development setup |
+| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) & [docs/KUBERNETES.md](docs/KUBERNETES.md) | Container and Kubernetes deployment |
+| [docs/TESTING.md](docs/TESTING.md) & [docs/PRE_COMMIT.md](docs/PRE_COMMIT.md) | Test suites and pre-commit checks |
+| [docs/APP_STANDARDS.md](docs/APP_STANDARDS.md) & [docs/STANDARDS.md](docs/STANDARDS.md) | Security, licensing, and engineering standards |
 
 ## 🤝 Contributing
 
