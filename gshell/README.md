@@ -43,7 +43,7 @@ make orca ORCA_ARGS="--agents claude,codex,agy --force"
 
 Orca plugin install (`make orca-plugin`, also run by `make setup` and `make update`): validates and installs the bundled cross-platform `integrations/orca-plugin` (`linux/amd64|arm64` via `systemd --user`, `macos/arm64` via `launchd`, and `windows/amd64|arm64` via `gwshell.exe` + WSL2 — installed on Windows with `gvisor-windows-sandbox\scripts\setup-orca-plugin.ps1`). The install never auto-approves. If Orca asks for approval, it prints the exact command to run yourself. Setup skips the plugin step with `--skip-orca-plugin`, and skips it when Orca is not running in the `make update` path.
 
-The plugin adds a **gVisor Sandboxes** panel to Orca. It offers Restart only when the sandbox matches exactly one Orca session and the agent's command override is its `gshell-wrap-*` wrapper; otherwise it offers Stop. After a restart or Start fresh it waits for a new sandbox and closes the terminal if none appears.
+The plugin adds a **gVisor Sandboxes** panel to Orca with a **Worktree** section showing the focused worktree's open tabs and their gVisor name/ID, status, version, features, and native-chat/unlinked worktree sandboxes, plus a **Clean up exited/stopped** button (and **gVisor Sandboxes: Clean Up Exited/Stopped Sandboxes** command). It offers Restart only when the sandbox matches exactly one Orca session and the agent's command override is its `gshell-wrap-*` wrapper; otherwise it offers Stop. After a restart or Start fresh it waits for a new sandbox and closes the terminal if none appears.
 
 Daemon service control (Linux, `systemd --user`): `make service-start`, `make service-stop`, `make service-restart`, `make service-status`. Stopping or restarting the service cuts network access for running sandboxes, so the target warns how many are running and they must be restarted afterwards. To keep the daemon running without a login session, optionally run `loginctl enable-linger $USER`.
 
@@ -231,7 +231,7 @@ gshell run --policy config/gshell/agent-policy.yaml --agent claude --mount /opt/
 gshell run --debug --policy config/gshell/agent-policy.yaml --agent claude  # or GSHELL_DEBUG=1 for verbose logs, systemd output & guest bridge warnings
 gshell ps --json
 gshell logs --sandbox <sandbox_id> --json
-gshell clean --all --json
+gshell clean --json                               # delete all exited, stopped, and dead-PID sandboxes + stale sessions (aliases: cleanup, prune; use --max-age-hours <n> for age filtering)
 gshell daemon stop
 ```
 

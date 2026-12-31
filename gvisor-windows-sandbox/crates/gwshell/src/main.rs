@@ -1368,7 +1368,7 @@ fn cmd_wsl_service(args: &[String], telemetry: &TelemetryHandle) -> Result<i32, 
 
 fn print_usage() {
     stdout_line(
-        "Usage: gwshell <run|resolve|doctor|install-shims|plugin|mcp|harness|kube|ps|stop|clean|daemon|session|upgrade|service> [--git-parent-repo <rw|ro|none>] [options] [-- <command> [args...]]",
+        "Usage: gwshell <run|resolve|doctor|install-shims|plugin|mcp|harness|kube|ps|stop|clean|cleanup|prune|daemon|session|upgrade|service> [--git-parent-repo <rw|ro|none>] [options] [-- <command> [args...]]",
     );
 }
 
@@ -1389,6 +1389,7 @@ fn main() -> ExitCode {
         "install-shims" => cmd_install_shims(rest),
         "plugin" | "mcp" | "harness" | "kube" | "ps" | "stop" | "clean" | "daemon" | "session"
         | "upgrade" => cmd_passthrough_gshell(sub, rest, &telemetry),
+        "cleanup" | "prune" => cmd_passthrough_gshell("clean", rest, &telemetry),
         "service" => cmd_wsl_service(rest, &telemetry),
         "-h" | "--help" | "help" => {
             print_usage();

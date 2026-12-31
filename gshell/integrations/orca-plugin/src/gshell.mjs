@@ -1,9 +1,23 @@
 // The gshell CLI: ps, stop, clean and daemon status. Records are rebuilt from an
 // allow list, so secret prefixes and socket, proxy and policy paths never leave here.
+import { createHash } from 'node:crypto'
 import { posix } from 'node:path'
 import { assertSandboxId, isSandboxId } from './ids.mjs'
 
 const text = (v) => (typeof v === 'string' && v.length > 0 ? v : null)
+
+/** Deterministic non-reversible tag for matching sandbox workdirs to local workspace paths. */
+export function workdirTag(rawPath) {
+  if (typeof rawPath !== 'string') return null
+  const trimmed = rawPath.trim()
+  if (!trimmed) return null
+  let norm = trimmed.replaceAll('\\', '/')
+  while (norm.length > 1 && norm.endsWith('/')) norm = norm.slice(0, -1)
+  if (/^[A-Za-z]:\//.test(norm) || /^[A-Za-z]:$/.test(norm)) {
+    norm = norm[0].toLowerCase() + norm.slice(1)
+  }
+  return createHash('sha256').update(norm).digest('base64url').slice(0, 16)
+}
 
 function toRecord(raw) {
   const labels = raw.orca && typeof raw.orca === 'object' ? raw.orca : null
@@ -14,6 +28,7 @@ function toRecord(raw) {
     pid: Number.isInteger(raw.pid) && raw.pid > 0 ? raw.pid : null,
     status: text(raw.status) ?? 'unknown',
     folder: text(raw.workdir) ? posix.basename(raw.workdir.replaceAll('\\', '/')) : null,
+    workdirTag: workdirTag(raw.workdir),
     createdAt: Number.isFinite(raw.created_at_secs) ? raw.created_at_secs : null,
     gshellVersion: text(raw.gshell_version),
     outdated: Boolean(raw.outdated),
@@ -48,8 +63,22 @@ export function createGshell({ run, bin }) {
   return {
     ps: async () => parsePs(await call(['ps', '--json'])),
     stop: async (id) => void (await call(['stop', assertSandboxId(id)])),
-    // --all removes every record that is not running with a live process.
-    clean: async () => void (await call(['clean', '--all', '--json'])),
+    // --all removes every exited, stopped, or dead-PID sandbox record.
+    async clean() {
+      const out = await call(['clean', '--all', '--json'])
+      try {
+        const data = JSON.parse(out)
+        if (!data || typeof data !== 'object') return null
+        return {
+          examined: Number(data.examined) || 0,
+          cleaned: Number(data.cleaned) || 0,
+          skipped: Number(data.skipped) || 0,
+          staleSessionsCleaned: Number(data.stale_sessions_cleaned) || 0
+        }
+      } catch {
+        return null
+      }
+    },
     daemonStop: async () => void (await call(['daemon', 'stop'])),
     daemonReload: async () => call(['daemon', 'reload']),
     async daemonStatus() {

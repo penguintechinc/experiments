@@ -7,7 +7,7 @@ import { assertSandboxId } from './ids.mjs'
 import { isWrapperOverride, readOverrides as realReadOverrides, settingsDbPath } from './overrides.mjs'
 import { createRestarter } from './restart.mjs'
 import { createService } from './service.mjs'
-import { learnLink, resolveSessions } from './sessions.mjs'
+import { isWorkspaceContext, learnLink, resolveSessions, resolveWorktreeTabs } from './sessions.mjs'
 
 const STATUS_BAR_MS = 30_000
 const LINKS = 'links'
@@ -76,26 +76,55 @@ export function createController(orca, deps = {}) {
   let busy = null
   let current = Promise.resolve()
   let lastResult = null
+  let focusedContext = null
+
+  async function readFocusedContext() {
+    if (typeof orca.host.has === 'function' && !orca.host.has('workspace.readContext')) {
+      return focusedContext
+    }
+    try {
+      const raw = await orca.host.call('workspace.readContext')
+      if (raw === null) {
+        focusedContext = null
+        return null
+      }
+      if (isWorkspaceContext(raw)) {
+        focusedContext = raw
+        return raw
+      }
+    } catch {
+      // Fall back to the last context delivered by workspace.changed.
+    }
+    return focusedContext
+  }
 
   async function snapshot() {
     await loaded
-    const records = await gshell.ps()
+    const [records, context] = await Promise.all([gshell.ps(), readFocusedContext()])
     const needsOrca = records.some((r) => r.status === 'running' && r.orca && !isNativeChat(r))
     let workspaces = []
     const agentsByWorkspace = new Map()
-    if (needsOrca) {
-      workspaces = (await orca.host.call('workspace.list')).workspaces
-      const labels = new Set(
-        records.flatMap((r) => [r.orca?.workspaceId, r.orca?.worktreeId]).filter(Boolean)
-      )
-      for (const link of Object.values(links)) labels.add(link.workspaceId)
+    if (needsOrca || context?.workspaceId) {
+      const wsRes = await orca.host.call('workspace.list').catch(() => null)
+      workspaces = Array.isArray(wsRes?.workspaces) ? wsRes.workspaces : []
+      const labels = new Set()
+      if (needsOrca) {
+        for (const r of records) {
+          if (r.orca?.workspaceId) labels.add(r.orca.workspaceId)
+          if (r.orca?.worktreeId) labels.add(r.orca.worktreeId)
+        }
+        for (const link of Object.values(links)) {
+          if (link.workspaceId) labels.add(link.workspaceId)
+        }
+      }
+      if (context?.workspaceId) labels.add(context.workspaceId)
       for (const w of workspaces.filter((w) => labels.has(w.id))) {
-        const { agents } = await orca.host.call('agents.list', { workspaceId: w.id })
-        agentsByWorkspace.set(w.id, agents)
+        const res = await orca.host.call('agents.list', { workspaceId: w.id }).catch(() => null)
+        if (Array.isArray(res?.agents)) agentsByWorkspace.set(w.id, res.agents)
       }
     }
     const sessions = resolveSessions(records, { links, workspaces, agentsByWorkspace })
-    return { records, workspaces, sessions }
+    return { records, workspaces, sessions, agentsByWorkspace, context }
   }
 
   async function state() {
@@ -110,8 +139,19 @@ export function createController(orca, deps = {}) {
       pollSeconds: Math.max(2, Number(await setting('pollSeconds')) || 5)
     }
     try {
-      const { records, workspaces, sessions } = await snapshot()
+      const { records, workspaces, sessions, agentsByWorkspace, context } = await snapshot()
       const overrides = await readOverrides().catch(() => null)
+      const currentWorktree = resolveWorktreeTabs({
+        context,
+        records,
+        workspaces,
+        agents: context?.workspaceId ? (agentsByWorkspace.get(context.workspaceId) ?? []) : [],
+        sessions,
+        links,
+        overrides,
+        platform,
+        isWrapperOverride
+      })
       const rows = records.filter((r) => !isNativeChat(r)).map((r) => {
         const link = sessions.get(r.id)
         const linked = Boolean(link?.linked)
@@ -140,7 +180,9 @@ export function createController(orca, deps = {}) {
       return {
         ...base,
         sandboxes: rows,
+        currentWorktree,
         runningIds: records.filter((r) => r.status === 'running').map((r) => r.id),
+        inactiveCount: records.filter((r) => r.status !== 'running').length,
         outdatedIds,
         resumableOutdatedIds,
         nativeChatRunning: records.filter((r) => isNativeChat(r) && r.status === 'running').length,
@@ -150,7 +192,9 @@ export function createController(orca, deps = {}) {
       return {
         ...base,
         sandboxes: [],
+        currentWorktree: null,
         runningIds: [],
+        inactiveCount: 0,
         outdatedIds: [],
         resumableOutdatedIds: [],
         nativeChatRunning: 0,
@@ -269,11 +313,33 @@ export function createController(orca, deps = {}) {
       })
     },
     clean: () =>
-      operate('Clean up stopped', async () => {
-        if ((await gshell.ps()).some((r) => r.status === 'running' && r.pid === null)) {
+      operate('Clean up exited/stopped', async () => {
+        const nowSecs = Date.now() / 1000
+        if (
+          (await gshell.ps()).some(
+            (r) =>
+              r.status === 'running' &&
+              r.pid === null &&
+              r.createdAt !== null &&
+              nowSecs - r.createdAt < 60
+          )
+        ) {
           throw new Error('A sandbox is still starting; try again shortly')
         }
-        await gshell.clean()
+        const report = await gshell.clean()
+        if (report && report.cleaned === 0 && report.staleSessionsCleaned === 0) {
+          return { message: 'No exited or stopped sandboxes to clean.' }
+        }
+        if (report) {
+          const stalePart =
+            report.staleSessionsCleaned > 0
+              ? ` and ${report.staleSessionsCleaned} stale session(s)`
+              : ''
+          return {
+            message: `Removed ${report.cleaned} exited/stopped sandbox(es)${stalePart} (${report.skipped} active kept).`
+          }
+        }
+        return { message: 'Cleaned up exited and stopped sandboxes.' }
       }),
     'service.start': () => operate('Start service', () => service.start()),
     'service.reload': () =>
@@ -374,13 +440,26 @@ export function createController(orca, deps = {}) {
       if (!link?.linked) throw new Error('No Orca terminal linked')
       return orca.host.call('terminal.focus', { terminalId: link.terminalId })
     },
+    async focusTerminal({ terminalId }) {
+      if (typeof terminalId !== 'string' || terminalId.length === 0 || terminalId.length > 128) {
+        throw new Error('Invalid terminal id')
+      }
+      return orca.host.call('terminal.focus', { terminalId })
+    },
+    setFocusedContext(ctx) {
+      focusedContext = isWorkspaceContext(ctx) ? ctx : null
+      orca.panels.post('state.changed', {})
+    },
     async learn(event) {
       await loaded
       const next = learnLink(links, event)
       if (next === links) return
       const changed = JSON.stringify(next[event.paneKey]) !== JSON.stringify(links[event.paneKey])
       links = next
-      if (changed) await orca.storage.set(LINKS, links)
+      if (changed) {
+        await orca.storage.set(LINKS, links)
+        orca.panels.post('state.changed', {})
+      }
     },
     /** Palette stop and restart cannot show a list, so they run only when nothing is running. */
     async serviceCommand(name) {
@@ -403,11 +482,13 @@ export default function activate(orca) {
 
   orca.panels.handle('state', () => controller.state())
   orca.panels.handle('sandbox.focus', (input) => controller.focus(input ?? {}))
+  orca.panels.handle('terminal.focus', (input) => controller.focusTerminal(input ?? {}))
   for (const [name, action] of Object.entries(controller.actions)) {
     orca.panels.handle(name, (input) => action(input ?? {}))
   }
 
   orca.events.on('agent.status.changed', (event) => controller.learn(event))
+  orca.events.on('workspace.changed', (event) => controller.setFocusedContext(event?.context ?? null))
   orca.commands.register('gvisor-sandboxes.refresh', async () => {
     await controller.updateStatusBar()
     orca.panels.post('state.changed', {})
@@ -422,6 +503,11 @@ export default function activate(orca) {
     const st = await controller.state()
     if (st.outdatedIds.length === 0) return 'All running sandboxes are up to date.'
     return `${st.outdatedIds.length} outdated sandbox(es) running. Open the gVisor Sandboxes panel to review and upgrade.`
+  })
+  orca.commands.register('gvisor-sandboxes.clean', async () => {
+    controller.actions.clean({})
+    await controller.idle()
+    return (await controller.state()).lastResult?.message
   })
   for (const name of ['start', 'stop', 'restart']) {
     orca.commands.register(`gvisor-sandboxes.service-${name}`, () => controller.serviceCommand(name))

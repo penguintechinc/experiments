@@ -1,7 +1,7 @@
 // Orca components panel. No build step. All logic lives in src/; this only draws the state.
 import {
-  atom, Badge, Button, Callout, Card, Heading, plugin, read, Row, set, Stack, Text,
-  type PanelContext
+  atom, Badge, Button, Callout, Card, Heading, plugin, read, Row, Separator, set, Stack, Text,
+  type PanelContext, type Tone
 } from 'orca'
 
 type Sandbox = {
@@ -19,6 +19,37 @@ type Sandbox = {
   canRestart: boolean
   canStartFresh: boolean
 }
+type TabSandbox = {
+  id: string
+  name: string | null
+  agent: string | null
+  status: string
+  pid: number | null
+  createdAt: number | null
+  gshellVersion: string | null
+  outdated: boolean
+  outdatedReason: string | null
+  features: string[]
+  isNativeChat: boolean
+  canRestart: boolean
+  canStartFresh: boolean
+}
+type WorktreeTab = {
+  terminalId: string
+  title: string
+  agent: string | null
+  agentState: 'working' | 'blocked' | 'waiting' | 'done' | null
+  sandbox: TabSandbox | null
+  unattributed: boolean
+}
+type CurrentWorktree = {
+  workspaceId: string | null
+  displayName: string
+  branch: string | null
+  tabs: WorktreeTab[]
+  otherSandboxes: TabSandbox[]
+  inactiveSandboxes: number
+}
 type State = {
   service: { supported: boolean; active: boolean; pid: number | null; version: string | null; error?: string }
   busy: string | null
@@ -26,7 +57,9 @@ type State = {
   pendingResume: { sandboxId: string }[]
   pollSeconds: number
   sandboxes: Sandbox[]
+  currentWorktree: CurrentWorktree | null
   runningIds: string[]
+  inactiveCount: number
   outdatedIds: string[]
   resumableOutdatedIds: string[]
   nativeChatRunning: number
@@ -77,6 +110,29 @@ function age(createdAt: number | null): string {
   return minutes < 60 ? `up ${minutes}m` : `up ${Math.floor(minutes / 60)}h`
 }
 
+function sandboxStatusTone(status: string): Tone {
+  if (status === 'running') return 'success'
+  if (status === 'stopped' || status === 'exited') return 'neutral'
+  return 'warning'
+}
+
+function agentStateTone(state: NonNullable<WorktreeTab['agentState']>): Tone {
+  if (state === 'working') return 'accent'
+  if (state === 'blocked' || state === 'waiting') return 'warning'
+  return 'success'
+}
+
+function sandboxDetailsLine(sb: TabSandbox): string {
+  const parts = [
+    sb.name ? `${sb.name} (${sb.id})` : sb.id,
+    sb.status === 'running' ? age(sb.createdAt) : '',
+    sb.pid ? `pid ${sb.pid}` : '',
+    sb.gshellVersion ? `v${sb.gshellVersion}` : '',
+    sb.features.length > 0 ? sb.features.join(', ') : ''
+  ].filter(Boolean)
+  return `gVisor: ${parts.join(' · ')}`
+}
+
 export default function Panel() {
   const view = read(state)
   const problem = read(failure)
@@ -85,6 +141,7 @@ export default function Panel() {
   const { service, lastResult } = view
   const busy = view.busy !== null
   const running = view.sandboxes.filter((s) => s.status === 'running')
+  const orderedSandboxes = [...running, ...view.sandboxes.filter((s) => s.status !== 'running')]
   const ask = (action: 'service.stop' | 'service.restart') =>
     set(confirming, { action, expected: view.runningIds })
 
@@ -105,6 +162,111 @@ export default function Panel() {
           {lastResult.message}
         </Callout>
       )}
+
+      {view.currentWorktree && (() => {
+        const cw = view.currentWorktree
+        const sandboxedTabs = cw.tabs.filter((t) => t.sandbox !== null).length
+        const itemCount = cw.tabs.length + cw.otherSandboxes.length
+        return (
+          <Card
+            title={`Worktree: ${cw.displayName}`}
+            description={cw.branch ? `branch ${cw.branch}` : undefined}
+          >
+            <Stack gap="sm">
+              <Row gap="xs" wrap>
+                <Badge tone={sandboxedTabs === cw.tabs.length && cw.tabs.length > 0 ? 'success' : 'neutral'}>
+                  {sandboxedTabs}/{cw.tabs.length} tab(s) in gVisor
+                </Badge>
+                {cw.otherSandboxes.length > 0 && (
+                  <Badge tone="accent">+{cw.otherSandboxes.length} worktree sandbox(es)</Badge>
+                )}
+                {cw.inactiveSandboxes > 0 && (
+                  <Badge tone="neutral">{cw.inactiveSandboxes} exited/stopped</Badge>
+                )}
+              </Row>
+
+              {itemCount === 0 && <Text muted size="sm">No open tabs or running sandboxes in this worktree.</Text>}
+
+              {cw.tabs.map((t, idx) => (
+                <Stack key={`tab-${t.terminalId}`} gap="xs">
+                  {idx > 0 && <Separator />}
+                  <Row justify="between" gap="xs" wrap>
+                    <Row gap="xs" wrap>
+                      <Text weight="medium" size="sm" truncate>{t.title}</Text>
+                      {t.agent && <Badge tone="neutral">{t.agent}</Badge>}
+                      {t.agentState && <Badge tone={agentStateTone(t.agentState)}>{t.agentState}</Badge>}
+                    </Row>
+                    <Row gap="xs" wrap>
+                      {t.sandbox ? (
+                        <>
+                          <Badge tone={sandboxStatusTone(t.sandbox.status)}>{t.sandbox.status}</Badge>
+                          {t.sandbox.outdated && <Badge tone="warning">outdated</Badge>}
+                        </>
+                      ) : t.unattributed ? (
+                        <Badge tone="warning">gVisor unlinked</Badge>
+                      ) : (
+                        <Badge tone={t.agent ? 'warning' : 'neutral'}>no gVisor</Badge>
+                      )}
+                    </Row>
+                  </Row>
+                  {t.sandbox && <Text muted size="xs">{sandboxDetailsLine(t.sandbox)}</Text>}
+                  <Row gap="xs" wrap>
+                    <Button size="xs" variant="ghost" onPress={() => send('terminal.focus', { terminalId: t.terminalId })}>
+                      Focus tab
+                    </Button>
+                    {t.sandbox?.canRestart && (
+                      <Button size="xs" disabled={busy} onPress={() => send('sandbox.restart', { id: t.sandbox!.id })}>
+                        Restart
+                      </Button>
+                    )}
+                    {t.sandbox && (
+                      <Button
+                        size="xs"
+                        tone="danger"
+                        variant="outline"
+                        disabled={busy}
+                        onPress={() => send('sandbox.stop', { id: t.sandbox!.id })}
+                      >
+                        Stop
+                      </Button>
+                    )}
+                  </Row>
+                </Stack>
+              ))}
+
+              {cw.otherSandboxes.map((sb, idx) => (
+                <Stack key={`other-${sb.id}`} gap="xs">
+                  {(cw.tabs.length > 0 || idx > 0) && <Separator />}
+                  <Row justify="between" gap="xs" wrap>
+                    <Row gap="xs" wrap>
+                      <Text weight="medium" size="sm" truncate>{sb.name ?? sb.agent ?? 'shell'}</Text>
+                      <Badge tone="neutral">{sb.isNativeChat ? 'native chat' : 'worktree sandbox'}</Badge>
+                    </Row>
+                    <Row gap="xs" wrap>
+                      <Badge tone={sandboxStatusTone(sb.status)}>{sb.status}</Badge>
+                      {sb.outdated && <Badge tone="warning">outdated</Badge>}
+                    </Row>
+                  </Row>
+                  <Text muted size="xs">{sandboxDetailsLine(sb)}</Text>
+                  {!sb.isNativeChat && (
+                    <Row gap="xs" wrap>
+                      <Button
+                        size="xs"
+                        tone="danger"
+                        variant="outline"
+                        disabled={busy}
+                        onPress={() => send('sandbox.stop', { id: sb.id })}
+                      >
+                        Stop
+                      </Button>
+                    </Row>
+                  )}
+                </Stack>
+              ))}
+            </Stack>
+          </Card>
+        )
+      })()}
 
       <Card title="Service: gshelld">
         {!service.supported ? (
@@ -198,8 +360,24 @@ export default function Panel() {
         </Callout>
       )}
 
-      {view.sandboxes.length === 0 && <Text muted>No sandboxes.</Text>}
-      {view.sandboxes.map((s) => (
+      <Row justify="between" gap="xs" wrap>
+        <Text muted size="sm">
+          Sandboxes: {running.length} running
+          {view.inactiveCount > 0 ? `, ${view.inactiveCount} exited/stopped` : ''}
+        </Text>
+        <Button
+          variant={view.inactiveCount > 0 ? 'outline' : 'ghost'}
+          disabled={busy || view.inactiveCount === 0}
+          onPress={() => send('clean')}
+        >
+          {view.inactiveCount > 0
+            ? `Clean up exited/stopped (${view.inactiveCount})`
+            : 'Clean up exited/stopped'}
+        </Button>
+      </Row>
+
+      {orderedSandboxes.length === 0 && <Text muted>No sandboxes.</Text>}
+      {orderedSandboxes.map((s) => (
         <Card key={s.id} title={`${s.agent ?? 'shell'} ${s.name ?? ''}`}>
           <Stack gap="xs">
             <Row gap="xs">
@@ -207,6 +385,7 @@ export default function Panel() {
                 {s.id} - {s.status === 'running' ? age(s.createdAt) : s.status}
                 {s.status === 'running' && !s.linked ? ` - ${s.reason ?? 'not linked to Orca'}` : ''}
               </Text>
+              <Badge tone={sandboxStatusTone(s.status)}>{s.status}</Badge>
               {s.status === 'running' && s.outdated && <Badge tone="warning">outdated</Badge>}
             </Row>
             {s.status === 'running' && (
@@ -228,8 +407,6 @@ export default function Panel() {
           </Stack>
         </Card>
       ))}
-
-      <Button variant="ghost" disabled={busy} onPress={() => send('clean')}>Clean up stopped</Button>
     </Stack>
   )
 }

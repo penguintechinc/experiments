@@ -27,11 +27,15 @@
       { "id": "gvisor-sandboxes.refresh", "title": "gVisor Sandboxes: Refresh" },
       { "id": "gvisor-sandboxes.reload-policy", "title": "gVisor Sandboxes: Reload Policy (Live)" },
       { "id": "gvisor-sandboxes.upgrade-sandboxes", "title": "gVisor Sandboxes: Upgrade Outdated Sandboxes" },
+      { "id": "gvisor-sandboxes.clean", "title": "gVisor Sandboxes: Clean Up Exited/Stopped Sandboxes" },
       { "id": "gvisor-sandboxes.service-start", "title": "gVisor Sandboxes: Start Service" },
       { "id": "gvisor-sandboxes.service-stop", "title": "gVisor Sandboxes: Stop Service" },
       { "id": "gvisor-sandboxes.service-restart", "title": "gVisor Sandboxes: Restart Service" }
     ],
-    "events": [{ "on": "agent.status.changed" }],
+    "events": [
+      { "on": "agent.status.changed" },
+      { "on": "workspace.changed" }
+    ],
     "settings": [
       { "key": "gshellPath", "title": "gshell / gwshell.exe path", "type": "string", "default": "" },
       { "key": "pollSeconds", "title": "Panel refresh seconds", "type": "number", "default": 5 }

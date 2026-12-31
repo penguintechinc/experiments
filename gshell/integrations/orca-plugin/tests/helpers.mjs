@@ -28,11 +28,22 @@ export const sandbox = (n, extra = {}) => ({
  * @param options launches: whether resume/create produce a sandbox; closes: whether
  * terminal.close works; started: agent.resume's answer.
  */
-export function fixture({ sandboxes = [sandbox(1)], agents, overrides = OVERRIDES, launches = true, closes = true, started = true } = {}) {
+export function fixture({
+  sandboxes = [sandbox(1)],
+  agents,
+  overrides = OVERRIDES,
+  launches = true,
+  closes = true,
+  started = true,
+  context = null,
+  workspaces = [{ id: 'ws1', name: 'my-feature', branch: 'main', path: '/home/u/project', hostId: 'local' }]
+} = {}) {
   const world = {
     sandboxes,
     log: [],
     storage: {},
+    context,
+    workspaces,
     unit: { active: true, pid: 50 },
     daemonPid: 50,
     next: 100
@@ -50,7 +61,8 @@ export function fixture({ sandboxes = [sandbox(1)], agents, overrides = OVERRIDE
     has: () => true,
     async call(method, params) {
       world.log.push([method, params])
-      if (method === 'workspace.list') return { workspaces: [{ id: 'ws1', name: 'my-feature', hostId: 'local' }] }
+      if (method === 'workspace.readContext') return world.context
+      if (method === 'workspace.list') return { workspaces: world.workspaces }
       if (method === 'agents.list') return { agents }
       if (method === 'agent.resume') {
         if (!started) return { terminalId: 'term-existing', started: false }
@@ -77,6 +89,18 @@ export function fixture({ sandboxes = [sandbox(1)], agents, overrides = OVERRIDE
     if (args[0] === 'stop') {
       Object.assign(world.sandboxes.find((s) => s.sandbox_id === args[1]), { status: 'stopped', pid: null })
       return ''
+    }
+    if (args[0] === 'clean') {
+      const examined = world.sandboxes.length
+      const kept = world.sandboxes.filter((s) => s.status === 'running')
+      const cleaned = examined - kept.length
+      world.sandboxes.splice(0, world.sandboxes.length, ...kept)
+      return JSON.stringify({
+        examined,
+        cleaned,
+        skipped: kept.length,
+        stale_sessions_cleaned: 0
+      })
     }
     if (args[0] === 'daemon' && args[1] === 'status') {
       return `gshelld running: pid=${world.daemonPid} version=0.1.0 active_sandboxes=1 exe=/x/gshelld socket=/run/secret/control.sock`
