@@ -7,7 +7,7 @@ use gshell_core::agent::AgentKind;
 use gshell_core::compiler::HostBindMount;
 use gshell_core::layering::{discover_overlay_files, LayerKind};
 use gshell_core::plugin::{HostPlatform, PluginArch, PluginKind, PluginTarget};
-use gshell_core::policy::{is_normalized_absolute_path, McpIsolationMode};
+use gshell_core::policy::{is_normalized_absolute_path, GitParentRepoMount, McpIsolationMode};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
@@ -397,6 +397,8 @@ pub struct RunOptions {
     pub workdir: PathBuf,
     /// Also bind-mount the workspace root at its canonical host path for IDE parity.
     pub mirror_workdir: bool,
+    /// Optional CLI/env override for `filesystem_policy.git_parent_repo_mount` (`rw`, `ro`, or `none`).
+    pub git_parent_repo: Option<GitParentRepoMount>,
     /// Optional active agent selecting staged binaries, dotdir, and scoped policy.
     pub agent: Option<AgentKind>,
     /// Root directory containing per-agent staged subdirectories (`<agents_dir>/<agent>`).
@@ -799,8 +801,8 @@ pub fn args_request_debug(args: &[String]) -> bool {
             "--" => return false,
             "--debug" => return true,
             "--policy" | "--overlay" | "--workdir" | "--agent" | "--agents-dir" | "--agent-dot"
-            | "--mount" | "--name" | "--rootfs" | "--rootfs-mode" | "--persist" | "--env"
-            | "--env-from" => {
+            | "--mount" | "--name" | "--rootfs" | "--rootfs-mode" | "--persist"
+            | "--git-parent-repo" | "--env" | "--env-from" => {
                 idx += 2;
             }
             "--no-overlays" | "--mirror-workdir" | "--standalone" | "--dry-run" | "-h"
@@ -924,6 +926,7 @@ fn parse_run(args: &[String]) -> Result<CliCommand, String> {
     let mut workdir =
         env::current_dir().map_err(|e| format!("failed to determine current directory: {e}"))?;
     let mut mirror_workdir = false;
+    let mut git_parent_repo: Option<GitParentRepoMount> = None;
     let mut agent: Option<AgentKind> = None;
     let mut agents_dir = default_agents_dir();
     let mut agent_dot: Option<(PathBuf, String)> = None;
@@ -969,6 +972,14 @@ fn parse_run(args: &[String]) -> Result<CliCommand, String> {
             }
             "--mirror-workdir" => {
                 mirror_workdir = true;
+            }
+            "--git-parent-repo" => {
+                i += 1;
+                git_parent_repo = Some(GitParentRepoMount::parse(require_arg(
+                    args,
+                    i,
+                    "--git-parent-repo",
+                )?)?);
             }
             "--agent" => {
                 i += 1;
@@ -1082,6 +1093,18 @@ fn parse_run(args: &[String]) -> Result<CliCommand, String> {
         i += 1;
     }
 
+    if git_parent_repo.is_none() {
+        if let Some(raw) = env::var("GSHELL_GIT_PARENT_REPO")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+        {
+            git_parent_repo = Some(
+                GitParentRepoMount::parse(&raw)
+                    .map_err(|e| format!("invalid GSHELL_GIT_PARENT_REPO '{raw}': {e}"))?,
+            );
+        }
+    }
+
     if persist.is_some() && standalone {
         return Err("--persist requires gshelld (incompatible with --standalone)".to_string());
     }
@@ -1102,6 +1125,7 @@ fn parse_run(args: &[String]) -> Result<CliCommand, String> {
         no_overlays,
         workdir,
         mirror_workdir,
+        git_parent_repo,
         agent,
         agents_dir,
         agent_dot,
@@ -2547,7 +2571,7 @@ pub fn usage_text() -> String {
         "  gshell [--debug] run [--policy <path>] [--overlay <path>...] [--no-overlays] [--workdir <dir>] [--agent <claude|codex|agy|opencode>]",
         "             [--agents-dir <dir>] [--agent-dot <host:guest>]",
         "             [--mount <host:guest[:ro|:rw]>...] [--env KEY=VALUE] [--env-from KEY] [--name <name>] [--rootfs <dir>]",
-        "             [--rootfs-mode <auto|host|image>] [--persist <name>] [--mirror-workdir] [--standalone] [--dry-run] [--debug] [--] [<cmd> [args...]]",
+        "             [--rootfs-mode <auto|host|image>] [--persist <name>] [--mirror-workdir] [--git-parent-repo <rw|ro|none>] [--standalone] [--dry-run] [--debug] [--] [<cmd> [args...]]",
         "  gshell ps [--json]",
         "  gshell stop <sandbox_id>",
         "  gshell session <ls|list|stop <name>|--all|clean> [--json]",

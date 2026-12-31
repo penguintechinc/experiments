@@ -112,6 +112,7 @@ struct CommonOptions {
     wsl_entry: String,
     agent: Option<String>,
     persist: Option<String>,
+    git_parent_repo: Option<String>,
     target_env: TargetEnv,
     host_runtime: Option<HostRuntime>,
     host_arch: Option<HostArch>,
@@ -140,6 +141,17 @@ fn is_valid_persist_name(raw: &str) -> bool {
         && bytes.iter().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(*b, b'.' | b'_' | b'-')
         })
+}
+
+fn parse_git_parent_repo_flag(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "rw" | "read_write" | "read-write" => Ok("rw".to_string()),
+        "ro" | "read_only" | "read-only" => Ok("ro".to_string()),
+        "none" | "not-mounted" | "not_mounted" | "off" | "disabled" => Ok("none".to_string()),
+        other => Err(format!(
+            "invalid --git-parent-repo '{other}' (expected rw, ro, or none)"
+        )),
+    }
 }
 
 fn parse_common_options(args: &[String]) -> Result<CommonOptions, String> {
@@ -181,6 +193,13 @@ fn parse_common_options(args: &[String]) -> Result<CommonOptions, String> {
                     ));
                 }
                 opts.persist = Some(norm);
+            }
+            "--git-parent-repo" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--git-parent-repo requires a mode (rw, ro, or none)")?;
+                opts.git_parent_repo = Some(parse_git_parent_repo_flag(raw)?);
             }
             "--target-env" => {
                 i += 1;
@@ -254,6 +273,17 @@ fn parse_common_options(args: &[String]) -> Result<CommonOptions, String> {
             }
         }
         i += 1;
+    }
+    if opts.git_parent_repo.is_none() {
+        if let Some(raw) = env::var("GSHELL_GIT_PARENT_REPO")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+        {
+            opts.git_parent_repo = Some(
+                parse_git_parent_repo_flag(&raw)
+                    .map_err(|e| format!("invalid GSHELL_GIT_PARENT_REPO '{raw}': {e}"))?,
+            );
+        }
     }
     Ok(opts)
 }
@@ -765,6 +795,7 @@ fn cmd_run(
         wsl_entry: opts.wsl_entry.clone(),
         agent: resolved.agent.clone(),
         persist: opts.persist.clone(),
+        git_parent_repo: opts.git_parent_repo.clone(),
         mounts: mounts.clone(),
         guest_env,
         secret_token: staged_token.clone(),
@@ -1325,7 +1356,7 @@ fn cmd_wsl_service(args: &[String], telemetry: &TelemetryHandle) -> Result<i32, 
 
 fn print_usage() {
     stdout_line(
-        "Usage: gwshell <run|resolve|doctor|install-shims|plugin|mcp|harness|kube|ps|stop|clean|daemon|session|service> [options] [-- <command> [args...]]",
+        "Usage: gwshell <run|resolve|doctor|install-shims|plugin|mcp|harness|kube|ps|stop|clean|daemon|session|service> [--git-parent-repo <rw|ro|none>] [options] [-- <command> [args...]]",
     );
 }
 
@@ -1460,5 +1491,35 @@ mod tests {
         assert_eq!(parse_service_verb("restart").expect("restart"), "restart");
         assert!(parse_service_verb("enable").is_err());
         assert!(parse_service_verb("").is_err());
+    }
+
+    #[test]
+    fn git_parent_repo_flag_parsing() {
+        assert_eq!(parse_git_parent_repo_flag("rw").expect("rw"), "rw");
+        assert_eq!(
+            parse_git_parent_repo_flag("read-write").expect("read-write"),
+            "rw"
+        );
+        assert_eq!(parse_git_parent_repo_flag("ro").expect("ro"), "ro");
+        assert_eq!(
+            parse_git_parent_repo_flag("read-only").expect("read-only"),
+            "ro"
+        );
+        assert_eq!(parse_git_parent_repo_flag("none").expect("none"), "none");
+        assert_eq!(
+            parse_git_parent_repo_flag("not-mounted").expect("not-mounted"),
+            "none"
+        );
+        assert_eq!(parse_git_parent_repo_flag("off").expect("off"), "none");
+        assert!(parse_git_parent_repo_flag("bad").is_err());
+
+        let parsed = parse_common_options(&[
+            "--git-parent-repo".to_string(),
+            "read-only".to_string(),
+            "--".to_string(),
+            "claude".to_string(),
+        ])
+        .expect("parse common options");
+        assert_eq!(parsed.git_parent_repo.as_deref(), Some("ro"));
     }
 }

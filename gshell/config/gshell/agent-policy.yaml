@@ -15,6 +15,7 @@ filesystem_policy:
   include_workdir: true
   read_only_root: false
   protect_git_hooks: true
+  git_parent_repo_mount: rw
   mounts: []
   read_only:
     - /usr

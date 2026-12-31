@@ -277,5 +277,14 @@ else
   fail "gwshell-wsl-entry.sh --persist forwarding failed: $pers_out"
 fi
 
+# 13. gwshell-wsl-entry.sh forwards --git-parent-repo <mode> before -- and rejects missing value.
+gp_out="$(PATH="$TMP/bin:$PATH" bash "$ROOT/scripts/gwshell-wsl-entry.sh" --agent claude --git-parent-repo ro -- claude -p hi)"
+if printf '%s\n' "$gp_out" | grep -qxF 'ARGS:run --agent claude --git-parent-repo ro -- claude -p hi' \
+  && ! PATH="$TMP/bin:$PATH" bash "$ROOT/scripts/gwshell-wsl-entry.sh" --git-parent-repo >/dev/null 2>&1; then
+  pass
+else
+  fail "gwshell-wsl-entry.sh --git-parent-repo forwarding/validation failed: $gp_out"
+fi
+
 printf 'gwshell scripts tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

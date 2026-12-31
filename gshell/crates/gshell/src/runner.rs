@@ -44,7 +44,9 @@ use gshell_core::mcp_bridge::{
     McpBridgeHandle, McpGatewayConfig,
 };
 use gshell_core::peer_cred::ensure_user_scoped_dir;
-use gshell_core::policy::{is_normalized_absolute_path, McpServerRule, PolicyManifest};
+use gshell_core::policy::{
+    is_normalized_absolute_path, GitParentRepoMount, McpServerRule, PolicyManifest,
+};
 use gshell_core::proxy::{start_tcp_proxy, start_uds_proxy, EgressProxyHandle, ProxySessionConfig};
 use gshell_core::telemetry::TelemetryHandle;
 use serde_json::json;
@@ -510,6 +512,10 @@ pub(crate) struct ResolvedWorkspace {
     pub extra_env: BTreeMap<String, String>,
     /// Auto-masked git hooks paths inside the workspace.
     pub extra_deny_paths: Vec<String>,
+    /// Parent non-bare repository root when `workspace_host_root` is a git worktree.
+    pub parent_repo_host_root: Option<PathBuf>,
+    /// Shared `.git` directory of `parent_repo_host_root`, if distinct from the worktree.
+    pub parent_repo_common_git: Option<PathBuf>,
 }
 
 /// Protects a git `hooks` directory without blocking existing hooks from running.
@@ -581,6 +587,8 @@ pub(crate) fn resolve_workspace_git(
                 extra_binds,
                 extra_env: BTreeMap::new(),
                 extra_deny_paths,
+                parent_repo_host_root: None,
+                parent_repo_common_git: None,
             });
         }
         if dot_git.is_file() {
@@ -592,6 +600,23 @@ pub(crate) fn resolve_workspace_git(
                     }
                     _ => "/workspace".to_string(),
                 };
+                let (parent_repo_host_root, parent_repo_common_git) =
+                    if m.host_path.file_name().and_then(|n| n.to_str()) == Some(".git") {
+                        match m.host_path.parent().filter(|p| p.is_dir()) {
+                            Some(parent) => {
+                                let canon_parent = fs::canonicalize(parent)
+                                    .unwrap_or_else(|_| parent.to_path_buf());
+                                if canon_parent != cur {
+                                    (Some(canon_parent), Some(m.host_path.clone()))
+                                } else {
+                                    (None, None)
+                                }
+                            }
+                            None => (None, None),
+                        }
+                    } else {
+                        (None, None)
+                    };
                 let hooks_host = m.host_path.join("hooks");
                 let mut extra_binds = vec![m];
                 let mut extra_deny_paths = Vec::new();
@@ -609,6 +634,8 @@ pub(crate) fn resolve_workspace_git(
                     extra_binds,
                     extra_env: wt_env,
                     extra_deny_paths,
+                    parent_repo_host_root,
+                    parent_repo_common_git,
                 });
             }
         }
@@ -624,7 +651,111 @@ pub(crate) fn resolve_workspace_git(
         extra_binds: Vec::new(),
         extra_env: BTreeMap::new(),
         extra_deny_paths: Vec::new(),
+        parent_repo_host_root: None,
+        parent_repo_common_git: None,
     })
+}
+
+/// Collects guest deny-mask paths for sensitive files/directories inside a mounted parent git repo.
+///
+/// Uses a bounded non-symlink DFS (`max_depth = 3`, `max_entries = 2000`) and skips the
+/// active worktree root when it resides inside `parent_root`.
+fn collect_parent_repo_secret_masks(
+    parent_root: &Path,
+    parent_guest: &str,
+    active_ws_root: &Path,
+) -> Vec<String> {
+    const MAX_DEPTH: usize = 3;
+    const MAX_ENTRIES: usize = 2000;
+    const SKIP_DIRS: &[&str] = &[
+        ".git",
+        "node_modules",
+        "target",
+        ".venv",
+        "venv",
+        "dist",
+        "build",
+        "__pycache__",
+        ".ruff_cache",
+    ];
+    const EXACT_SECRET_FILES: &[&str] = &[
+        ".env",
+        "credentials.json",
+        "service-account.json",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+    ];
+    const ENV_TEMPLATE_SUFFIXES: &[&str] = &[".example", ".sample", ".template", ".dist"];
+    const SECRET_EXTS: &[&str] = &[".pem", ".key", ".p12", ".pfx", ".jks"];
+
+    let mut masks = BTreeSet::new();
+    for fixed in [".env", ".env.local", "credentials.json", "secrets"] {
+        masks.insert(format!("{parent_guest}/{fixed}"));
+    }
+
+    let canon_active =
+        fs::canonicalize(active_ws_root).unwrap_or_else(|_| active_ws_root.to_path_buf());
+    let mut stack: Vec<(PathBuf, String, usize)> =
+        vec![(parent_root.to_path_buf(), String::new(), 0)];
+    let mut visited = 0usize;
+
+    while let Some((dir, rel_prefix, depth)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        entries.sort();
+        for entry in entries {
+            if visited >= MAX_ENTRIES {
+                return masks.into_iter().collect();
+            }
+            visited += 1;
+
+            let Ok(meta) = fs::symlink_metadata(&entry) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let Some(name_str) = entry.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let rel = if rel_prefix.is_empty() {
+                name_str.to_string()
+            } else {
+                format!("{rel_prefix}/{name_str}")
+            };
+            let lower = name_str.to_ascii_lowercase();
+
+            if meta.file_type().is_dir() {
+                if SKIP_DIRS.contains(&name_str) {
+                    continue;
+                }
+                let canon_entry = fs::canonicalize(&entry).unwrap_or_else(|_| entry.clone());
+                if canon_entry == canon_active {
+                    continue;
+                }
+                if lower == "secrets" || lower == ".secrets" {
+                    masks.insert(format!("{parent_guest}/{rel}"));
+                    continue;
+                }
+                if depth < MAX_DEPTH {
+                    stack.push((entry, rel, depth + 1));
+                }
+            } else if meta.file_type().is_file() {
+                let is_env_variant = lower.starts_with(".env.")
+                    && !ENV_TEMPLATE_SUFFIXES.iter().any(|suf| lower.ends_with(suf));
+                let is_exact = EXACT_SECRET_FILES.contains(&lower.as_str());
+                let is_secret_ext = SECRET_EXTS.iter().any(|ext| lower.ends_with(ext));
+                if is_exact || is_env_variant || is_secret_ext {
+                    masks.insert(format!("{parent_guest}/{rel}"));
+                }
+            }
+        }
+    }
+
+    masks.into_iter().collect()
 }
 
 /// Resolved multi-mount bind table, environment additions, and auto-deny paths.
@@ -908,10 +1039,11 @@ pub(crate) fn resolve_sandbox_mounts_with_home(
     mode: EffectiveRootfsMode,
     host_home: Option<&Path>,
 ) -> Result<ResolvedMounts, String> {
-    resolve_sandbox_mounts_full(policy, opts, workdir, mode, host_home, &[])
+    resolve_sandbox_mounts_full(policy, opts, workdir, mode, host_home, &[], true)
 }
 
-/// Resolves mounts with explicit `host_home` and pre-planned read-only host binds.
+/// Resolves mounts with explicit `host_home`, pre-planned read-only host binds, and
+/// parent-repo kill-switch flag.
 ///
 /// Auto-mounts existing `<host_home>/.agents` read-only at `/root/.agents`,
 /// `/sandbox/.agents`, and `<host_home>/.agents` (unless denied or overridden).
@@ -924,6 +1056,7 @@ pub(crate) fn resolve_sandbox_mounts_full(
     mode: EffectiveRootfsMode,
     host_home: Option<&Path>,
     host_ro_binds: &[HostBindMount],
+    git_parent_enabled: bool,
 ) -> Result<ResolvedMounts, String> {
     let mut bind_map: BTreeMap<String, HostBindMount> = BTreeMap::new();
     let mut extra_env: BTreeMap<String, String> = BTreeMap::new();
@@ -992,6 +1125,10 @@ pub(crate) fn resolve_sandbox_mounts_full(
             policy.filesystem_policy.protect_git_hooks,
         )?;
         let ws_host_root = ws.workspace_host_root.clone();
+        let ws_host_root_canon =
+            fs::canonicalize(&ws_host_root).unwrap_or_else(|_| ws_host_root.clone());
+        let parent_repo_host_root = ws.parent_repo_host_root.clone();
+        let parent_repo_common_git = ws.parent_repo_common_git.clone();
         bind_map.insert(
             "/workspace".to_string(),
             HostBindMount {
@@ -1006,6 +1143,59 @@ pub(crate) fn resolve_sandbox_mounts_full(
         let mut ws_extra_env = ws.extra_env;
         let mut ws_extra_deny = ws.extra_deny_paths;
         let mut ws_workdir_guest = ws.workdir_guest;
+        let effective_parent_mode = if !git_parent_enabled {
+            GitParentRepoMount::None
+        } else {
+            opts.git_parent_repo
+                .unwrap_or(policy.filesystem_policy.git_parent_repo_mount)
+        };
+        if effective_parent_mode != GitParentRepoMount::None {
+            if let (Some(parent_root), Some(common_git)) =
+                (parent_repo_host_root, parent_repo_common_git)
+            {
+                if parent_root.is_dir()
+                    && can_mirror_workspace_root(
+                        &parent_root,
+                        host_home,
+                        &policy.filesystem_policy.deny,
+                        host_ro_binds,
+                    )
+                    && !gshell_core::host_rootfs::is_forbidden_host_secret_path(
+                        &parent_root,
+                        host_home,
+                    )
+                {
+                    let parent_guest = parent_root.to_string_lossy().into_owned();
+                    if !bind_map.contains_key(&parent_guest) {
+                        bind_map.insert(
+                            parent_guest.clone(),
+                            HostBindMount {
+                                host_path: parent_root.clone(),
+                                guest_path: parent_guest.clone(),
+                                read_only: effective_parent_mode == GitParentRepoMount::ReadOnly,
+                            },
+                        );
+                        if policy.filesystem_policy.protect_git_hooks {
+                            let mut parent_hook_binds = Vec::new();
+                            protect_hooks_dir(
+                                &common_git.join("hooks"),
+                                &format!("{parent_guest}/.git/hooks"),
+                                &mut parent_hook_binds,
+                                &mut ws_extra_deny,
+                            );
+                            for hb in parent_hook_binds {
+                                bind_map.insert(hb.guest_path.clone(), hb);
+                            }
+                        }
+                        ws_extra_deny.extend(collect_parent_repo_secret_masks(
+                            &parent_root,
+                            &parent_guest,
+                            &ws_host_root_canon,
+                        ));
+                    }
+                }
+            }
+        }
         if opts.mirror_workdir
             && can_mirror_workspace_root(
                 &ws_host_root,
@@ -1634,6 +1824,7 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
             .as_ref()
             .map(|p| p.binds.as_slice())
             .unwrap_or(&[]),
+        flags.git_parent_mount_enabled(),
     )?;
 
     for (k, v) in &opts.extra_env {
@@ -2991,11 +3182,18 @@ fn run_platform_plan(
     {
         let plan = compile_linux_runsc(policy, input, flags)?;
         if opts.dry_run {
+            let git_parent_mode = if !flags.git_parent_mount_enabled() {
+                GitParentRepoMount::None
+            } else {
+                opts.git_parent_repo
+                    .unwrap_or(policy.filesystem_policy.git_parent_repo_mount)
+            };
             let mut dry_oci = plan.oci_config_json.clone();
             redact_oci_env_for_dry_run(&mut dry_oci);
             let out = json!({
                 "platform": "linux",
                 "rootfs_mode": if input.host_rootfs_mode { "host" } else { "image" },
+                "git_parent_repo_mount": git_parent_mode.as_str(),
                 "sandbox_id": session.sandbox_id,
                 "agent": opts.agent.as_ref().map(|a| a.as_str()),
                 "oci_config_json": dry_oci,
@@ -3179,9 +3377,16 @@ fn run_platform_plan(
     {
         let plan = compile_macos_sentrydarwin(policy, input, flags)?;
         if opts.dry_run {
+            let git_parent_mode = if !flags.git_parent_mount_enabled() {
+                GitParentRepoMount::None
+            } else {
+                opts.git_parent_repo
+                    .unwrap_or(policy.filesystem_policy.git_parent_repo_mount)
+            };
             let out = json!({
                 "platform": "macos",
                 "rootfs_mode": "image",
+                "git_parent_repo_mount": git_parent_mode.as_str(),
                 "sandbox_id": session.sandbox_id,
                 "agent": opts.agent.as_ref().map(|a| a.as_str()),
                 "sentrydarwin_args": plan.sentrydarwin_args,
