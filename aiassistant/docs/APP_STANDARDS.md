@@ -28,6 +28,7 @@ This document supplements [CLAUDE.md](../CLAUDE.md) and `~/.claude/rules/*.md`. 
 | **Placeholders** | Fail loudly on unavailable paths | `TODO`, `FIXME`, `todo!()`, `unimplemented!()`, silent fallbacks |
 
 - Every public `struct`, `enum`, `trait`, `method`, and `fn` requires a concise 2-3 line `///` doc comment (no ASCII-art dividers).
+- **Pure-Rust LLM & Secret Hygiene:** `aa-agent` uses pure-Rust `reqwest`/`rustls` (`aws-lc-rs` + `webpki-roots`) HTTP clients or `AA_HOOKS_DISABLED=1` CLI subprocesses (no embedded C++/Python inference runtime). Credentials resolve strictly via env vars, OS Keychain / `0600` encrypted `api-keys.enc`, or OpenShell Gateway — never plaintext config files.
 - `Cargo.lock` must be committed and kept in sync (`--locked` builds).
 - Supply-chain policy in [deny.toml](../deny.toml) bans unknown registries, unvetted git sources, PRC mirrors/dependencies, and wildcards.
 
@@ -38,6 +39,7 @@ This document supplements [CLAUDE.md](../CLAUDE.md) and `~/.claude/rules/*.md`. 
 - **Least-Privilege Runtime (Legacy Postgres):** `aia server serve` and `aia server distill` connect as `aa_app` (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`) with Postgres RLS enabled on tenant-scoped tables.
 - **Entity Identity:** Internal PKs are database-generated `BIGINT`; cross-boundary APIs, gRPC messages, caches, and logs use `public_id` UUIDs (never numeric PKs or mutable name/slug strings). Status/kind/role fields use integer enum codes.
 - **PII Boundary:** Raw PII resides solely in `users` inside the server appliance and is never sent to thin client paths, OTel spans/logs/metrics, or external caches.
+- **Cross-Repo Context Isolation & Operator Directives:** Only `ScopeCode::User` + `DomainCode::Ea` notes/preferences and explicitly addressed unicast DMs/handoffs cross repository boundaries. Broadcast DMs are rejected (`InvalidInput`), cross-repo non-operator DMs are PII/secret-sanitized, and `forum` writes with `author_kind=operator` or `post_kind=operator_directive` (or `directive`) MUST enforce `rules:admin` (`SCOPE_RULES_ADMIN`) in both gRPC and Edge WSS.
 
 ## Containers, Scheduling & Licensing
 
