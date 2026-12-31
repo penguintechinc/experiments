@@ -14,12 +14,14 @@ use cli::{
     default_tools_manifest_path, find_companion_binary, find_executable_on_path, parse_cli,
     resolve_effective_overlays, CliCommand, DaemonAction, HarnessCommand, KubeCommand,
     MarketplaceCommand, McpCommand, PluginCommand, RootfsCommand, SessionCommand, ToolsCommand,
+    UpgradeOptions,
 };
 use gshell_core::agent::{AgentKind, GUEST_AGENT_MOUNT_DIR};
 use gshell_core::flags::FeatureFlags;
 use gshell_core::host_rootfs::{discover_host_agents, resolve_rootfs_mode, EffectiveRootfsMode};
 use gshell_core::ipc::{
     default_control_socket_path, send_daemon_request, DaemonRequest, DaemonResponse, OrcaLabels,
+    SandboxRecord,
 };
 use gshell_core::layering::{merge_policy_values, LayerKind};
 use gshell_core::oci_pull::pull_and_extract_oci_base;
@@ -99,6 +101,7 @@ fn dispatch(telemetry: &TelemetryHandle, raw_args: Vec<String>) -> Result<i32, S
         CliCommand::Plugin(sub) => cmd_plugin(sub),
         CliCommand::Harness(sub) => cmd_harness(sub),
         CliCommand::Session(sub) => cmd_session(sub),
+        CliCommand::Upgrade(opts) => cmd_upgrade(opts),
         CliCommand::Kube(sub) => cmd_kube(sub),
         CliCommand::Doctor { json } => cmd_doctor(json),
         CliCommand::Healthcheck => cmd_healthcheck(),
@@ -191,37 +194,115 @@ fn cmd_internal_exec_runsc(
     Err("__exec-runsc is only supported on Linux".to_string())
 }
 
+#[derive(serde::Serialize)]
+struct PsSandboxRow {
+    #[serde(flatten)]
+    record: SandboxRecord,
+    outdated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outdated_reason: Option<String>,
+}
+
+/// Evaluates whether a running sandbox uses an older `gshell-guest` build or version.
+fn evaluate_sandbox_outdated(
+    sb: &SandboxRecord,
+    current_guest_fp: Option<&str>,
+) -> (bool, Option<String>) {
+    if sb.status != "running" {
+        return (false, None);
+    }
+    if let Some(cur) = current_guest_fp {
+        match sb.guest_fingerprint.as_deref() {
+            None => return (true, Some("legacy sandbox (pre-fingerprint)".to_string())),
+            Some(old) if old != cur => {
+                return (true, Some(format!("gshell-guest changed ({old} -> {cur})")));
+            }
+            Some(_) => return (false, None),
+        }
+    }
+    let cur_ver = env!("CARGO_PKG_VERSION");
+    if sb.gshell_version.as_deref() != Some(cur_ver) {
+        let old = sb.gshell_version.as_deref().unwrap_or("unknown");
+        return (
+            true,
+            Some(format!("gshell version changed ({old} -> {cur_ver})")),
+        );
+    }
+    (false, None)
+}
+
+/// Suggests a best-effort wrapper resume command for an agent sandbox.
+fn resume_command_for_agent(agent: Option<&str>, workdir: &str) -> String {
+    match agent {
+        Some("claude") => "gclaude --continue".to_string(),
+        Some("codex") => "gcodex resume --last".to_string(),
+        Some("opencode") => "gopencode --continue".to_string(),
+        Some("hermes") => "ghermes --continue".to_string(),
+        Some("agy") => "gagy".to_string(),
+        _ => {
+            let escaped = workdir.replace('\'', "'\\''");
+            format!("gshell run --workdir '{escaped}'")
+        }
+    }
+}
+
 /// Lists sandboxes registered with `gshelld` (`gshell ps`).
 ///
 /// Formats either a concise status table or raw JSON records.
 fn cmd_ps(json_out: bool) -> Result<i32, String> {
     let sock = default_control_socket_path();
+    let current_fp = runner::compute_current_guest_fingerprint();
     match send_daemon_request(&sock, &DaemonRequest::ListSandboxes)? {
         DaemonResponse::SandboxList { sandboxes } => {
+            let rows: Vec<PsSandboxRow> = sandboxes
+                .into_iter()
+                .map(|record| {
+                    let (outdated, outdated_reason) =
+                        evaluate_sandbox_outdated(&record, current_fp.as_deref());
+                    PsSandboxRow {
+                        record,
+                        outdated,
+                        outdated_reason,
+                    }
+                })
+                .collect();
             if json_out {
-                let text = serde_json::to_string_pretty(&sandboxes)
+                let text = serde_json::to_string_pretty(&rows)
                     .map_err(|e| format!("failed serializing sandbox list: {e}"))?;
                 println!("{text}");
-            } else if sandboxes.is_empty() {
+            } else if rows.is_empty() {
                 println!("No sandboxes registered.");
             } else {
+                let mut any_outdated = false;
                 println!(
-                    "{:<16} {:<10} {:<16} {:<10} {:<8} {}",
-                    "SANDBOX_ID", "AGENT", "NAME", "STATUS", "PID", "WORKDIR"
+                    "{:<16} {:<10} {:<16} {:<10} {:<8} WORKDIR",
+                    "SANDBOX_ID", "AGENT", "NAME", "STATUS", "PID"
                 );
-                for sb in sandboxes {
+                for row in &rows {
+                    let sb = &row.record;
                     let pid_str = sb
                         .pid
                         .map(|p| p.to_string())
                         .unwrap_or_else(|| "-".to_string());
+                    let status_disp = if row.outdated {
+                        any_outdated = true;
+                        format!("{}*", sb.status)
+                    } else {
+                        sb.status.clone()
+                    };
                     println!(
                         "{:<16} {:<10} {:<16} {:<10} {:<8} {}",
                         sb.sandbox_id,
                         sb.agent.as_deref().unwrap_or("-"),
                         sb.name.as_deref().unwrap_or("-"),
-                        sb.status,
+                        status_disp,
                         pid_str,
                         sb.workdir
+                    );
+                }
+                if any_outdated {
+                    println!(
+                        "* outdated gshell-guest build; run 'gshell upgrade' or use Orca's gVisor Sandboxes panel"
                     );
                 }
             }
@@ -806,7 +887,236 @@ fn cmd_daemon(action: DaemonAction) -> Result<i32, String> {
                 Ok(1)
             }
         },
+        DaemonAction::Reload => match send_daemon_request(&sock, &DaemonRequest::Reload)? {
+            DaemonResponse::Ok { message } => {
+                println!("{message}");
+                Ok(0)
+            }
+            DaemonResponse::Error { message } => Err(message),
+            other => Err(format!("unexpected response from gshelld: {other:?}")),
+        },
     }
+}
+
+/// Reloads live daemon policies/kubeconfig seeds and upgrades outdated running sandboxes.
+fn cmd_upgrade(opts: UpgradeOptions) -> Result<i32, String> {
+    let sock = default_control_socket_path();
+    let current_fp = runner::compute_current_guest_fingerprint();
+    let current_ver = env!("CARGO_PKG_VERSION");
+
+    let daemon_reload = if opts.dry_run {
+        "skipped_dry_run".to_string()
+    } else if sock.exists() {
+        match send_daemon_request(&sock, &DaemonRequest::Reload) {
+            Ok(DaemonResponse::Ok { message }) => format!("ok: {message}"),
+            Ok(DaemonResponse::Error { message }) => format!("error: {message}"),
+            Ok(other) => format!("unexpected: {other:?}"),
+            Err(err) => format!("error: {err}"),
+        }
+    } else {
+        "daemon_not_running".to_string()
+    };
+
+    let sandboxes = if sock.exists() {
+        match send_daemon_request(&sock, &DaemonRequest::ListSandboxes)? {
+            DaemonResponse::SandboxList { sandboxes } => sandboxes,
+            DaemonResponse::Error { message } => return Err(message),
+            other => return Err(format!("unexpected response from gshelld: {other:?}")),
+        }
+    } else {
+        Vec::new()
+    };
+    let sessions = if sock.exists() {
+        session::list_persistent_sessions(&sock).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let session_by_sb: BTreeMap<String, session::PersistentSessionStatus> = sessions
+        .into_iter()
+        .filter(|s| s.status == "running")
+        .map(|s| (s.sandbox_id.clone(), s))
+        .collect();
+
+    let mut outdated_count = 0usize;
+    let mut restarted_sessions: Vec<String> = Vec::new();
+    let mut stopped_sandboxes: Vec<serde_json::Value> = Vec::new();
+    let mut report_rows: Vec<serde_json::Value> = Vec::new();
+
+    for sb in &sandboxes {
+        if sb.status != "running" {
+            continue;
+        }
+        let (outdated, outdated_reason) = evaluate_sandbox_outdated(sb, current_fp.as_deref());
+        if outdated {
+            outdated_count += 1;
+        }
+        let persist = session_by_sb.get(&sb.sandbox_id);
+        let targeted = if let Some(ref target_id) = opts.sandbox {
+            sb.sandbox_id == *target_id
+        } else if let Some(ref target_sess) = opts.session {
+            persist.is_some_and(|p| p.session_key == *target_sess)
+        } else if opts.all {
+            true
+        } else {
+            outdated
+        };
+
+        let resume_cmd = format!(
+            "cd '{}' && {}",
+            sb.workdir.replace('\'', "'\\''"),
+            resume_command_for_agent(sb.agent.as_deref(), &sb.workdir)
+        );
+        let (kind, action) = if !targeted {
+            let k = if persist.is_some() {
+                "persistent_session"
+            } else if let Some(ref orca) = sb.orca {
+                if orca.pane_key.is_none() {
+                    "orca_native_chat"
+                } else {
+                    "orca_managed"
+                }
+            } else {
+                "standalone"
+            };
+            (k, if outdated { "skipped" } else { "up_to_date" })
+        } else if let Some(p) = persist {
+            if !opts.dry_run && (opts.restart_sessions || opts.session.is_some()) {
+                if session::restart_persistent_session(&sock, &p.session_key)? {
+                    restarted_sessions.push(p.session_key.clone());
+                }
+                ("persistent_session", "restarted")
+            } else {
+                ("persistent_session", "restart_session")
+            }
+        } else if let Some(ref orca) = sb.orca {
+            if opts.sandbox.as_deref() == Some(sb.sandbox_id.as_str()) && !opts.dry_run {
+                match send_daemon_request(
+                    &sock,
+                    &DaemonRequest::StopSandbox {
+                        sandbox_id: sb.sandbox_id.clone(),
+                    },
+                )? {
+                    DaemonResponse::Ok { .. } => {
+                        session::cleanup_session_for_sandbox_id(&sb.sandbox_id);
+                        stopped_sandboxes.push(json!({
+                            "sandbox_id": sb.sandbox_id,
+                            "agent": sb.agent,
+                            "workdir": sb.workdir,
+                            "resume_command": resume_cmd,
+                        }));
+                    }
+                    DaemonResponse::Error { message } => return Err(message),
+                    other => return Err(format!("unexpected response from gshelld: {other:?}")),
+                }
+                if orca.pane_key.is_none() {
+                    ("orca_native_chat", "stopped")
+                } else {
+                    ("orca_managed", "stopped")
+                }
+            } else if orca.pane_key.is_none() {
+                ("orca_native_chat", "manual_restart")
+            } else {
+                ("orca_managed", "use_orca_panel")
+            }
+        } else if !opts.dry_run
+            && (opts.stop_standalone || opts.sandbox.as_deref() == Some(sb.sandbox_id.as_str()))
+        {
+            match send_daemon_request(
+                &sock,
+                &DaemonRequest::StopSandbox {
+                    sandbox_id: sb.sandbox_id.clone(),
+                },
+            )? {
+                DaemonResponse::Ok { .. } => {
+                    session::cleanup_session_for_sandbox_id(&sb.sandbox_id);
+                    stopped_sandboxes.push(json!({
+                        "sandbox_id": sb.sandbox_id,
+                        "agent": sb.agent,
+                        "workdir": sb.workdir,
+                        "resume_command": resume_cmd,
+                    }));
+                }
+                DaemonResponse::Error { message } => return Err(message),
+                other => return Err(format!("unexpected response from gshelld: {other:?}")),
+            }
+            ("standalone", "stopped")
+        } else {
+            ("standalone", "stop_and_resume")
+        };
+
+        report_rows.push(json!({
+            "sandbox_id": sb.sandbox_id,
+            "agent": sb.agent,
+            "workdir": sb.workdir,
+            "session_key": persist.map(|p| p.session_key.as_str()),
+            "kind": kind,
+            "outdated": outdated,
+            "outdated_reason": outdated_reason,
+            "targeted": targeted,
+            "action": action,
+            "resume_command": resume_cmd,
+        }));
+    }
+
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "daemon_reload": daemon_reload,
+                "current_gshell_version": current_ver,
+                "current_guest_fingerprint": current_fp,
+                "outdated_count": outdated_count,
+                "sandboxes": report_rows,
+                "restarted_sessions": restarted_sessions,
+                "stopped_sandboxes": stopped_sandboxes,
+            }))
+            .map_err(|e| format!("failed serializing upgrade report: {e}"))?
+        );
+    } else {
+        println!("Live policy/kubeconfig reload: {daemon_reload}");
+        println!(
+            "Current build: gshell={current_ver} gshell-guest={}",
+            current_fp.as_deref().unwrap_or("missing")
+        );
+        if report_rows.is_empty() {
+            println!("No running sandboxes.");
+        } else {
+            for row in &report_rows {
+                let id = row["sandbox_id"].as_str().unwrap_or("-");
+                let agent = row["agent"].as_str().unwrap_or("-");
+                let kind = row["kind"].as_str().unwrap_or("-");
+                let action = row["action"].as_str().unwrap_or("-");
+                let reason = row["outdated_reason"].as_str().unwrap_or("up to date");
+                println!("- {id} ({agent}, {kind}): {action} [{reason}]");
+                match action {
+                    "use_orca_panel" => {
+                        println!("    Orca: open the gVisor Sandboxes panel and click 'Upgrade outdated' to stop and resume automatically.");
+                    }
+                    "restart_session" => {
+                        if let Some(sk) = row["session_key"].as_str() {
+                            println!("    Run: gshell session restart {sk}");
+                        }
+                    }
+                    "stop_and_resume" | "stopped" => {
+                        if let Some(cmd) = row["resume_command"].as_str() {
+                            println!("    Resume: {cmd}");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !restarted_sessions.is_empty() {
+            println!(
+                "Restarted persistent session(s): {} (next command boots fresh)",
+                restarted_sessions.join(", ")
+            );
+        }
+        if outdated_count == 0 {
+            println!("All running sandboxes are up to date.");
+        }
+    }
+    Ok(0)
 }
 
 /// Checks host runtime dependencies, manifests, rootfs, and daemon reachability.
@@ -1263,6 +1573,10 @@ fn cmd_sandbox_register(
             no_overlays,
             extra_binary_aliases: BTreeMap::new(),
             orca: OrcaLabels::from_process_env(),
+            gshell_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            guest_fingerprint: runner::compute_current_guest_fingerprint(),
+            features: Vec::new(),
+            orca_bot: None,
         },
     )? {
         DaemonResponse::SandboxRegistered {
@@ -1279,6 +1593,14 @@ fn cmd_sandbox_register(
             git_sign_tcp,
             kube_proxy_uds,
             kube_proxy_tcp,
+            kube_seed_dir,
+            orca_bot_rpc_uds: _,
+            orca_bot_rpc_tcp: _,
+            orca_bot_mcp_uds: _,
+            orca_bot_mcp_tcp: _,
+            orca_bot_runtime_id: _,
+            git_cred_uds: _,
+            git_cred_tcp: _,
         } => {
             write_secret_file_0600(secret_file, &hmac_secret)?;
             if json_out {
@@ -1296,6 +1618,7 @@ fn cmd_sandbox_register(
                         "git_sign_tcp": git_sign_tcp,
                         "kube_proxy_uds": kube_proxy_uds,
                         "kube_proxy_tcp": kube_proxy_tcp,
+                        "kube_seed_dir": kube_seed_dir,
                         "secret_file": secret_file,
                     }))
                     .map_err(|e| format!("failed serializing registration result: {e}"))?
@@ -2802,6 +3125,48 @@ fn cmd_session(sub: SessionCommand) -> Result<i32, String> {
                 Err("Usage: gshell session stop <name> | --all [--json]".to_string())
             }
         }
+        SessionCommand::Restart {
+            name,
+            all,
+            outdated,
+            json: json_out,
+        } => {
+            let restarted = if let Some(key) = name {
+                let existed = session::restart_persistent_session(&sock, &key)?;
+                if !existed {
+                    return Err(format!("unknown persistent session '{key}'"));
+                }
+                vec![key]
+            } else if all {
+                session::restart_persistent_sessions(&sock, false)?
+            } else if outdated {
+                session::restart_persistent_sessions(&sock, true)?
+            } else {
+                return Err(
+                    "Usage: gshell session restart <name> | --all | --outdated [--json]"
+                        .to_string(),
+                );
+            };
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "restarted": restarted,
+                        "note": "next command boots fresh container with latest binaries/features"
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else if restarted.is_empty() {
+                println!("No matching persistent sessions to restart.");
+            } else {
+                println!(
+                    "Restarted {} persistent session(s): {} (next command boots fresh)",
+                    restarted.len(),
+                    restarted.join(", ")
+                );
+            }
+            Ok(0)
+        }
         SessionCommand::Clean { json: json_out } => {
             let cleaned = session::clean_stale_sessions(&sock)?;
             if json_out {
@@ -2964,7 +3329,7 @@ fn cmd_kube(sub: KubeCommand) -> Result<i32, String> {
 
             // Validate resulting merged policy BEFORE writing 90-kube-overrides.yaml.
             let policy_path = default_policy_path();
-            if policy_path.is_file() {
+            let candidate: PolicyManifest = if policy_path.is_file() {
                 let eff_overlays =
                     resolve_effective_overlays(&policy_path, LayerKind::Policy, &[], false)?;
                 let base_policy =
@@ -2972,28 +3337,52 @@ fn cmd_kube(sub: KubeCommand) -> Result<i32, String> {
                         .map_err(|e| format!("failed loading {}: {e}", policy_path.display()))?;
                 let base_val = serde_json::to_value(&base_policy).map_err(|e| e.to_string())?;
                 let merged_val = merge_policy_values(base_val, doc.clone())?;
-                let candidate: PolicyManifest = serde_json::from_value(merged_val)
+                let cand: PolicyManifest = serde_json::from_value(merged_val)
                     .map_err(|e| format!("kube override produced invalid policy: {e}"))?;
-                if let Err(errs) = candidate.validate() {
+                if let Err(errs) = cand.validate() {
                     return Err(format!(
                         "kube override produced invalid policy {}: {}",
                         policy_path.display(),
                         errs.join("; ")
                     ));
                 }
+                cand
             } else {
                 let base_val =
                     serde_json::to_value(PolicyManifest::default()).map_err(|e| e.to_string())?;
                 let merged_val = merge_policy_values(base_val, doc.clone())?;
-                let candidate: PolicyManifest = serde_json::from_value(merged_val)
+                let cand: PolicyManifest = serde_json::from_value(merged_val)
                     .map_err(|e| format!("kube override produced invalid policy: {e}"))?;
-                if let Err(errs) = candidate.validate() {
+                if let Err(errs) = cand.validate() {
                     return Err(format!(
                         "kube override produced invalid policy: {}",
                         errs.join("; ")
                     ));
                 }
-            }
+                cand
+            };
+
+            let shadowing_globs: Vec<String> = if pattern.contains('*') || pattern.contains('?') {
+                candidate
+                    .kubernetes
+                    .contexts
+                    .iter()
+                    .filter(|(other_pat, &other_mode)| {
+                        *other_pat != pattern
+                            && (other_pat.contains('*') || other_pat.contains('?'))
+                            && matches!(
+                                (mode, other_mode),
+                                (
+                                    KubeAccessMode::ReadWrite,
+                                    KubeAccessMode::ReadOnly | KubeAccessMode::Deny
+                                ) | (KubeAccessMode::ReadOnly, KubeAccessMode::Deny)
+                            )
+                    })
+                    .map(|(other_pat, &other_mode)| format!("{other_pat}={}", other_mode.as_str()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
             if let Some(parent) = override_path.parent() {
                 std::fs::create_dir_all(parent)
@@ -3003,16 +3392,27 @@ fn cmd_kube(sub: KubeCommand) -> Result<i32, String> {
             std::fs::write(&override_path, rendered)
                 .map_err(|e| format!("failed writing {}: {e}", override_path.display()))?;
             let reload = send_reload();
+            if !shadowing_globs.is_empty() {
+                eprintln!(
+                    "warning: glob '{pattern}' ({}) may be shadowed by more restrictive glob(s): {} (most-restrictive glob wins; use an exact context name from `gshell kube list` to override)",
+                    mode.as_str(),
+                    shadowing_globs.join(", ")
+                );
+            }
             if json {
+                let mut payload = json!({
+                    "pattern": pattern,
+                    "access": mode.as_str(),
+                    "override_file": override_path,
+                    "reload": reload,
+                });
+                if !shadowing_globs.is_empty() {
+                    payload["shadowing_globs"] = json!(shadowing_globs);
+                }
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "pattern": pattern,
-                        "access": mode.as_str(),
-                        "override_file": override_path,
-                        "reload": reload,
-                    }))
-                    .map_err(|e| format!("failed serializing kube override: {e}"))?
+                    serde_json::to_string_pretty(&payload)
+                        .map_err(|e| format!("failed serializing kube override: {e}"))?
                 );
             } else {
                 println!(
@@ -4295,6 +4695,7 @@ mod tests {
             rootfs_explicit: false,
             rootfs_mode: None,
             persist: None,
+            orca_bot: false,
             standalone: false,
             dry_run: false,
             debug: false,
@@ -4475,6 +4876,7 @@ mod tests {
             rootfs_explicit: false,
             rootfs_mode: Some("image".to_string()),
             persist: None,
+            orca_bot: false,
             standalone: false,
             dry_run: true,
             debug: false,
@@ -5249,6 +5651,7 @@ mod tests {
             rootfs_explicit: false,
             rootfs_mode: Some("host".to_string()),
             persist: None,
+            orca_bot: false,
             standalone: false,
             dry_run: true,
             debug: false,
@@ -5387,6 +5790,7 @@ mod tests {
             rootfs_explicit: false,
             rootfs_mode: Some("host".to_string()),
             persist: None,
+            orca_bot: false,
             standalone: false,
             dry_run: true,
             debug: false,
@@ -5976,6 +6380,88 @@ terminal:
             parse_cli(["session", "clean"].into_iter().map(String::from)).expect("session clean"),
             CliCommand::Session(SessionCommand::Clean { json: false })
         );
+        assert_eq!(
+            parse_cli(["daemon", "reload"].into_iter().map(String::from)).expect("daemon reload"),
+            CliCommand::Daemon(DaemonAction::Reload)
+        );
+        assert_eq!(
+            parse_cli(
+                ["session", "restart", "--outdated", "--json"]
+                    .into_iter()
+                    .map(String::from)
+            )
+            .expect("session restart outdated"),
+            CliCommand::Session(SessionCommand::Restart {
+                name: None,
+                all: false,
+                outdated: true,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_cli(
+                ["upgrade", "--restart-sessions", "--dry-run", "--json"]
+                    .into_iter()
+                    .map(String::from)
+            )
+            .expect("upgrade parse"),
+            CliCommand::Upgrade(UpgradeOptions {
+                outdated: true,
+                all: false,
+                sandbox: None,
+                session: None,
+                restart_sessions: true,
+                stop_standalone: false,
+                dry_run: true,
+                json: true,
+            })
+        );
+        assert!(parse_cli(
+            ["upgrade", "--outdated", "--all"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
+
+        let base_sb = SandboxRecord {
+            sandbox_id: "gs-1".to_string(),
+            name: None,
+            pid: Some(123),
+            workdir: "/tmp/proj".to_string(),
+            policy_path: "/tmp/p.yaml".to_string(),
+            egress_uds: None,
+            egress_tcp: None,
+            hmac_secret_redacted: "abc***".to_string(),
+            created_at_secs: 1,
+            last_activity_secs: 2,
+            status: "running".to_string(),
+            agent: Some("claude".to_string()),
+            orca: None,
+            gshell_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            guest_fingerprint: Some("aaaa1111bbbb2222".to_string()),
+            features: Vec::new(),
+        };
+        assert_eq!(
+            evaluate_sandbox_outdated(&base_sb, Some("aaaa1111bbbb2222")),
+            (false, None)
+        );
+        assert!(evaluate_sandbox_outdated(&base_sb, Some("9999888877776666")).0);
+        let mut legacy_sb = base_sb.clone();
+        legacy_sb.guest_fingerprint = None;
+        assert!(evaluate_sandbox_outdated(&legacy_sb, Some("aaaa1111bbbb2222")).0);
+        assert_eq!(
+            resume_command_for_agent(Some("claude"), "/tmp/proj"),
+            "gclaude --continue"
+        );
+        assert_eq!(
+            resume_command_for_agent(Some("codex"), "/tmp/proj"),
+            "gcodex resume --last"
+        );
+        assert_eq!(
+            resume_command_for_agent(Some("hermes"), "/tmp/proj"),
+            "ghermes --continue"
+        );
+        assert_eq!(resume_command_for_agent(Some("agy"), "/tmp/proj"), "gagy");
     }
 
     #[test]
@@ -6111,6 +6597,7 @@ terminal:
                 rootfs_explicit: false,
                 rootfs_mode: Some("host".to_string()),
                 persist: None,
+                orca_bot: false,
                 standalone: false,
                 dry_run: true,
                 debug: false,

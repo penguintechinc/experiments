@@ -30,6 +30,15 @@ const DOMAIN_GIT_SIGN: &[u8] = b"gshell-git-sign-v1";
 /// Wire purpose identifier for the host-side Kubernetes API proxy (`0x06`).
 pub const PURPOSE_KUBE_PROXY: u8 = 0x06;
 const DOMAIN_KUBE_PROXY: &[u8] = b"gshell-kube-proxy-v1";
+/// Wire purpose identifier for the host-side Orca bot runtime RPC proxy (`0x07`).
+pub const PURPOSE_ORCA_BOT_RPC: u8 = 0x07;
+const DOMAIN_ORCA_BOT_RPC: &[u8] = b"gshell-orca-bot-rpc-v1";
+/// Wire purpose identifier for the host-side Orca bot MCP bridge (`0x08`).
+pub const PURPOSE_ORCA_BOT_MCP: u8 = 0x08;
+const DOMAIN_ORCA_BOT_MCP: &[u8] = b"gshell-orca-bot-mcp-v1";
+/// Wire purpose identifier for the host-side HTTPS git credential proxy (`0x09`).
+pub const PURPOSE_GIT_CRED: u8 = 0x09;
+const DOMAIN_GIT_CRED: &[u8] = b"gshell-git-cred-v1";
 
 /// Errors returned during the `GSHELL_ENC_V1` mutual authentication handshake.
 ///
@@ -454,6 +463,9 @@ fn domain_for(purpose: u8) -> Result<&'static [u8], HandshakeError> {
         PURPOSE_MCP_GATEWAY => Ok(DOMAIN_MCP_GATEWAY),
         PURPOSE_GIT_SIGN => Ok(DOMAIN_GIT_SIGN),
         PURPOSE_KUBE_PROXY => Ok(DOMAIN_KUBE_PROXY),
+        PURPOSE_ORCA_BOT_RPC => Ok(DOMAIN_ORCA_BOT_RPC),
+        PURPOSE_ORCA_BOT_MCP => Ok(DOMAIN_ORCA_BOT_MCP),
+        PURPOSE_GIT_CRED => Ok(DOMAIN_GIT_CRED),
         other => Err(HandshakeError::AuthFailed(format!(
             "unsupported channel purpose byte: 0x{other:02x}"
         ))),

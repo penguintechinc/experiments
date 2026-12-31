@@ -45,6 +45,12 @@ pub struct PolicyManifest {
     /// Host-side Kubernetes API proxy policy restricting accessible contexts.
     #[serde(default)]
     pub kubernetes: KubernetesPolicy,
+    /// Host-side Orca bot RPC and MCP bridge policy (bot sessions only).
+    #[serde(default)]
+    pub orca_bot: OrcaBotPolicy,
+    /// Host-side HTTPS git credential proxy policy.
+    #[serde(default)]
+    pub git_credentials: GitCredentialPolicy,
 }
 
 impl Default for PolicyManifest {
@@ -63,6 +69,8 @@ impl Default for PolicyManifest {
             credentials: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
             kubernetes: KubernetesPolicy::default(),
+            orca_bot: OrcaBotPolicy::default(),
+            git_credentials: GitCredentialPolicy::default(),
         }
     }
 }
@@ -192,6 +200,191 @@ impl KubernetesPolicy {
             }
         }
         best.unwrap_or(self.default_access)
+    }
+}
+
+/// Policy configuration for the host-side Orca bot RPC and MCP bridge.
+///
+/// Applies strictly to Orca bot sessions; standard sessions never activate this bridge.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OrcaBotPolicy {
+    /// Enables the host-side Orca bot RPC proxy when `true`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Enables host-executed `orca mcp connect` / `exec` bridging for bot sessions.
+    #[serde(default)]
+    pub allow_bot_mcps: bool,
+    /// Case-sensitive `*`/`?` glob allowlist of Orca runtime RPC methods.
+    #[serde(default)]
+    pub allow_methods: Vec<String>,
+    /// Case-sensitive `*`/`?` glob denylist overriding `allow_methods`.
+    #[serde(default)]
+    pub deny_methods: Vec<String>,
+    /// Optional case-sensitive `*`/`?` glob allowlist of bot MCP server IDs (empty = all allowed).
+    #[serde(default)]
+    pub allow_mcp_ids: Vec<String>,
+    /// Case-sensitive `*`/`?` glob denylist of bot MCP server IDs overriding `allow_mcp_ids`.
+    #[serde(default)]
+    pub deny_mcp_ids: Vec<String>,
+}
+
+/// Iterative case-sensitive `*`/`?` glob matcher (`O(N*M)` without backtracking blowup).
+pub fn orca_glob_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Validates an Orca bot RPC method or MCP ID glob pattern.
+pub fn is_valid_orca_pattern(pattern: &str) -> bool {
+    !pattern.is_empty()
+        && pattern.len() <= 128
+        && pattern
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !b.is_ascii_whitespace())
+}
+
+impl OrcaBotPolicy {
+    /// Returns `true` when `method` is allowed by policy (deny rules always win).
+    pub fn is_method_allowed(&self, method: &str) -> bool {
+        if !self.enabled || method.is_empty() {
+            return false;
+        }
+        if self
+            .deny_methods
+            .iter()
+            .any(|pat| orca_glob_match(pat, method))
+        {
+            return false;
+        }
+        self.allow_methods
+            .iter()
+            .any(|pat| orca_glob_match(pat, method))
+    }
+
+    /// Returns `true` when bot MCP server `id` is allowed by policy (deny rules always win).
+    pub fn is_mcp_id_allowed(&self, id: &str) -> bool {
+        if !self.enabled || !self.allow_bot_mcps || id.is_empty() {
+            return false;
+        }
+        if self.deny_mcp_ids.iter().any(|pat| orca_glob_match(pat, id)) {
+            return false;
+        }
+        if self.allow_mcp_ids.is_empty() {
+            true
+        } else {
+            self.allow_mcp_ids
+                .iter()
+                .any(|pat| orca_glob_match(pat, id))
+        }
+    }
+}
+
+/// Policy configuration for the host-side HTTPS git credential proxy (`gshelld`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitCredentialPolicy {
+    /// Enables the host-side git credential proxy when `true`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Allowlisted exact hostnames or `*.suffix` patterns (never bare `"*"`).
+    #[serde(default)]
+    pub allow_hosts: Vec<String>,
+    /// Denylisted exact hostnames or `*.suffix` patterns overriding `allow_hosts`.
+    #[serde(default)]
+    pub deny_hosts: Vec<String>,
+    /// When `true`, allows host `git credential fill` for non-GitHub allowlisted HTTPS hosts.
+    #[serde(default)]
+    pub allow_host_git_credential_fill: bool,
+}
+
+/// Validates a host pattern under `git_credentials.allow_hosts` / `deny_hosts`.
+pub fn is_valid_git_cred_host_pattern(pattern: &str) -> bool {
+    if pattern.is_empty() || pattern.len() > 253 || pattern == "*" || pattern.contains("..") {
+        return false;
+    }
+    if pattern.bytes().any(|b| {
+        !b.is_ascii_graphic()
+            || b.is_ascii_whitespace()
+            || matches!(b, b'/' | b'\\' | b':' | b'@' | b'?' | b'#')
+    }) {
+        return false;
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        !suffix.is_empty()
+            && suffix.contains('.')
+            && !suffix.starts_with('.')
+            && !suffix.ends_with('.')
+            && !suffix.starts_with('-')
+            && !suffix.ends_with('-')
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    } else {
+        !pattern.starts_with('.')
+            && !pattern.ends_with('.')
+            && !pattern.starts_with('-')
+            && !pattern.ends_with('-')
+            && pattern
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    }
+}
+
+/// Matches a hostname against an exact host or `*.suffix` pattern (ASCII case-insensitive).
+pub fn git_cred_host_matches(pattern: &str, host: &str) -> bool {
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        let dot_suffix = format!(".{}", suffix.to_ascii_lowercase());
+        let h = host.to_ascii_lowercase();
+        h.len() > dot_suffix.len() && h.ends_with(&dot_suffix)
+    } else {
+        pattern.eq_ignore_ascii_case(host)
+    }
+}
+
+impl GitCredentialPolicy {
+    /// Returns `true` when `host` is valid and allowed by policy (deny always wins).
+    pub fn is_host_allowed(&self, host: &str) -> bool {
+        if !self.enabled || host.is_empty() || host.contains("..") {
+            return false;
+        }
+        if host.bytes().any(|b| {
+            !b.is_ascii_graphic()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'@' | b'/' | b'\\' | b':' | b'?' | b'#')
+        }) {
+            return false;
+        }
+        if self
+            .deny_hosts
+            .iter()
+            .any(|pat| git_cred_host_matches(pat, host))
+        {
+            return false;
+        }
+        self.allow_hosts
+            .iter()
+            .any(|pat| git_cred_host_matches(pat, host))
     }
 }
 
@@ -1782,6 +1975,40 @@ impl PolicyManifest {
             }
         }
 
+        for (field, list) in [
+            ("orca_bot.allow_methods", &self.orca_bot.allow_methods),
+            ("orca_bot.deny_methods", &self.orca_bot.deny_methods),
+            ("orca_bot.allow_mcp_ids", &self.orca_bot.allow_mcp_ids),
+            ("orca_bot.deny_mcp_ids", &self.orca_bot.deny_mcp_ids),
+        ] {
+            for (idx, pat) in list.iter().enumerate() {
+                if !is_valid_orca_pattern(pat) {
+                    errors.push(format!(
+                        "{field}[{idx}] '{pat}' must be 1..=128 printable ASCII chars without whitespace"
+                    ));
+                }
+            }
+        }
+
+        for (field, list) in [
+            (
+                "git_credentials.allow_hosts",
+                &self.git_credentials.allow_hosts,
+            ),
+            (
+                "git_credentials.deny_hosts",
+                &self.git_credentials.deny_hosts,
+            ),
+        ] {
+            for (idx, pat) in list.iter().enumerate() {
+                if !is_valid_git_cred_host_pattern(pat) {
+                    errors.push(format!(
+                        "{field}[{idx}] '{pat}' must be a valid hostname or '*.suffix' pattern"
+                    ));
+                }
+            }
+        }
+
         if errors.is_empty() {
             Ok(warnings)
         } else {
@@ -3291,5 +3518,162 @@ kubernetes:
 
         let yaml_bad = "version: 1\nfilesystem_policy:\n  git_parent_repo_mount: bogus\n";
         assert!(PolicyManifest::from_yaml_str(yaml_bad).is_err());
+    }
+
+    #[test]
+    fn test_penguintech_profile_allows_ric1_beta_with_nonprod_overlay() {
+        let base =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/gshell/agent-policy.yaml");
+        let prof_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config/gshell/profiles/penguintech/agent-policy.yaml");
+        let plugin_prof_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins/profile-penguintech/policy.yaml");
+        let nonprod_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins/kubernetes-nonprod-only/policy.yaml");
+
+        let prof_manifest =
+            PolicyManifest::load_with_overlays(&base, std::slice::from_ref(&prof_path))
+                .expect("load base + penguintech profile");
+        prof_manifest.validate().expect("validate base + profile");
+
+        let plugin_prof_manifest =
+            PolicyManifest::load_with_overlays(&base, std::slice::from_ref(&plugin_prof_path))
+                .expect("load base + profile-penguintech plugin");
+        assert_eq!(
+            prof_manifest.kubernetes.contexts, plugin_prof_manifest.kubernetes.contexts,
+            "profile overlay and plugin policy kubernetes.contexts must stay synchronized"
+        );
+
+        for allowed in [
+            "ric1-beta",
+            "do-ric1-beta",
+            "do-ric1-ric1-beta",
+            "dal2alpha",
+            "dal2beta",
+        ] {
+            assert_eq!(
+                prof_manifest.kubernetes.evaluate_context(allowed),
+                KubeAccessMode::ReadWrite,
+                "expected {allowed} read_write under base+profile"
+            );
+        }
+        for ro in [
+            "do-ric1-k8s-1-36-0-do-0-ric1-1779562230888",
+            "do-ric1-gamma",
+            "do-ric1-prod",
+            "ric1-gamma",
+            "ric1-prod",
+            "my-prod-beta",
+        ] {
+            assert_eq!(
+                prof_manifest.kubernetes.evaluate_context(ro),
+                KubeAccessMode::ReadOnly,
+                "expected {ro} read_only under base+profile"
+            );
+        }
+
+        // Order: base -> kubernetes-nonprod-only -> penguintech profile (matching org override order).
+        let combined = PolicyManifest::load_with_overlays(&base, &[nonprod_path, prof_path])
+            .expect("load base + nonprod + profile");
+        combined.validate().expect("validate combined");
+        for allowed in [
+            "ric1-beta",
+            "do-ric1-beta",
+            "do-ric1-ric1-beta",
+            "dal2alpha",
+            "dal2beta",
+        ] {
+            assert_eq!(
+                combined.kubernetes.evaluate_context(allowed),
+                KubeAccessMode::ReadWrite,
+                "expected {allowed} read_write with nonprod overlay"
+            );
+        }
+        for denied in [
+            "do-ric1-k8s-1-36-0-do-0-ric1-1779562230888",
+            "do-ric1-gamma",
+            "do-ric1-prod",
+            "ric1-gamma",
+            "ric1-prod",
+            "my-prod-beta",
+        ] {
+            assert_eq!(
+                combined.kubernetes.evaluate_context(denied),
+                KubeAccessMode::Deny,
+                "expected {denied} deny with nonprod overlay"
+            );
+        }
+    }
+
+    #[test]
+    fn test_default_agent_policy_orca_bot_rules() {
+        let base =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/gshell/agent-policy.yaml");
+        let manifest = PolicyManifest::from_yaml_file(&base).expect("load default agent-policy");
+        manifest.validate().expect("validate default agent-policy");
+        assert!(manifest.orca_bot.enabled);
+        assert!(manifest.orca_bot.allow_bot_mcps);
+
+        for allowed in [
+            "bots.connectors",
+            "connector.reply",
+            "slack.post",
+            "gmail.search",
+            "linear.issueCreate",
+            "jira.getIssue",
+            "skills.discover",
+            "mcpServers.list",
+            "status.get",
+            "agentSession.toolCaller",
+        ] {
+            assert!(
+                manifest.orca_bot.is_method_allowed(allowed),
+                "expected orca_bot method {allowed} to be allowed"
+            );
+        }
+        for denied in [
+            "terminal.create",
+            "computer.click",
+            "plugin.install",
+            "account.add",
+            "worktree.create",
+            "mcpServers.connect",
+        ] {
+            assert!(
+                !manifest.orca_bot.is_method_allowed(denied),
+                "expected orca_bot method {denied} to be denied"
+            );
+        }
+        assert!(manifest.orca_bot.is_mcp_id_allowed("slack-mcp"));
+        assert!(!manifest.orca_bot.is_mcp_id_allowed(""));
+        assert!(!orca_glob_match("Bots.*", "bots.connectors"));
+        assert!(orca_glob_match("bots.?", "bots.a"));
+        assert!(!is_valid_orca_pattern("bad method"));
+        assert!(!is_valid_orca_pattern("bad\nmethod"));
+    }
+
+    #[test]
+    fn test_default_agent_policy_git_credentials_rules() {
+        let base =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/gshell/agent-policy.yaml");
+        let manifest = PolicyManifest::from_yaml_file(&base).expect("load default agent-policy");
+        manifest.validate().expect("validate default agent-policy");
+        assert!(manifest.git_credentials.enabled);
+        assert!(!manifest.git_credentials.allow_host_git_credential_fill);
+        assert!(manifest.git_credentials.is_host_allowed("github.com"));
+        assert!(manifest.git_credentials.is_host_allowed("GITHUB.COM"));
+        assert!(manifest.git_credentials.is_host_allowed("gist.github.com"));
+        assert!(!manifest.git_credentials.is_host_allowed("gitlab.com"));
+        assert!(!manifest.git_credentials.is_host_allowed("evil.example.com"));
+        assert!(!manifest
+            .git_credentials
+            .is_host_allowed("github.com@evil.com"));
+        assert!(!manifest.git_credentials.is_host_allowed("github.com/path"));
+        assert!(!manifest.git_credentials.is_host_allowed("github.com:443"));
+        assert!(!is_valid_git_cred_host_pattern("*"));
+        assert!(!is_valid_git_cred_host_pattern("*.com"));
+        assert!(is_valid_git_cred_host_pattern("*.corp.example"));
+        assert!(git_cred_host_matches("*.corp.example", "git.corp.example"));
+        assert!(!git_cred_host_matches("*.corp.example", "corp.example"));
     }
 }

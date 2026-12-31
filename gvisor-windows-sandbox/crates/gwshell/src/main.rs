@@ -770,7 +770,18 @@ fn cmd_run(
     let mut guest_cmd = resolved.guest_cmd;
     guest_cmd.extend(rewritten.args);
 
-    let secrets = collect_secrets(resolved.agent.as_deref(), flags)?;
+    let mut secrets = collect_secrets(resolved.agent.as_deref(), flags)?;
+    if rewritten.orca_bot {
+        for key in [
+            "ORCA_BOT_TOOLS_TOKEN",
+            "ORCA_MCP_TOKEN",
+            "ORCA_AGENT_SESSION_TOOL_TOKEN",
+        ] {
+            if let Some(val) = host_env_map.get(key).filter(|v| !v.trim().is_empty()) {
+                secrets.insert(key.to_string(), SecretValue::new(val.clone()));
+            }
+        }
+    }
     let has_secrets = !secrets.is_empty();
 
     let staged_token = if has_secrets {
@@ -796,6 +807,7 @@ fn cmd_run(
         agent: resolved.agent.clone(),
         persist: opts.persist.clone(),
         git_parent_repo: opts.git_parent_repo.clone(),
+        orca_bot: rewritten.orca_bot,
         mounts: mounts.clone(),
         guest_env,
         secret_token: staged_token.clone(),
@@ -1356,7 +1368,7 @@ fn cmd_wsl_service(args: &[String], telemetry: &TelemetryHandle) -> Result<i32, 
 
 fn print_usage() {
     stdout_line(
-        "Usage: gwshell <run|resolve|doctor|install-shims|plugin|mcp|harness|kube|ps|stop|clean|daemon|session|service> [--git-parent-repo <rw|ro|none>] [options] [-- <command> [args...]]",
+        "Usage: gwshell <run|resolve|doctor|install-shims|plugin|mcp|harness|kube|ps|stop|clean|daemon|session|upgrade|service> [--git-parent-repo <rw|ro|none>] [options] [-- <command> [args...]]",
     );
 }
 
@@ -1375,9 +1387,8 @@ fn main() -> ExitCode {
         "resolve" => cmd_resolve(rest, &telemetry, &flags),
         "doctor" => cmd_doctor(rest, &telemetry),
         "install-shims" => cmd_install_shims(rest),
-        "plugin" | "mcp" | "harness" | "kube" | "ps" | "stop" | "clean" | "daemon" | "session" => {
-            cmd_passthrough_gshell(sub, rest, &telemetry)
-        }
+        "plugin" | "mcp" | "harness" | "kube" | "ps" | "stop" | "clean" | "daemon" | "session"
+        | "upgrade" => cmd_passthrough_gshell(sub, rest, &telemetry),
         "service" => cmd_wsl_service(rest, &telemetry),
         "-h" | "--help" | "help" => {
             print_usage();

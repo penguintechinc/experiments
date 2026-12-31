@@ -81,6 +81,9 @@ export function fixture({ sandboxes = [sandbox(1)], agents, overrides = OVERRIDE
     if (args[0] === 'daemon' && args[1] === 'status') {
       return `gshelld running: pid=${world.daemonPid} version=0.1.0 active_sandboxes=1 exe=/x/gshelld socket=/run/secret/control.sock`
     }
+    if (args[0] === 'daemon' && args[1] === 'reload') {
+      return 'reloaded config_changed=false policies_reloaded=1 policies_failed=0'
+    }
     return ''
   }
 

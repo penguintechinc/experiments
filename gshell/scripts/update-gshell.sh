@@ -234,6 +234,21 @@ PY
   if [ "$plugin_missing" = "1" ]; then
     warn "Orca plugin is not built yet (nothing in integrations/orca-plugin); no plugin was installed."
   fi
+  if [ "$dry_run" = "0" ] && [ -x "${install_dir}/gshell" ]; then
+    local outdated_count=""
+    outdated_count="$("${install_dir}/gshell" upgrade --dry-run --json 2>/dev/null | python3 -I -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+n = d.get("outdated_count")
+print(n if isinstance(n, int) else "")
+' 2>/dev/null || true)"
+    if [ -n "$outdated_count" ] && [ "$outdated_count" -gt 0 ] 2>/dev/null; then
+      info "${outdated_count} running sandbox(es) are using an older gshell-guest build. Click 'Upgrade outdated' in Orca's gVisor Sandboxes panel, or run: gshell upgrade --restart-sessions (or 'gshell upgrade' to inspect)."
+    fi
+  fi
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then

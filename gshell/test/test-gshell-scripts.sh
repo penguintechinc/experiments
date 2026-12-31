@@ -250,6 +250,38 @@ PY
       fail "shellcheck reported issues on generated gshell-wrap-claude or gshell-wrap-agy"
     fi
   fi
+  if [ "$wrap_ok" -eq 1 ]; then
+    wrap_gh_default="$(ORCA_CONFIG_DIR="$TMP/wrap_orca" GH_TOKEN="gho_test_secret" GSHELL_KEYCHAIN_ENV="$TMP/wrap_stub/no-kc" GSHELL_BIN="$TMP/wrap_stub/gshell" bash "$TMP/bin_cfg/gshell-wrap-claude")"
+    wrap_gh_optin="$(ORCA_CONFIG_DIR="$TMP/wrap_orca" GSHELL_FORWARD_GH_TOKEN=1 GH_TOKEN="gho_test_secret" GSHELL_KEYCHAIN_ENV="$TMP/wrap_stub/no-kc" GSHELL_BIN="$TMP/wrap_stub/gshell" bash "$TMP/bin_cfg/gshell-wrap-claude")"
+    if printf '%s\n' "$wrap_gh_default" | grep -qxF -- 'GH_TOKEN' \
+      || ! printf '%s\n' "$wrap_gh_optin" | grep -qxF -- 'GH_TOKEN'; then
+      wrap_ok=0
+      fail "gshell-wrap-claude GH_TOKEN must stay opt-in via GSHELL_FORWARD_GH_TOKEN=1"
+    fi
+  fi
+  if [ "$wrap_ok" -eq 1 ]; then
+    mkdir -p "$TMP/wrap_orca/skills" "$TMP/wrap_orca/bot-mcp" "$TMP/wrap_orca/bot-injected" "$TMP/wrap_orca/bot-plug"
+    printf '{}\n' > "$TMP/wrap_orca/bot-mcp/mcp.json"
+    printf 'prompt\n' > "$TMP/wrap_orca/bot-mcp/system.md"
+    wrap_skills_canon="$(cd "$TMP/wrap_orca/skills" && pwd -P)"
+    wrap_bot_mcp_canon="$(cd "$TMP/wrap_orca/bot-mcp" && pwd -P)"
+    wrap_bot_inj_canon="$(cd "$TMP/wrap_orca/bot-injected" && pwd -P)"
+    wrap_bot_plug_canon="$(cd "$TMP/wrap_orca/bot-plug" && pwd -P)"
+    wrap_bot_out="$(HOME="$TMP/wrap_home" ORCA_CONFIG_DIR="$TMP/wrap_orca" ORCA_BOT_TOOLS_TOKEN="bot-tok-test" ORCA_MCP_TOKEN="mcp-tok-test" ORCA_AGENT_SESSION_ID="sess-1" ORCA_CLAUDE_INJECTED_CONFIG_DIR="$TMP/wrap_orca/bot-injected" CLAUDE_CODE_PLUGIN_DIRS="$TMP/wrap_orca/bot-plug" GSHELL_KEYCHAIN_ENV="$TMP/wrap_stub/no-kc" GSHELL_BIN="$TMP/wrap_stub/gshell" bash "$TMP/bin_cfg/gshell-wrap-claude" --mcp-config "$TMP/wrap_orca/bot-mcp/mcp.json" --system-prompt-file "$TMP/wrap_orca/bot-mcp/system.md")"
+    if printf '%s\n' "$wrap_def" | grep -qxF -- '--orca-bot' \
+      || printf '%s\n' "$wrap_def" | grep -qxF -- 'ORCA_AGENT_SESSION_ID' \
+      || ! printf '%s\n' "$wrap_bot_out" | grep -qxF -- '--orca-bot' \
+      || ! printf '%s\n' "$wrap_bot_out" | grep -qxF -- 'ORCA_AGENT_SESSION_ID' \
+      || ! printf '%s\n' "$wrap_bot_out" | grep -qxF -- "${wrap_bot_mcp_canon}:${wrap_bot_mcp_canon}:ro" \
+      || ! printf '%s\n' "$wrap_bot_out" | grep -qxF -- "${wrap_bot_inj_canon}:${wrap_bot_inj_canon}:ro" \
+      || ! printf '%s\n' "$wrap_bot_out" | grep -qxF -- "${wrap_bot_plug_canon}:${wrap_bot_plug_canon}:ro" \
+      || ! printf '%s\n' "$wrap_bot_out" | grep -qxF -- "${wrap_skills_canon}:${wrap_skills_canon}:ro" \
+      || printf '%s\n' "$wrap_bot_out" | grep -qxF -- 'ORCA_BOT_TOOLS_TOKEN' \
+      || printf '%s\n' "$wrap_bot_out" | grep -qxF -- 'ORCA_MCP_TOKEN'; then
+      wrap_ok=0
+      fail "gshell-wrap-claude bot-only Orca bridge gating or ro mounts failed"
+    fi
+  fi
   agy_home="$TMP/agy_home"
   mkdir -p "$agy_home/.gemini/antigravity-cli"
   printf '{"trustedWorkspaces":["/tmp/existing"],"colorScheme":"dark","enableTerminalSandbox":true}\n' > "$agy_home/.gemini/antigravity-cli/settings.json"
@@ -619,6 +651,9 @@ for gsrv in GOOGLE_WORKSPACE_MCPS:
     assert pmcp[gsrv]["transport"] == "http", gsrv
     assert pmcp[gsrv]["auth"]["mode"] == "google_oauth2", gsrv
 assert "HOME" in pmcp["phone-a-friend"]["env_pass_through"]
+pkube = prof["kubernetes"]["contexts"]
+for kctx in ("ric1-beta", "do-ric1-beta", "do-ric1-ric1-beta"):
+    assert pkube.get(kctx) == "read_write", f"expected {kctx}=read_write in penguintech profile"
 PY
 then
   pass

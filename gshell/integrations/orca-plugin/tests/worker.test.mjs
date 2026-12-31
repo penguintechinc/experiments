@@ -282,3 +282,59 @@ test('macos launchd service start retires unsupervised daemon, restarts, and che
   await svc.restart()
   assert.ok(calls.some((c) => c[0] === 'launchctl' && c[1] === 'unload'))
 })
+
+test('service.reload calls gshell daemon reload without stopping sandboxes', async () => {
+  const f = fixture()
+  const result = await f.perform('service.reload')
+  assert.equal(result.ok, true)
+  assert.match(result.message, /policies_reloaded=1/)
+  assert.equal(f.did('gshell daemon reload').length, 1)
+  assert.equal(f.did('gshell stop').length, 0)
+})
+
+test('sandboxes.upgrade stops and resumes only resumable outdated sandboxes', async () => {
+  const outdatedResumable = sandbox(1, { outdated: true, outdated_reason: 'gshell-guest changed' })
+  const outdatedUnlinked = sandbox(2, { agent: 'codex', orca: null, outdated: true, outdated_reason: 'legacy' })
+  const upToDate = sandbox(3, { agent: 'agy', outdated: false })
+  const agents = [
+    { terminalId: 'term-1', agent: 'claude', sessionId: 's1' },
+    { terminalId: 'term-3', agent: 'antigravity', sessionId: 's3' }
+  ]
+  const f = fixture({ sandboxes: [outdatedResumable, outdatedUnlinked, upToDate], agents })
+  const st = await f.controller.state()
+  assert.deepEqual(st.outdatedIds, [outdatedResumable.sandbox_id, outdatedUnlinked.sandbox_id])
+  assert.deepEqual(st.resumableOutdatedIds, [outdatedResumable.sandbox_id])
+
+  const stale = await f.perform('sandboxes.upgrade', { expected: [outdatedResumable.sandbox_id] })
+  assert.equal(stale.ok, false)
+  assert.match(stale.message, /changed/)
+  assert.equal(f.did('gshell stop').length, 0)
+
+  const res = await f.perform('sandboxes.upgrade', {
+    expected: [outdatedResumable.sandbox_id, outdatedUnlinked.sandbox_id]
+  })
+  assert.equal(res.ok, true, res.message)
+  assert.match(res.message, /upgraded to gs-000000000100/)
+  assert.match(res.message, /000000000002: left running/)
+  assert.deepEqual(f.did('gshell stop').map((e) => e[2]), [outdatedResumable.sandbox_id])
+  assert.deepEqual(f.world.storage.pendingResume, [])
+})
+
+test('sandboxes.upgrade keeps failed resumptions in pendingResume', async () => {
+  const s1 = sandbox(1, { outdated: true })
+  const s2 = sandbox(2, { agent: 'codex', outdated: true })
+  const agents = [
+    { terminalId: 'term-1', agent: 'claude', sessionId: 's1' },
+    { terminalId: 'term-2', agent: 'codex', sessionId: 's2' }
+  ]
+  const options = { sandboxes: [s1, s2], agents, overrides: { ...OVERRIDES } }
+  const f = fixture(options)
+  let reads = 0
+  Object.defineProperty(options.overrides, 'codex', {
+    get: () => (reads++ === 0 ? OVERRIDES.codex : undefined)
+  })
+  const res = await f.perform('sandboxes.upgrade', { expected: [s1.sandbox_id, s2.sandbox_id] })
+  assert.equal(res.ok, false)
+  assert.match(res.message, /NOT resumed \(session s2\)/)
+  assert.deepEqual(f.world.storage.pendingResume.map((p) => p.sessionId), ['s2'])
+})

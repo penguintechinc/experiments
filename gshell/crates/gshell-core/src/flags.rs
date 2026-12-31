@@ -40,6 +40,10 @@ pub const FLAG_DISABLE_PERSISTENT_SESSIONS: &str = "gshell.disable-persistent-se
 pub const FLAG_DISABLE_KUBE_PROXY: &str = "gshell.disable-kube-proxy";
 /// PostHog kill-switch flag key disabling automatic parent git repo mounting for worktrees.
 pub const FLAG_DISABLE_GIT_PARENT_MOUNT: &str = "gshell.disable-git-parent-mount";
+/// PostHog kill-switch flag key disabling the host-side Orca bot RPC and MCP bridge.
+pub const FLAG_DISABLE_ORCA_BOT_BRIDGE: &str = "gshell.disable-orca-bot-bridge";
+/// PostHog kill-switch flag key disabling the host-side git credential proxy.
+pub const FLAG_DISABLE_GIT_CRED: &str = "gshell.disable-git-cred";
 
 /// Cached snapshot of `gshell` opt-out kill-switch feature flags.
 ///
@@ -173,6 +177,16 @@ impl FeatureFlags {
     pub fn git_parent_mount_enabled(&self) -> bool {
         !self.is_disabled(FLAG_DISABLE_GIT_PARENT_MOUNT)
     }
+
+    /// Returns whether the host-side Orca bot RPC and MCP bridge is active.
+    pub fn orca_bot_bridge_enabled(&self) -> bool {
+        !self.is_disabled(FLAG_DISABLE_ORCA_BOT_BRIDGE)
+    }
+
+    /// Returns whether the host-side git credential proxy is active.
+    pub fn git_cred_enabled(&self) -> bool {
+        !self.is_disabled(FLAG_DISABLE_GIT_CRED)
+    }
 }
 
 #[cfg(test)]
@@ -199,6 +213,8 @@ mod tests {
         assert!(flags.persistent_sessions_enabled());
         assert!(flags.kube_proxy_enabled());
         assert!(flags.git_parent_mount_enabled());
+        assert!(flags.orca_bot_bridge_enabled());
+        assert!(flags.git_cred_enabled());
 
         let corrupt = std::env::temp_dir().join("gshell-corrupt-flags.json");
         fs::write(&corrupt, "{bad json").expect("write");
@@ -218,6 +234,8 @@ mod tests {
         assert!(flags2.persistent_sessions_enabled());
         assert!(flags2.kube_proxy_enabled());
         assert!(flags2.git_parent_mount_enabled());
+        assert!(flags2.orca_bot_bridge_enabled());
+        assert!(flags2.git_cred_enabled());
     }
 
     #[test]
@@ -372,5 +390,27 @@ mod tests {
         assert!(!flags14.git_parent_mount_enabled());
         assert!(flags14.kube_proxy_enabled());
         assert!(flags14.git_sign_enabled());
+        assert!(flags14.orca_bot_bridge_enabled());
+
+        let path15 = std::env::temp_dir().join("gshell-orca-bot-flags.json");
+        fs::write(
+            &path15,
+            r#"{"flags":{"gshell.disable-orca-bot-bridge":true}}"#,
+        )
+        .expect("write");
+        let flags15 = FeatureFlags::load_from(&path15);
+        let _ = fs::remove_file(&path15);
+        assert!(!flags15.orca_bot_bridge_enabled());
+        assert!(flags15.git_parent_mount_enabled());
+        assert!(flags15.kube_proxy_enabled());
+        assert!(flags15.git_cred_enabled());
+
+        let path16 = std::env::temp_dir().join("gshell-git-cred-flags.json");
+        fs::write(&path16, r#"{"flags":{"gshell.disable-git-cred":true}}"#).expect("write");
+        let flags16 = FeatureFlags::load_from(&path16);
+        let _ = fs::remove_file(&path16);
+        assert!(!flags16.git_cred_enabled());
+        assert!(flags16.orca_bot_bridge_enabled());
+        assert!(flags16.git_sign_enabled());
     }
 }

@@ -256,3 +256,9 @@ mcp_servers:
         - https://www.googleapis.com/auth/chat.messages.readonly
     isolation:
       mode: host
+
+kubernetes:
+  contexts:
+    "ric1-beta": read_write
+    "do-ric1-beta": read_write
+    "do-ric1-ric1-beta": read_write

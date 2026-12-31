@@ -10,6 +10,10 @@ type Sandbox = {
   name: string | null
   status: string
   createdAt: number | null
+  gshellVersion: string | null
+  outdated: boolean
+  outdatedReason: string | null
+  features: string[]
   linked: boolean
   reason: string | null
   canRestart: boolean
@@ -23,13 +27,15 @@ type State = {
   pollSeconds: number
   sandboxes: Sandbox[]
   runningIds: string[]
+  outdatedIds: string[]
+  resumableOutdatedIds: string[]
   nativeChatRunning: number
   error: string | null
 }
 
 const state = atom<State | null>(null)
 const failure = atom<string | null>(null)
-const confirming = atom<{ action: 'service.stop' | 'service.restart'; expected: string[] } | null>(null)
+const confirming = atom<{ action: 'service.stop' | 'service.restart' | 'sandboxes.upgrade'; expected: string[] } | null>(null)
 
 async function refresh(): Promise<void> {
   try {
@@ -112,6 +118,7 @@ export default function Panel() {
             {service.error && <Text tone="danger">{service.error}</Text>}
             <Row gap="xs" wrap>
               <Button disabled={busy || service.active} onPress={() => send('service.start')}>Start service</Button>
+              <Button variant="outline" disabled={busy || !service.active} onPress={() => send('service.reload')}>Reload policy</Button>
               <Button disabled={busy || !service.active} onPress={() => ask('service.stop')}>Stop service</Button>
               <Button disabled={busy || !service.active} onPress={() => ask('service.restart')}>Restart service</Button>
             </Row>
@@ -119,17 +126,57 @@ export default function Panel() {
         )}
       </Card>
 
-      {confirm && (
-        <Callout tone="warning" title={confirm.action === 'service.stop' ? 'Stop the service?' : 'Restart the service?'}>
+      {view.outdatedIds.length > 0 && !confirm && (
+        <Callout tone="warning" title={`${view.outdatedIds.length} outdated sandbox(es)`}>
           <Stack gap="xs">
-            <Text>{confirm.expected.length} running sandbox(es) are affected.</Text>
-            {running.map((s) => (
+            <Text size="sm">
+              {view.resumableOutdatedIds.length} resumable sandbox(es) can be stopped and resumed on the latest gshell-guest build.
+            </Text>
+            <Row gap="xs">
+              <Button
+                disabled={busy}
+                onPress={() => set(confirming, { action: 'sandboxes.upgrade', expected: view.outdatedIds })}
+              >
+                Upgrade outdated
+              </Button>
+            </Row>
+          </Stack>
+        </Callout>
+      )}
+
+      {confirm && (
+        <Callout
+          tone="warning"
+          title={
+            confirm.action === 'service.stop'
+              ? 'Stop the service?'
+              : confirm.action === 'sandboxes.upgrade'
+                ? 'Upgrade outdated sandboxes?'
+                : 'Restart the service?'
+          }
+        >
+          <Stack gap="xs">
+            <Text>
+              {confirm.action === 'sandboxes.upgrade'
+                ? `${confirm.expected.length} outdated sandbox(es) found.`
+                : `${confirm.expected.length} running sandbox(es) are affected.`}
+            </Text>
+            {(confirm.action === 'sandboxes.upgrade'
+              ? running.filter((s) => confirm.expected.includes(s.id))
+              : running
+            ).map((s) => (
               <Text key={s.id} size="sm">
                 {s.id} {s.agent ?? ''} {s.name ?? ''}
-                {confirm.action === 'service.restart' && !s.canRestart ? ' - will NOT be resumed' : ''}
+                {confirm.action === 'sandboxes.upgrade'
+                  ? s.canRestart
+                    ? ' - will stop and resume'
+                    : ' - left running (not resumable)'
+                  : confirm.action === 'service.restart' && !s.canRestart
+                    ? ' - will NOT be resumed'
+                    : ''}
               </Text>
             ))}
-            {view.nativeChatRunning > 0 && (
+            {confirm.action !== 'sandboxes.upgrade' && view.nativeChatRunning > 0 && (
               <Text tone="warning">{view.nativeChatRunning} native chat sandbox(es) will lose network access.</Text>
             )}
             <Row gap="xs">
@@ -155,10 +202,13 @@ export default function Panel() {
       {view.sandboxes.map((s) => (
         <Card key={s.id} title={`${s.agent ?? 'shell'} ${s.name ?? ''}`}>
           <Stack gap="xs">
-            <Text muted size="sm">
-              {s.id} - {s.status === 'running' ? age(s.createdAt) : s.status}
-              {s.status === 'running' && !s.linked ? ` - ${s.reason ?? 'not linked to Orca'}` : ''}
-            </Text>
+            <Row gap="xs">
+              <Text muted size="sm">
+                {s.id} - {s.status === 'running' ? age(s.createdAt) : s.status}
+                {s.status === 'running' && !s.linked ? ` - ${s.reason ?? 'not linked to Orca'}` : ''}
+              </Text>
+              {s.status === 'running' && s.outdated && <Badge tone="warning">outdated</Badge>}
+            </Row>
             {s.status === 'running' && (
               <Row gap="xs" wrap>
                 {s.canRestart && (

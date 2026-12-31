@@ -17,6 +17,9 @@ use gshell_core::compiler::{
 use gshell_core::compiler::{HostBindMount, SandboxCompileInput};
 use gshell_core::crypto::generate_capability_token;
 use gshell_core::flags::FeatureFlags;
+use gshell_core::git_cred::{
+    start_tcp_git_cred_bridge, start_uds_git_cred_bridge, GitCredConfig, GitCredHandle,
+};
 use gshell_core::git_sign::{
     discover_host_git_sign_config, start_tcp_git_sign_bridge, start_uds_git_sign_bridge,
     GitSignBridgeConfig, GitSignFormat, GitSignHandle,
@@ -30,8 +33,9 @@ use gshell_core::ipc::{
     DaemonResponse, OrcaLabels,
 };
 use gshell_core::kube_proxy::{
-    find_host_kube_proxy, render_sandbox_kubeconfig_seed, resolve_host_kubeconfig_paths,
-    start_tcp_kube_proxy_bridge, start_uds_kube_proxy_bridge, KubeProxyConfig, KubeProxyHandle,
+    find_host_kube_proxy, render_sandbox_kubeconfig_seed, render_sandbox_kubeconfig_seed_or_empty,
+    resolve_host_kubeconfig_paths, start_tcp_kube_proxy_bridge, start_uds_kube_proxy_bridge,
+    write_kube_seed_atomic, KubeProxyConfig, KubeProxyHandle,
 };
 #[cfg(target_os = "linux")]
 use gshell_core::landlock::{
@@ -42,6 +46,11 @@ use gshell_core::mcp_bridge::{
     find_host_mcp_http_bridge, find_host_safe_fetch_mcp, start_tcp_mcp_bridge,
     start_tcp_mcp_gateway, start_uds_mcp_bridge, start_uds_mcp_gateway, McpBridgeConfig,
     McpBridgeHandle, McpGatewayConfig,
+};
+use gshell_core::orca_bot_proxy::{
+    find_host_orca_cli, read_host_orca_runtime, start_tcp_orca_bot_mcp_bridge,
+    start_tcp_orca_bot_rpc_bridge, start_uds_orca_bot_mcp_bridge, start_uds_orca_bot_rpc_bridge,
+    OrcaBotMcpConfig, OrcaBotMcpHandle, OrcaBotRpcConfig, OrcaBotRpcHandle, OrcaBotSessionContext,
 };
 use gshell_core::peer_cred::ensure_user_scoped_dir;
 use gshell_core::policy::{
@@ -78,6 +87,14 @@ struct ActiveSession {
     git_sign_tcp: Option<SocketAddr>,
     kube_proxy_uds: Option<PathBuf>,
     kube_proxy_tcp: Option<SocketAddr>,
+    kube_seed_dir: Option<PathBuf>,
+    orca_bot_rpc_uds: Option<PathBuf>,
+    orca_bot_rpc_tcp: Option<SocketAddr>,
+    orca_bot_mcp_uds: Option<PathBuf>,
+    orca_bot_mcp_tcp: Option<SocketAddr>,
+    orca_bot_runtime_id: Option<String>,
+    git_cred_uds: Option<PathBuf>,
+    git_cred_tcp: Option<SocketAddr>,
     hmac_secret: String,
     socket_path: PathBuf,
     standalone_proxy: Option<EgressProxyHandle>,
@@ -85,6 +102,9 @@ struct ActiveSession {
     standalone_mcp_gateway: Option<McpBridgeHandle>,
     standalone_git_sign: Option<GitSignHandle>,
     standalone_kube_proxy: Option<KubeProxyHandle>,
+    standalone_orca_bot_rpc: Option<OrcaBotRpcHandle>,
+    standalone_orca_bot_mcp: Option<OrcaBotMcpHandle>,
+    standalone_git_cred: Option<GitCredHandle>,
     standalone_dir: Option<PathBuf>,
     deregistered: bool,
 }
@@ -98,6 +118,15 @@ impl ActiveSession {
             return;
         }
         self.deregistered = true;
+        if let Some(gc) = self.standalone_git_cred.take() {
+            gc.shutdown();
+        }
+        if let Some(mcp) = self.standalone_orca_bot_mcp.take() {
+            mcp.shutdown();
+        }
+        if let Some(rpc) = self.standalone_orca_bot_rpc.take() {
+            rpc.shutdown();
+        }
         if let Some(kp) = self.standalone_kube_proxy.take() {
             kp.shutdown();
         }
@@ -1497,6 +1526,13 @@ fn find_guest_shim_binary() -> Option<PathBuf> {
     found.map(|p| fs::canonicalize(&p).unwrap_or(p))
 }
 
+/// Computes the 16-hex-char SHA-256 fingerprint of the installed `gshell-guest` binary.
+pub fn compute_current_guest_fingerprint() -> Option<String> {
+    let bin = find_guest_shim_binary()?;
+    let hex = gshell_core::crypto::sha256_file(&bin).ok()?;
+    Some(hex.chars().take(16).collect())
+}
+
 /// Executes `gshell run`, supporting `--standalone`, `--dry-run`, host-proxied
 /// zero-overlay Linux `runsc`, unpacked Linux image mode, and macOS `sentrydarwin`.
 ///
@@ -1718,7 +1754,20 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
     } else {
         None
     };
-    let kube_dry_active = host_kube_proxy_bin.is_some() && kube_seed_opt.is_some();
+    let kube_dry_active = host_kube_proxy_bin.is_some()
+        && flags.kube_proxy_enabled()
+        && effective_policy.kubernetes.enabled;
+    let orca_bot_ctx = detect_orca_bot_session_context(&opts, &workdir, host_home_dir.as_deref());
+    let orca_bot_real_cli = orca_bot_ctx.as_ref().and_then(|ctx| {
+        find_host_orca_cli(
+            ctx.real_cli_path.as_deref(),
+            Some(Path::new(&ctx.user_data_path)),
+        )
+        .map(|p| p.to_string_lossy().into_owned())
+    });
+    let orca_bot_active = orca_bot_ctx.is_some()
+        && flags.orca_bot_bridge_enabled()
+        && effective_policy.orca_bot.enabled;
     let enabled_mcp_servers = effective_policy.enabled_mcp_servers();
     let gateway_active = flags.mcp_gateway_enabled() && !enabled_mcp_servers.is_empty();
     let gateway_server_names: Vec<String> = if gateway_active {
@@ -1726,6 +1775,35 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
     } else {
         Vec::new()
     };
+    let guest_fingerprint = compute_current_guest_fingerprint();
+    let mut active_features: Vec<String> = Vec::new();
+    if guest_fingerprint.is_some() {
+        active_features.push("guest_shim".to_string());
+    }
+    if kube_dry_active {
+        active_features.push("kube_proxy".to_string());
+        active_features.push("kube_live_seed".to_string());
+    }
+    let effective_git_parent = opts
+        .git_parent_repo
+        .unwrap_or(effective_policy.filesystem_policy.git_parent_repo_mount);
+    if flags.git_parent_mount_enabled() && effective_git_parent != GitParentRepoMount::None {
+        active_features.push("git_parent_repo".to_string());
+    }
+    if gateway_active {
+        active_features.push("mcp_gateway".to_string());
+    }
+    if flags.git_sign_enabled() {
+        active_features.push("git_sign".to_string());
+    }
+    if orca_bot_active {
+        active_features.push("orca_bot_bridge".to_string());
+    }
+    let git_cred_active = flags.git_cred_enabled() && effective_policy.git_credentials.enabled;
+    if git_cred_active {
+        active_features.push("git_cred".to_string());
+    }
+    active_features.sort();
     let mut session = if opts.dry_run {
         let dry_bundle_dir = env::temp_dir().join("gshell-bundle-gs-dryrun000000");
         ActiveSession {
@@ -1780,6 +1858,48 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
             } else {
                 None
             },
+            kube_seed_dir: if kube_dry_active {
+                Some(dry_bundle_dir.join("kube-seed"))
+            } else {
+                None
+            },
+            orca_bot_rpc_uds: if !cfg!(target_os = "macos") && orca_bot_active {
+                Some(dry_bundle_dir.join("orca-bot-rpc.sock"))
+            } else {
+                None
+            },
+            orca_bot_rpc_tcp: if cfg!(target_os = "macos") && orca_bot_active {
+                Some("127.0.0.1:0".parse().expect("valid loopback addr"))
+            } else {
+                None
+            },
+            orca_bot_mcp_uds: if !cfg!(target_os = "macos")
+                && orca_bot_active
+                && effective_policy.orca_bot.allow_bot_mcps
+            {
+                Some(dry_bundle_dir.join("orca-bot-mcp.sock"))
+            } else {
+                None
+            },
+            orca_bot_mcp_tcp: if cfg!(target_os = "macos")
+                && orca_bot_active
+                && effective_policy.orca_bot.allow_bot_mcps
+            {
+                Some("127.0.0.1:0".parse().expect("valid loopback addr"))
+            } else {
+                None
+            },
+            orca_bot_runtime_id: orca_bot_active.then(|| "gshell-orca-bot-dryrun".to_string()),
+            git_cred_uds: if !cfg!(target_os = "macos") && git_cred_active {
+                Some(dry_bundle_dir.join("git-cred.sock"))
+            } else {
+                None
+            },
+            git_cred_tcp: if cfg!(target_os = "macos") && git_cred_active {
+                Some("127.0.0.1:0".parse().expect("valid loopback addr"))
+            } else {
+                None
+            },
             hmac_secret: "0".repeat(64),
             socket_path,
             standalone_proxy: None,
@@ -1787,6 +1907,9 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
             standalone_mcp_gateway: None,
             standalone_git_sign: None,
             standalone_kube_proxy: None,
+            standalone_orca_bot_rpc: None,
+            standalone_orca_bot_mcp: None,
+            standalone_git_cred: None,
             standalone_dir: None,
             deregistered: true,
         }
@@ -1797,6 +1920,7 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
             &socket_path,
             &enabled_mcp_servers,
             host_mcp_http_bridge.as_deref(),
+            orca_bot_ctx.as_ref(),
         )?
     } else {
         let mut reg_opts = opts.clone();
@@ -1811,6 +1935,9 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
             &socket_path,
             &effective_overlays,
             &extra_binary_aliases,
+            guest_fingerprint.clone(),
+            active_features.clone(),
+            orca_bot_ctx.clone(),
         )?
     };
 
@@ -1830,6 +1957,9 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
     for (k, v) in &opts.extra_env {
         resolved.extra_env.insert(k.clone(), v.clone());
     }
+    // Host-only bot credentials must never enter the guest sandbox environment.
+    resolved.extra_env.remove("ORCA_BOT_TOOLS_TOKEN");
+    resolved.extra_env.remove("ORCA_MCP_TOKEN");
     if debug_enabled && !resolved.extra_env.contains_key("GSHELL_DEBUG") {
         resolved
             .extra_env
@@ -2123,10 +2253,21 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
         }
     }
 
-    if (session.kube_proxy_uds.is_some() || session.kube_proxy_tcp.is_some())
-        && kube_seed_opt.is_some()
-    {
-        if let Some((ref seed_yaml, _)) = kube_seed_opt {
+    if session.kube_proxy_uds.is_some() || session.kube_proxy_tcp.is_some() {
+        if let Some(ref seed_dir) = session.kube_seed_dir {
+            let guest_path = "/run/gshell/kube-seed";
+            if !resolved
+                .host_binds
+                .iter()
+                .any(|b| b.guest_path == guest_path)
+            {
+                resolved.host_binds.push(HostBindMount {
+                    host_path: seed_dir.clone(),
+                    guest_path: guest_path.to_string(),
+                    read_only: true,
+                });
+            }
+        } else if let Some((ref seed_yaml, _)) = kube_seed_opt {
             let seed_path = bundle_dir.join(".gshell-seed-kubeconfig");
             let guest_path = "/run/gshell/kubeconfig.seed";
             if !resolved
@@ -2246,6 +2387,20 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
         macos_git_sign_addr: session.git_sign_tcp,
         kube_proxy_uds_host: session.kube_proxy_uds.clone(),
         macos_kube_proxy_addr: session.kube_proxy_tcp,
+        orca_bot_rpc_uds_host: session.orca_bot_rpc_uds.clone(),
+        macos_orca_bot_rpc_addr: session.orca_bot_rpc_tcp,
+        orca_bot_mcp_uds_host: session.orca_bot_mcp_uds.clone(),
+        macos_orca_bot_mcp_addr: session.orca_bot_mcp_tcp,
+        orca_bot_runtime_id: session.orca_bot_runtime_id.clone(),
+        orca_bot_real_cli: if session.orca_bot_rpc_uds.is_some()
+            || session.orca_bot_rpc_tcp.is_some()
+        {
+            orca_bot_real_cli
+        } else {
+            None
+        },
+        git_cred_uds_host: session.git_cred_uds.clone(),
+        macos_git_cred_addr: session.git_cred_tcp,
         guest_proxy_port: 3128,
         hmac_secret: session.hmac_secret.clone(),
         extra_deny_paths: resolved.extra_deny_paths,
@@ -2316,6 +2471,7 @@ fn start_standalone_session(
     socket_path: &Path,
     enabled_mcp_servers: &BTreeMap<String, McpServerRule>,
     host_mcp_http_bridge: Option<&Path>,
+    orca_bot: Option<&OrcaBotSessionContext>,
 ) -> Result<ActiveSession, String> {
     let tok =
         generate_capability_token().map_err(|e| format!("failed to generate sandbox ID: {e}"))?;
@@ -2405,45 +2561,131 @@ fn start_standalone_session(
         } else {
             (None, None)
         };
-        let (standalone_kube_proxy, kube_proxy_tcp) = if flags.kube_proxy_enabled()
+        let (standalone_kube_proxy, kube_proxy_tcp, kube_seed_dir) = if flags.kube_proxy_enabled()
             && policy.kubernetes.enabled
         {
             if let Some(kube_proxy_binary) = find_host_kube_proxy() {
                 let kubeconfig_paths = resolve_host_kubeconfig_paths();
-                if matches!(
-                    render_sandbox_kubeconfig_seed(&kubeconfig_paths, &policy.kubernetes),
-                    Ok(Some(_))
+                let seed_dir = default_runtime_dir().join("kube-seed").join(&sandbox_id);
+                let seed_ok = match render_sandbox_kubeconfig_seed_or_empty(
+                    &kubeconfig_paths,
+                    &policy.kubernetes,
                 ) {
-                    let internal_dir = default_runtime_dir()
-                        .join("kube-internal")
-                        .join(&sandbox_id);
-                    match start_tcp_kube_proxy_bridge(
-                        addr,
-                        KubeProxyConfig {
-                            sandbox_id: sandbox_id.clone(),
-                            hmac_secret: hmac_secret.clone(),
-                            policy: policy.kubernetes.clone(),
-                            internal_dir,
-                            kube_proxy_binary,
-                            kubeconfig_paths,
-                            max_concurrent: 32,
-                        },
-                        None,
-                    ) {
-                        Ok(kp_handle) => {
-                            let bound_kp = kp_handle.local_tcp_addr();
-                            (Some(kp_handle), bound_kp)
-                        }
-                        Err(err) => {
-                            tracing::warn!(sandbox_id = %sandbox_id, error = %err, "failed starting standalone TCP kube-proxy");
-                            (None, None)
-                        }
+                    Ok((yaml, _)) => write_kube_seed_atomic(&seed_dir, &yaml).is_ok(),
+                    Err(_) => write_kube_seed_atomic(
+                        &seed_dir,
+                        "apiVersion: v1\nkind: Config\nclusters: []\ncontexts: []\nusers: []\n",
+                    )
+                    .is_ok(),
+                };
+                let internal_dir = default_runtime_dir()
+                    .join("kube-internal")
+                    .join(&sandbox_id);
+                let seed_opt = seed_ok.then_some(seed_dir.clone());
+                match start_tcp_kube_proxy_bridge(
+                    addr,
+                    KubeProxyConfig {
+                        sandbox_id: sandbox_id.clone(),
+                        hmac_secret: hmac_secret.clone(),
+                        policy: policy.kubernetes.clone(),
+                        internal_dir,
+                        seed_dir: seed_opt.clone(),
+                        kube_proxy_binary,
+                        kubeconfig_paths,
+                        max_concurrent: 32,
+                    },
+                    None,
+                ) {
+                    Ok(kp_handle) => {
+                        let bound_kp = kp_handle.local_tcp_addr();
+                        (Some(kp_handle), bound_kp, seed_opt)
                     }
-                } else {
-                    (None, None)
+                    Err(err) => {
+                        let _ = fs::remove_dir_all(&seed_dir);
+                        tracing::warn!(sandbox_id = %sandbox_id, error = %err, "failed starting standalone TCP kube-proxy");
+                        (None, None, None)
+                    }
                 }
             } else {
-                (None, None)
+                (None, None, None)
+            }
+        } else {
+            (None, None, None)
+        };
+        let (
+            standalone_orca_bot_rpc,
+            orca_bot_rpc_tcp,
+            standalone_orca_bot_mcp,
+            orca_bot_mcp_tcp,
+            orca_bot_runtime_id,
+        ) = if let Some(bot_ctx) = orca_bot {
+            if flags.orca_bot_bridge_enabled() && policy.orca_bot.enabled {
+                let udp = PathBuf::from(&bot_ctx.user_data_path);
+                let init_rt = read_host_orca_runtime(&udp)
+                    .map(|r| r.runtime_id)
+                    .ok()
+                    .or_else(|| bot_ctx.runtime_source_incarnation.clone())
+                    .unwrap_or_else(|| "gshell-orca-bot".to_string());
+                let rpc = start_tcp_orca_bot_rpc_bridge(
+                    addr,
+                    OrcaBotRpcConfig {
+                        sandbox_id: sandbox_id.clone(),
+                        hmac_secret: hmac_secret.clone(),
+                        policy: policy.orca_bot.clone(),
+                        user_data_path: udp.clone(),
+                        initial_runtime_id: init_rt.clone(),
+                    },
+                    None,
+                )
+                .ok();
+                let rpc_addr = rpc.as_ref().and_then(|h| h.local_tcp_addr());
+                let (mcp, mcp_addr) = if policy.orca_bot.allow_bot_mcps {
+                    let cli = find_host_orca_cli(bot_ctx.real_cli_path.as_deref(), Some(&udp));
+                    let h = start_tcp_orca_bot_mcp_bridge(
+                        addr,
+                        OrcaBotMcpConfig {
+                            sandbox_id: sandbox_id.clone(),
+                            hmac_secret: hmac_secret.clone(),
+                            policy: policy.orca_bot.clone(),
+                            context: bot_ctx.clone(),
+                            real_cli_path: cli,
+                        },
+                        None,
+                    )
+                    .ok();
+                    let a = h.as_ref().and_then(|mh| mh.local_tcp_addr());
+                    (h, a)
+                } else {
+                    (None, None)
+                };
+                let rt_opt = rpc.as_ref().map(|_| init_rt);
+                (rpc, rpc_addr, mcp, mcp_addr, rt_opt)
+            } else {
+                (None, None, None, None, None)
+            }
+        } else {
+            (None, None, None, None, None)
+        };
+        let (standalone_git_cred, git_cred_tcp) = if flags.git_cred_enabled()
+            && policy.git_credentials.enabled
+        {
+            match start_tcp_git_cred_bridge(
+                addr,
+                GitCredConfig::new(
+                    sandbox_id.clone(),
+                    hmac_secret.clone(),
+                    policy.git_credentials.clone(),
+                ),
+                None,
+            ) {
+                Ok(h) => {
+                    let b = h.local_tcp_addr();
+                    (Some(h), b)
+                }
+                Err(err) => {
+                    tracing::warn!(sandbox_id = %sandbox_id, error = %err, "failed starting standalone TCP git-cred");
+                    (None, None)
+                }
             }
         } else {
             (None, None)
@@ -2460,6 +2702,14 @@ fn start_standalone_session(
             git_sign_tcp,
             kube_proxy_uds: None,
             kube_proxy_tcp,
+            kube_seed_dir,
+            orca_bot_rpc_uds: None,
+            orca_bot_rpc_tcp,
+            orca_bot_mcp_uds: None,
+            orca_bot_mcp_tcp,
+            orca_bot_runtime_id,
+            git_cred_uds: None,
+            git_cred_tcp,
             hmac_secret,
             socket_path: socket_path.to_path_buf(),
             standalone_proxy: Some(handle),
@@ -2467,6 +2717,9 @@ fn start_standalone_session(
             standalone_mcp_gateway,
             standalone_git_sign,
             standalone_kube_proxy,
+            standalone_orca_bot_rpc,
+            standalone_orca_bot_mcp,
+            standalone_git_cred,
             standalone_dir: None,
             deregistered: false,
         })
@@ -2559,49 +2812,142 @@ fn start_standalone_session(
         } else {
             (None, None)
         };
-        let (standalone_kube_proxy, kube_proxy_uds) = if flags.kube_proxy_enabled()
+        let (standalone_kube_proxy, kube_proxy_uds, kube_seed_dir) = if flags.kube_proxy_enabled()
             && policy.kubernetes.enabled
         {
             if let Some(kube_proxy_binary) = find_host_kube_proxy() {
                 let kubeconfig_paths = resolve_host_kubeconfig_paths();
-                if matches!(
-                    render_sandbox_kubeconfig_seed(&kubeconfig_paths, &policy.kubernetes),
-                    Ok(Some(_))
+                let seed_dir = default_runtime_dir().join("kube-seed").join(&sandbox_id);
+                let seed_ok = match render_sandbox_kubeconfig_seed_or_empty(
+                    &kubeconfig_paths,
+                    &policy.kubernetes,
                 ) {
-                    let kp_sock = dir.join("kube.sock");
-                    let internal_dir = default_runtime_dir()
-                        .join("kube-internal")
-                        .join(&sandbox_id);
-                    match start_uds_kube_proxy_bridge(
-                        &kp_sock,
-                        KubeProxyConfig {
-                            sandbox_id: sandbox_id.clone(),
-                            hmac_secret: hmac_secret.clone(),
-                            policy: policy.kubernetes.clone(),
-                            internal_dir,
-                            kube_proxy_binary,
-                            kubeconfig_paths,
-                            max_concurrent: 32,
-                        },
-                        None,
-                    ) {
-                        Ok(kp_handle) => {
-                            let actual_kp = kp_handle
-                                .uds_path()
-                                .map(Path::to_path_buf)
-                                .or(Some(kp_sock));
-                            (Some(kp_handle), actual_kp)
-                        }
-                        Err(err) => {
-                            tracing::warn!(sandbox_id = %sandbox_id, error = %err, "failed starting standalone UDS kube-proxy");
-                            (None, None)
-                        }
+                    Ok((yaml, _)) => write_kube_seed_atomic(&seed_dir, &yaml).is_ok(),
+                    Err(_) => write_kube_seed_atomic(
+                        &seed_dir,
+                        "apiVersion: v1\nkind: Config\nclusters: []\ncontexts: []\nusers: []\n",
+                    )
+                    .is_ok(),
+                };
+                let kp_sock = dir.join("kube.sock");
+                let internal_dir = default_runtime_dir()
+                    .join("kube-internal")
+                    .join(&sandbox_id);
+                let seed_opt = seed_ok.then_some(seed_dir.clone());
+                match start_uds_kube_proxy_bridge(
+                    &kp_sock,
+                    KubeProxyConfig {
+                        sandbox_id: sandbox_id.clone(),
+                        hmac_secret: hmac_secret.clone(),
+                        policy: policy.kubernetes.clone(),
+                        internal_dir,
+                        seed_dir: seed_opt.clone(),
+                        kube_proxy_binary,
+                        kubeconfig_paths,
+                        max_concurrent: 32,
+                    },
+                    None,
+                ) {
+                    Ok(kp_handle) => {
+                        let actual_kp = kp_handle
+                            .uds_path()
+                            .map(Path::to_path_buf)
+                            .or(Some(kp_sock));
+                        (Some(kp_handle), actual_kp, seed_opt)
                     }
-                } else {
-                    (None, None)
+                    Err(err) => {
+                        let _ = fs::remove_dir_all(&seed_dir);
+                        tracing::warn!(sandbox_id = %sandbox_id, error = %err, "failed starting standalone UDS kube-proxy");
+                        (None, None, None)
+                    }
                 }
             } else {
-                (None, None)
+                (None, None, None)
+            }
+        } else {
+            (None, None, None)
+        };
+        let (
+            standalone_orca_bot_rpc,
+            orca_bot_rpc_uds,
+            standalone_orca_bot_mcp,
+            orca_bot_mcp_uds,
+            orca_bot_runtime_id,
+        ) = if let Some(bot_ctx) = orca_bot {
+            if flags.orca_bot_bridge_enabled() && policy.orca_bot.enabled {
+                let udp = PathBuf::from(&bot_ctx.user_data_path);
+                let init_rt = read_host_orca_runtime(&udp)
+                    .map(|r| r.runtime_id)
+                    .ok()
+                    .or_else(|| bot_ctx.runtime_source_incarnation.clone())
+                    .unwrap_or_else(|| "gshell-orca-bot".to_string());
+                let rpc_sock = dir.join("orca-bot-rpc.sock");
+                let rpc = start_uds_orca_bot_rpc_bridge(
+                    &rpc_sock,
+                    OrcaBotRpcConfig {
+                        sandbox_id: sandbox_id.clone(),
+                        hmac_secret: hmac_secret.clone(),
+                        policy: policy.orca_bot.clone(),
+                        user_data_path: udp.clone(),
+                        initial_runtime_id: init_rt.clone(),
+                    },
+                    None,
+                )
+                .ok();
+                let actual_rpc = rpc
+                    .as_ref()
+                    .and_then(|h| h.uds_path().map(Path::to_path_buf));
+                let (mcp, actual_mcp) = if policy.orca_bot.allow_bot_mcps {
+                    let mcp_sock = dir.join("orca-bot-mcp.sock");
+                    let cli = find_host_orca_cli(bot_ctx.real_cli_path.as_deref(), Some(&udp));
+                    let h = start_uds_orca_bot_mcp_bridge(
+                        &mcp_sock,
+                        OrcaBotMcpConfig {
+                            sandbox_id: sandbox_id.clone(),
+                            hmac_secret: hmac_secret.clone(),
+                            policy: policy.orca_bot.clone(),
+                            context: bot_ctx.clone(),
+                            real_cli_path: cli,
+                        },
+                        None,
+                    )
+                    .ok();
+                    let p = h
+                        .as_ref()
+                        .and_then(|mh| mh.uds_path().map(Path::to_path_buf));
+                    (h, p)
+                } else {
+                    (None, None)
+                };
+                let rt_opt = rpc.as_ref().map(|_| init_rt);
+                (rpc, actual_rpc, mcp, actual_mcp, rt_opt)
+            } else {
+                (None, None, None, None, None)
+            }
+        } else {
+            (None, None, None, None, None)
+        };
+        let (standalone_git_cred, git_cred_uds) = if flags.git_cred_enabled()
+            && policy.git_credentials.enabled
+        {
+            let gc_sock = dir.join("git-cred.sock");
+            match start_uds_git_cred_bridge(
+                &gc_sock,
+                GitCredConfig::new(
+                    sandbox_id.clone(),
+                    hmac_secret.clone(),
+                    policy.git_credentials.clone(),
+                ),
+                None,
+            ) {
+                Ok(h) => {
+                    let p = h.uds_path().map(Path::to_path_buf).or(Some(gc_sock));
+                    (Some(h), p)
+                }
+                Err(err) => {
+                    tracing::warn!(sandbox_id = %sandbox_id, error = %err, "failed starting standalone UDS git-cred");
+                    (None, None)
+                }
             }
         } else {
             (None, None)
@@ -2618,6 +2964,14 @@ fn start_standalone_session(
             git_sign_tcp: None,
             kube_proxy_uds,
             kube_proxy_tcp: None,
+            kube_seed_dir,
+            orca_bot_rpc_uds,
+            orca_bot_rpc_tcp: None,
+            orca_bot_mcp_uds,
+            orca_bot_mcp_tcp: None,
+            orca_bot_runtime_id,
+            git_cred_uds,
+            git_cred_tcp: None,
             hmac_secret,
             socket_path: socket_path.to_path_buf(),
             standalone_proxy: Some(handle),
@@ -2625,6 +2979,9 @@ fn start_standalone_session(
             standalone_mcp_gateway,
             standalone_git_sign,
             standalone_kube_proxy,
+            standalone_orca_bot_rpc,
+            standalone_orca_bot_mcp,
+            standalone_git_cred,
             standalone_dir: Some(dir),
             deregistered: false,
         })
@@ -2634,12 +2991,16 @@ fn start_standalone_session(
 /// Registers a sandbox with `gshelld` (auto-spawning the daemon if needed).
 ///
 /// Requests a TCP proxy listener on macOS and a UDS proxy listener on Linux.
+#[allow(clippy::too_many_arguments)]
 fn start_daemon_session(
     opts: &RunOptions,
     workdir: &Path,
     socket_path: &Path,
     effective_overlays: &[PathBuf],
     extra_binary_aliases: &BTreeMap<String, Vec<String>>,
+    guest_fingerprint: Option<String>,
+    features: Vec<String>,
+    orca_bot: Option<OrcaBotSessionContext>,
 ) -> Result<ActiveSession, String> {
     ensure_daemon_running(socket_path)?;
     let listen_tcp = if cfg!(target_os = "macos") {
@@ -2666,6 +3027,10 @@ fn start_daemon_session(
             no_overlays: opts.no_overlays,
             extra_binary_aliases: extra_binary_aliases.clone(),
             orca: OrcaLabels::from_process_env(),
+            gshell_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            guest_fingerprint,
+            features,
+            orca_bot,
         },
     )?;
 
@@ -2684,6 +3049,14 @@ fn start_daemon_session(
             git_sign_tcp,
             kube_proxy_uds,
             kube_proxy_tcp,
+            kube_seed_dir,
+            orca_bot_rpc_uds,
+            orca_bot_rpc_tcp,
+            orca_bot_mcp_uds,
+            orca_bot_mcp_tcp,
+            orca_bot_runtime_id,
+            git_cred_uds,
+            git_cred_tcp,
         } => {
             tracing::debug!(
                 sandbox_id = %sandbox_id,
@@ -2740,6 +3113,25 @@ fn start_daemon_session(
                 })?),
                 None => None,
             };
+            let parsed_ob_rpc_tcp = match orca_bot_rpc_tcp {
+                Some(addr_str) => Some(addr_str.parse::<SocketAddr>().map_err(|e| {
+                    format!("invalid orca_bot_rpc_tcp '{addr_str}' from gshelld: {e}")
+                })?),
+                None => None,
+            };
+            let parsed_ob_mcp_tcp = match orca_bot_mcp_tcp {
+                Some(addr_str) => Some(addr_str.parse::<SocketAddr>().map_err(|e| {
+                    format!("invalid orca_bot_mcp_tcp '{addr_str}' from gshelld: {e}")
+                })?),
+                None => None,
+            };
+            let parsed_gc_tcp =
+                match git_cred_tcp {
+                    Some(addr_str) => Some(addr_str.parse::<SocketAddr>().map_err(|e| {
+                        format!("invalid git_cred_tcp '{addr_str}' from gshelld: {e}")
+                    })?),
+                    None => None,
+                };
             Ok(ActiveSession {
                 sandbox_id,
                 egress_uds: egress_uds.map(PathBuf::from),
@@ -2752,6 +3144,14 @@ fn start_daemon_session(
                 git_sign_tcp: parsed_gs_tcp,
                 kube_proxy_uds: kube_proxy_uds.map(PathBuf::from),
                 kube_proxy_tcp: parsed_kp_tcp,
+                kube_seed_dir: kube_seed_dir.map(PathBuf::from),
+                orca_bot_rpc_uds: orca_bot_rpc_uds.map(PathBuf::from),
+                orca_bot_rpc_tcp: parsed_ob_rpc_tcp,
+                orca_bot_mcp_uds: orca_bot_mcp_uds.map(PathBuf::from),
+                orca_bot_mcp_tcp: parsed_ob_mcp_tcp,
+                orca_bot_runtime_id,
+                git_cred_uds: git_cred_uds.map(PathBuf::from),
+                git_cred_tcp: parsed_gc_tcp,
                 hmac_secret,
                 socket_path: socket_path.to_path_buf(),
                 standalone_proxy: None,
@@ -2759,6 +3159,9 @@ fn start_daemon_session(
                 standalone_mcp_gateway: None,
                 standalone_git_sign: None,
                 standalone_kube_proxy: None,
+                standalone_orca_bot_rpc: None,
+                standalone_orca_bot_mcp: None,
+                standalone_git_cred: None,
                 standalone_dir: None,
                 deregistered: false,
             })
@@ -3143,6 +3546,8 @@ fn run_persistent_create_start_exec(
         container_pid,
         created_at_secs: now_secs,
         last_exec_secs: now_secs,
+        gshell_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        guest_fingerprint: compute_current_guest_fingerprint(),
     };
     if let Err(e) = crate::session::save_session_record(session_dir, &rec) {
         fail_cleanup(session, Some(&runsc_bin));
@@ -3699,4 +4104,212 @@ exit 2"#;
         .expect("direct spawn stub succeeds");
         assert_eq!(spawns.get(), 1);
     }
+
+    #[test]
+    fn detect_orca_bot_session_context_gates_standard_vs_bot_sessions() {
+        let base = env::temp_dir().join(format!("gshell-bot-detect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let hermes_sessions = base.join("hermes").join("orca-sessions");
+        fs::create_dir_all(&hermes_sessions).expect("mkdir");
+        fs::write(
+            hermes_sessions.join("bot-chat-1.json"),
+            r#"{"orcaBot":"1"}"#,
+        )
+        .expect("write bot session");
+        fs::write(
+            hermes_sessions.join("std-chat-1.json"),
+            r#"{"orcaBot":"0"}"#,
+        )
+        .expect("write std session");
+
+        let lookup_from = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(pk, _)| *pk == k)
+                    .map(|(_, pv)| (*pv).to_string())
+            }
+        };
+
+        // Standard session returns None.
+        assert!(detect_orca_bot_session_context_with_lookup(
+            false,
+            &base,
+            Some(&base),
+            lookup_from(&[("ORCA_CLI_COMMAND", "/opt/Orca/resources/bin/orca-ide")]),
+        )
+        .is_none());
+
+        // Direct bot run via ORCA_BOT_TOOLS_TOKEN returns Some with token kept host-only.
+        let direct = detect_orca_bot_session_context_with_lookup(
+            false,
+            &base,
+            Some(&base),
+            lookup_from(&[
+                ("ORCA_BOT_TOOLS_TOKEN", "bot-tok-xyz"),
+                ("ORCA_AGENT_SESSION_ID", "sess-7"),
+                ("ORCA_WORKSPACE_ID", "ws-2"),
+            ]),
+        )
+        .expect("direct bot detected");
+        assert_eq!(direct.bot_tools_token.as_deref(), Some("bot-tok-xyz"));
+        assert_eq!(direct.agent_session_id.as_deref(), Some("sess-7"));
+        assert_eq!(direct.workspace_id.as_deref(), Some("ws-2"));
+
+        // Shared-process Hermes session with orcaBot: "1" returns Some.
+        let hermes_home = base.join("hermes").to_string_lossy().into_owned();
+        let shared =
+            detect_orca_bot_session_context_with_lookup(false, &base, Some(&base), |k| match k {
+                "HERMES_HOME" => Some(hermes_home.clone()),
+                "HERMES_SESSION_ID" => Some("bot-chat-1".to_string()),
+                _ => None,
+            })
+            .expect("shared-process bot detected");
+        assert_eq!(shared.workdir, base.to_string_lossy());
+
+        // Shared-process Hermes session with orcaBot: "0" returns None.
+        assert!(detect_orca_bot_session_context_with_lookup(
+            false,
+            &base,
+            Some(&base),
+            |k| match k {
+                "HERMES_HOME" => Some(hermes_home.clone()),
+                "HERMES_SESSION_ID" => Some("std-chat-1".to_string()),
+                _ => None,
+            },
+        )
+        .is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+fn is_safe_session_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && !raw.contains('/')
+        && !raw.contains('\\')
+        && !raw.contains("..")
+        && !raw.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+}
+
+fn session_file_marks_orca_bot(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    match doc.get("orcaBot") {
+        Some(serde_json::Value::Bool(true)) => true,
+        Some(serde_json::Value::String(s)) => s == "1" || s.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+fn detect_orca_bot_session_context_with_lookup<F>(
+    explicit_flag: bool,
+    workdir: &Path,
+    host_home: Option<&Path>,
+    lookup: F,
+) -> Option<OrcaBotSessionContext>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let non_empty = |k: &str| lookup(k).filter(|v| !v.trim().is_empty());
+    let bot_tools_token = non_empty("ORCA_BOT_TOOLS_TOKEN");
+
+    let mut is_bot = explicit_flag || bot_tools_token.is_some();
+    if !is_bot {
+        let hermes_base = non_empty("HERMES_HOME")
+            .map(PathBuf::from)
+            .or_else(|| host_home.map(|h| h.join(".hermes")));
+        if let Some(base) = hermes_base {
+            for key in ["HERMES_SESSION_ID", "HERMES_SESSION_CHAT_ID"] {
+                if let Some(sid) = non_empty(key) {
+                    if is_safe_session_id(&sid)
+                        && session_file_marks_orca_bot(
+                            &base.join("orca-sessions").join(format!("{sid}.json")),
+                        )
+                    {
+                        is_bot = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if !is_bot {
+        let agy_base = non_empty("ANTIGRAVITY_APP_DATA_DIR")
+            .map(PathBuf::from)
+            .or_else(|| host_home.map(|h| h.join(".gemini").join("antigravity-cli")));
+        if let Some(base) = agy_base {
+            if let Some(sid) = non_empty("ANTIGRAVITY_CONVERSATION_ID") {
+                if is_safe_session_id(&sid)
+                    && session_file_marks_orca_bot(
+                        &base.join("orca-sessions").join(format!("{sid}.json")),
+                    )
+                {
+                    is_bot = true;
+                }
+            }
+        }
+    }
+    if !is_bot {
+        return None;
+    }
+
+    let user_data_path = non_empty("ORCA_USER_DATA_PATH").unwrap_or_else(|| {
+        if let Some(home) = host_home {
+            #[cfg(target_os = "macos")]
+            {
+                let mac_dir = home
+                    .join("Library")
+                    .join("Application Support")
+                    .join("orca");
+                if mac_dir.is_dir() {
+                    return mac_dir.to_string_lossy().into_owned();
+                }
+            }
+            home.join(".config")
+                .join("orca")
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            "/tmp/orca".to_string()
+        }
+    });
+    let explicit_cli = non_empty("ORCA_CLI_COMMAND");
+    let real_cli_path =
+        find_host_orca_cli(explicit_cli.as_deref(), Some(Path::new(&user_data_path)))
+            .map(|p| p.to_string_lossy().into_owned())
+            .or(explicit_cli);
+
+    Some(OrcaBotSessionContext {
+        user_data_path,
+        real_cli_path,
+        workdir: workdir.to_string_lossy().into_owned(),
+        workspace_id: non_empty("ORCA_WORKSPACE_ID"),
+        agent_session_id: non_empty("ORCA_AGENT_SESSION_ID"),
+        bot_tools_token,
+        mcp_token: non_empty("ORCA_MCP_TOKEN"),
+        session_tool_token: non_empty("ORCA_AGENT_SESSION_TOOL_TOKEN"),
+        runtime_source_id: non_empty("ORCA_RUNTIME_SOURCE_ID"),
+        runtime_source_incarnation: non_empty("ORCA_RUNTIME_SOURCE_INCARNATION"),
+        runtime_source_profile_path: non_empty("ORCA_RUNTIME_SOURCE_PROFILE_PATH"),
+    })
+}
+
+/// Detects whether the current invocation belongs to an Orca bot session.
+///
+/// Activates only for explicit `--orca-bot`, non-empty `ORCA_BOT_TOOLS_TOKEN`,
+/// or shared-process `orca-sessions/<id>.json` files containing `orcaBot: "1" | true`.
+pub(crate) fn detect_orca_bot_session_context(
+    opts: &RunOptions,
+    workdir: &Path,
+    host_home: Option<&Path>,
+) -> Option<OrcaBotSessionContext> {
+    detect_orca_bot_session_context_with_lookup(opts.orca_bot, workdir, host_home, |k| {
+        env::var(k).ok()
+    })
 }

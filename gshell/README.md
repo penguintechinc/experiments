@@ -339,7 +339,8 @@ gshell-mcp-bridge --server google-gmail --status
 
 - **Context access precedence:** `!kubernetes.enabled` → `deny`; exact context name → rule; ASCII case-insensitive `*`/`?` globs → most restrictive wins (`deny > read_only > read_write`); fallback → `default_access` (`deny`).
 - **Default policy (`config/gshell/agent-policy.yaml`):** `local*`, `*prealpha*`, `*alpha*`, `*beta*`, `minikube`, `kind-*`, `docker-desktop`, `colima`, `microk8s` = `read_write`; `*gamma*`, `*prod*`, `do-*` = `read_only` (safe `GET`/`HEAD`/`OPTIONS` only; blocks upgrades, `/exec`, `/attach`, `/portforward`, `/proxy`, `/eviction`, `/scale`, `/token`, etc.); everything else = `deny`.
-- **Live hot-reload & hardening:** Always strips client `Authorization`/`Proxy-Authorization`/`Impersonate-*` headers, supports `exec:` plugins and `101 Switching Protocols` on `read_write`, rejects `..` traversal and metadata IPs, and emits non-secret JSON audit events to `gshelld`. Optional `deny_secrets_on_readonly: true` also blocks `/secrets` on `read_only` contexts. Kill-switch: `gshell.disable-kube-proxy`.
+- **PenguinTech profile (`profiles/penguintech` / `profile-penguintech`):** Explicitly allows exact contexts `ric1-beta`, `do-ric1-beta`, and `do-ric1-ric1-beta` (`read_write`) so they override `do-*` even with `kubernetes-nonprod-only` enabled, while keeping `do-ric1-gamma`, `do-ric1-prod`, and unclassified `do-*` restricted.
+- **Live hot-reload, kubeconfig sync & hardening:** Always strips client `Authorization`/`Proxy-Authorization`/`Impersonate-*` headers, supports `exec:` plugins and `101 Switching Protocols` on `read_write`, rejects `..` traversal and metadata IPs, and emits non-secret JSON audit events to `gshelld`. Running sandboxes mount a separate read-only `/run/gshell/kube-seed` directory (strictly outside host-only `kube-internal/<id>/`); `gshell-guest` watches `kubeconfig.seed` and atomically refreshes `<guest_home>/.kube/config` on live reload with zero sandbox restart. Optional `deny_secrets_on_readonly: true` also blocks `/secrets` on `read_only` contexts. Kill-switch: `gshell.disable-kube-proxy`.
 
 ```bash
 gshell kube list                              # inspect effective access per host context
@@ -347,8 +348,38 @@ gshell kube deny '*gamma*'                    # block gamma live (writes 90-kube
 gshell kube deny '*prod*'
 gshell kube readonly '*beta*'
 gshell kube allow dal2alpha
+gshell kube allow do-ric1-beta                # exact name overrides do-* globs (CLI warns if a glob is shadowed)
 gshell kube reset                             # remove 90-kube-overrides.yaml and reload
 gshell plugin install kubernetes-nonprod-only # deny *gamma*, *prod*, do-* as a reusable bundle
 ```
+
+### Upgrading & Reloading Live Sandboxes
+
+- **Live policy & kubeconfig reload (zero downtime):** Run `gshell daemon reload` (or click **Reload policy** in Orca's gVisor Sandboxes panel) to hot-swap `daemon.toml`, egress policies, MCP gateway servers, kube-proxy `policy.json`, and live `/run/gshell/kube-seed/kubeconfig.seed` across all running sandboxes without stopping them.
+- **Upgrading running sandboxes to new `gshell-guest` features:** `gshell ps` flags running sandboxes whose launch `gshell-guest` SHA-256 fingerprint differs from the installed binary (`*` in table output, `outdated: true` in `--json`), and Orca shows an `outdated` badge plus an **Upgrade outdated** button that stops and resumes only resumable Orca-linked sessions (leaving unlinked sandboxes untouched).
+
+```bash
+gshell daemon reload                          # live hot-swap policy + kubeconfig seeds
+gshell upgrade --dry-run                      # inspect outdated sandboxes and recommended actions
+gshell upgrade --restart-sessions             # reload live + restart outdated persistent sessions
+gshell upgrade --stop-standalone              # reload live + stop outdated standalone sandboxes (prints resume cmds)
+gshell session restart --outdated             # tear down outdated persistent containers; next command boots fresh
+```
+
+### Host-Side Orca Bot Bridge (Bot Sessions Only)
+
+Standard interactive sessions never activate this bridge or see host Orca daemon sockets. Only Orca **bot sessions** (`--orca-bot`, `ORCA_BOT_TOOLS_TOKEN`, or shared-process `orca-sessions/<id>.json` files with `"orcaBot": "1" | true`) opt in:
+
+- **Allowlisted runtime RPC proxy (`ChannelPurpose::OrcaBotRpc`):** Exposes a `0600` guest Unix socket inside a `0700` dir backed by `gshelld`. Injects the real host `authToken` from `orca-runtime.json` on the host, forwards keepalives and live-reloaded policy decisions, normalizes `_meta.runtimeId` across host Orca restarts, and keeps host-escape RPCs blocked (`terminal.*`, `computer.*`, `plugin.*`, `account.*`, `worktree.*`, `repo.*`, `project.*`, `host.*`, `environment.*`, `agent.*`, `orchestration.*`, `settings.*`, `emulator.*`, `browser.*`, `vm.*`, `mcpServers.connect`).
+- **Host-executed bot MCP bridge (`ChannelPurpose::OrcaBotMcp`):** The guest `orca` trampoline routes `orca mcp connect` and `orca mcp exec` over `GSHELL_ENC_V1` so `gshelld` runs the real host `orca-ide mcp connect|exec` with `ORCA_CLI_HANDOFF` and host-only tokens (`ORCA_BOT_TOOLS_TOKEN`, `ORCA_MCP_TOKEN`, `ORCA_AGENT_SESSION_TOOL_TOKEN` stay off the guest).
+- **Bot-only mounts & policy:** Wrappers mount `--mcp-config`, `--settings`, `--system-prompt-file`, `--append-system-prompt-file`, bot-scoped injected config/plugin dirs, and `${_orca_cfg}/skills` read-only (never bare `${_orca_cfg}` or `bots/`). Configure via `orca_bot:` in `agent-policy.yaml` (live hot-swapped via `gshell daemon reload`; plugins cannot allow `"*"` or host-escape prefixes). Kill-switch: `gshell.disable-orca-bot-bridge` (defaults ON when unseen or offline).
+
+### Host-Side Git Credential Proxy
+
+Like `git_sign` (GPG/SSH commit signing on `0x05`), `gshelld` runs a per-sandbox encrypted HTTPS **git credential proxy** (`ChannelPurpose::GitCred`, `0x09`) wired into the sandbox `.gitconfig` as `/run/gshell/gshell-git-cred` (overriding both `[credential]` and host-specific `[credential "<url>"]` entries).
+
+- **Survives mid-session token refreshes:** Each `git fetch`/`pull`/`push` fetches fresh host credentials on demand — checking `GSHELL_GITHUB_MCP_TOKEN`, host keychain `GITHUB_OAUTH_TOKEN`, `0600` `<config_dir>/oauth-tokens/github.json` (unexpired), live `gh auth token --hostname github.com` (with stale env tokens stripped), keychain/env `GITHUB_TOKEN`/`GH_TOKEN`, or `GIT_CREDENTIAL_<HOST_UPPER_SNAKE>` for other allowlisted hosts (plus optional `allow_host_git_credential_fill: true` outside plugins).
+- **HTTPS-only & read-only:** Allows only `action: "get"` over `protocol: "https"` for hosts matching `git_credentials.allow_hosts` (defaults to `github.com` and `gist.github.com`; deny wins; bare `"*"` and `allow_host_git_credential_fill: true` are rejected in plugins). `store`/`erase` are no-ops; audit logs never record token values.
+- **No static `GH_TOKEN` in guest env by default:** Wrappers no longer forward `GH_TOKEN` unless you explicitly opt in with `GSHELL_FORWARD_GH_TOKEN=1`. Configure via `git_credentials:` in `agent-policy.yaml` (hot-reloaded via `gshell daemon reload`). Kill-switch: `gshell.disable-git-cred` (defaults ON when unseen or offline).
 
 Kill-switch: `gshell.disable-mcp-isolation` (defaults ON when unseen or offline).

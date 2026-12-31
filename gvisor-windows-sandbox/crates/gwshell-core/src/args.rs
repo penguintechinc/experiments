@@ -52,6 +52,30 @@ pub const ORCA_RO_PATH_ENV_VARS: &[&str] = &[
     "ORCA_CLAUDE_AGENT_VIEW_PLUGIN_DIR",
 ];
 
+/// Non-secret Orca bot session environment variables forwarded only when bot mode is active.
+pub const ORCA_BOT_FORWARD_ENV_VARS: &[&str] = &[
+    "ORCA_AGENT_SESSION_ID",
+    "ORCA_STRUCTURED_SESSION",
+    "ORCA_SHARED_TOOL_PROCESS_PROVIDER",
+    "ORCA_ACP_DIRECT_MCP_AGENT",
+    "ORCA_RUNTIME_SOURCE_ID",
+    "ORCA_RUNTIME_SOURCE_INCARNATION",
+    "ORCA_RUNTIME_SOURCE_PROFILE_PATH",
+    "ORCA_CLAUDE_INJECTED_CONFIG_DIR",
+    "ORCA_CLAUDE_CONFIG_DIR",
+    "ORCA_CODEX_HOME",
+    "ORCA_OPENCODE_CONFIG_DIR",
+    "CLAUDE_CODE_PLUGIN_DIRS",
+];
+
+/// Bot-scoped Orca config directories mounted read-only when bot mode is active.
+pub const ORCA_BOT_RO_DIR_ENV_VARS: &[&str] = &[
+    "ORCA_CLAUDE_INJECTED_CONFIG_DIR",
+    "ORCA_CLAUDE_CONFIG_DIR",
+    "ORCA_CODEX_HOME",
+    "ORCA_OPENCODE_CONFIG_DIR",
+];
+
 /// Result of translating agent CLI arguments and Orca environment variables.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RewrittenLaunchInputs {
@@ -63,6 +87,9 @@ pub struct RewrittenLaunchInputs {
     pub env: BTreeMap<String, String>,
     /// Paths blocked by the Windows denylist or bare-root guard.
     pub blocked_paths: Vec<String>,
+    /// Whether this launch is an Orca bot session (enables `--orca-bot` on `gshell run`).
+    #[serde(default)]
+    pub orca_bot: bool,
 }
 
 /// Optional host-path context passed into [`rewrite_orca_and_agent_args`].
@@ -282,12 +309,56 @@ pub fn rewrite_orca_and_agent_args(
         }
     }
 
+    let orca_bot = host_env
+        .get("ORCA_BOT_TOOLS_TOKEN")
+        .is_some_and(|v| !v.trim().is_empty());
+    if orca_bot {
+        for key in ORCA_BOT_FORWARD_ENV_VARS {
+            if let Some(val) = host_env.get(*key).filter(|v| !v.is_empty()) {
+                if ctx.rewrite_enabled && ORCA_BOT_RO_DIR_ENV_VARS.contains(key) {
+                    if let Some(wsl_val) = try_translate_and_mount_path(
+                        val,
+                        MountMode::ReadOnly,
+                        false,
+                        ctx,
+                        &mut mounts,
+                        &mut blocked_paths,
+                    ) {
+                        env.insert((*key).to_string(), wsl_val);
+                        continue;
+                    }
+                } else if ctx.rewrite_enabled && *key == "CLAUDE_CODE_PLUGIN_DIRS" {
+                    let sep = if val.contains(';') { ';' } else { ':' };
+                    let mut mapped = Vec::new();
+                    for part in val.split(sep).filter(|p| !p.trim().is_empty()) {
+                        if let Some(wsl_val) = try_translate_and_mount_path(
+                            part,
+                            MountMode::ReadOnly,
+                            false,
+                            ctx,
+                            &mut mounts,
+                            &mut blocked_paths,
+                        ) {
+                            mapped.push(wsl_val);
+                        }
+                    }
+                    if !mapped.is_empty() {
+                        env.insert((*key).to_string(), mapped.join(":"));
+                    }
+                    continue;
+                }
+                env.insert((*key).to_string(), val.clone());
+            }
+        }
+    }
+
     if !ctx.rewrite_enabled {
         return RewrittenLaunchInputs {
             args: args.to_vec(),
             mounts,
             env,
             blocked_paths,
+            orca_bot,
         };
     }
 
@@ -300,7 +371,7 @@ pub fn rewrite_orca_and_agent_args(
         }
         if let Some((flag, val)) = split_dir_flag_eq(arg) {
             let mode = dir_flag_mode(flag);
-            let expects_file = flag == "--log-file";
+            let expects_file = flag_expects_file(flag);
             match try_translate_and_mount_path(
                 val,
                 mode,
@@ -316,7 +387,7 @@ pub fn rewrite_orca_and_agent_args(
             continue;
         }
         if let Some(mode) = dir_flag_standalone(arg) {
-            let expects_file = arg == "--log-file";
+            let expects_file = flag_expects_file(arg);
             if let Some(val) = args.get(i + 1) {
                 match try_translate_and_mount_path(
                     val,
@@ -348,11 +419,30 @@ pub fn rewrite_orca_and_agent_args(
         mounts,
         env,
         blocked_paths,
+        orca_bot,
     }
 }
 
+fn flag_expects_file(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--log-file"
+            | "--mcp-config"
+            | "--settings"
+            | "--system-prompt-file"
+            | "--append-system-prompt-file"
+    )
+}
+
 fn dir_flag_mode(flag: &str) -> MountMode {
-    if flag == "--plugin-dir" {
+    if matches!(
+        flag,
+        "--plugin-dir"
+            | "--mcp-config"
+            | "--settings"
+            | "--system-prompt-file"
+            | "--append-system-prompt-file"
+    ) {
         MountMode::ReadOnly
     } else {
         MountMode::ReadWrite
@@ -364,7 +454,11 @@ fn dir_flag_standalone(flag: &str) -> Option<MountMode> {
         "--add-dir" | "-add-dir" | "--gemini-dir" | "--app-data-dir" | "--log-file" => {
             Some(MountMode::ReadWrite)
         }
-        "--plugin-dir" => Some(MountMode::ReadOnly),
+        "--plugin-dir"
+        | "--mcp-config"
+        | "--settings"
+        | "--system-prompt-file"
+        | "--append-system-prompt-file" => Some(MountMode::ReadOnly),
         _ => None,
     }
 }
@@ -518,5 +612,66 @@ mod tests {
         assert!(!out.mounts.iter().any(|m| m.source_wsl.contains("other")));
         assert!(!out.mounts.iter().any(|m| m.source_wsl.contains(".ssh")));
         assert_eq!(out.blocked_paths.len(), 2);
+        assert!(!out.orca_bot);
+    }
+
+    #[test]
+    fn gates_bot_env_vars_and_rewrites_mcp_and_prompt_flags_readonly() {
+        let profile = WinPath::parse(r"C:\Users\Alice").expect("profile");
+        let appdata = WinPath::parse(r"C:\Users\Alice\AppData\Roaming").expect("appdata");
+        let local = WinPath::parse(r"C:\Users\Alice\AppData\Local").expect("local");
+        let ctx = RewriteContext {
+            wsl_mount_root: "/mnt",
+            win_fs_root: None,
+            user_profile: Some(&profile),
+            appdata: Some(&appdata),
+            local_appdata: Some(&local),
+            target_distro: Some("Ubuntu"),
+            rewrite_enabled: true,
+        };
+        let args = vec![
+            "--mcp-config".to_string(),
+            r"C:\Users\Alice\AppData\Roaming\Orca\bot-cfg\mcp.json".to_string(),
+            "--settings=C:\\Users\\Alice\\AppData\\Roaming\\Orca\\bot-cfg\\settings.json"
+                .to_string(),
+            "--system-prompt-file".to_string(),
+            r"C:\Users\Alice\.ssh\secret.txt".to_string(),
+        ];
+
+        // Standard session: bot vars ignored, tokens never forwarded.
+        let mut std_env = BTreeMap::new();
+        std_env.insert("ORCA_AGENT_SESSION_ID".to_string(), "sess-std".to_string());
+        std_env.insert(
+            "ORCA_CLAUDE_INJECTED_CONFIG_DIR".to_string(),
+            r"C:\Users\Alice\AppData\Roaming\Orca\injected".to_string(),
+        );
+        let std_out = rewrite_orca_and_agent_args(&args, &std_env, &ctx);
+        assert!(!std_out.orca_bot);
+        assert!(!std_out.env.contains_key("ORCA_AGENT_SESSION_ID"));
+        assert!(!std_out.env.contains_key("ORCA_CLAUDE_INJECTED_CONFIG_DIR"));
+        assert!(std_out.mounts.iter().any(|m| {
+            m.source_wsl == "/mnt/c/Users/Alice/AppData/Roaming/Orca/bot-cfg"
+                && m.mode == MountMode::ReadOnly
+        }));
+        assert!(!std_out.mounts.iter().any(|m| m.source_wsl.contains(".ssh")));
+        assert_eq!(std_out.blocked_paths.len(), 1);
+
+        // Bot session: orca_bot=true, non-secret bot env & ro dirs forwarded, tokens NEVER in guest env.
+        let mut bot_env = std_env;
+        bot_env.insert("ORCA_BOT_TOOLS_TOKEN".to_string(), "bot-tok-1".to_string());
+        bot_env.insert("ORCA_MCP_TOKEN".to_string(), "mcp-tok-1".to_string());
+        let bot_out = rewrite_orca_and_agent_args(&args, &bot_env, &ctx);
+        assert!(bot_out.orca_bot);
+        assert_eq!(bot_out.env["ORCA_AGENT_SESSION_ID"], "sess-std");
+        assert_eq!(
+            bot_out.env["ORCA_CLAUDE_INJECTED_CONFIG_DIR"],
+            "/mnt/c/Users/Alice/AppData/Roaming/Orca/injected"
+        );
+        assert!(!bot_out.env.contains_key("ORCA_BOT_TOOLS_TOKEN"));
+        assert!(!bot_out.env.contains_key("ORCA_MCP_TOKEN"));
+        assert!(bot_out.mounts.iter().any(|m| {
+            m.source_wsl == "/mnt/c/Users/Alice/AppData/Roaming/Orca/injected"
+                && m.mode == MountMode::ReadOnly
+        }));
     }
 }

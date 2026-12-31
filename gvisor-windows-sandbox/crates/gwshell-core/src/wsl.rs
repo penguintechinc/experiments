@@ -174,6 +174,8 @@ pub struct WslLaunchPlan {
     pub persist: Option<String>,
     /// Optional parent git repo mount mode (`rw`, `ro`, or `none`) forwarded to `gshell run --git-parent-repo`.
     pub git_parent_repo: Option<String>,
+    /// Enable the host-side Orca bot bridge (`gshell run --orca-bot`, bot sessions only).
+    pub orca_bot: bool,
     /// Bind mounts forwarded to `gshell run --mount`.
     pub mounts: Vec<MountSpec>,
     /// Non-secret env vars passed via `gshell run --env`.
@@ -312,6 +314,9 @@ pub fn build_wsl_command(plan: &WslLaunchPlan) -> WslInvocation {
         args.push("--git-parent-repo".to_string());
         args.push(mode.clone());
     }
+    if plan.orca_bot {
+        args.push("--orca-bot".to_string());
+    }
     for mount in &plan.mounts {
         args.push("--mount".to_string());
         args.push(mount.to_cli_spec());
@@ -346,6 +351,9 @@ pub fn build_direct_wsl_entry_command(plan: &WslLaunchPlan) -> WslInvocation {
     if let Some(ref mode) = plan.git_parent_repo {
         args.push("--git-parent-repo".to_string());
         args.push(mode.clone());
+    }
+    if plan.orca_bot {
+        args.push("--orca-bot".to_string());
     }
     for mount in &plan.mounts {
         args.push("--mount".to_string());
@@ -410,6 +418,7 @@ mod tests {
             agent: Some("claude".to_string()),
             persist: Some("hermes-win".to_string()),
             git_parent_repo: Some("ro".to_string()),
+            orca_bot: true,
             mounts: vec![MountSpec {
                 source_wsl: "/mnt/c/Users/Alice/proj".to_string(),
                 guest_path: "/mnt/c/Users/Alice/proj".to_string(),
@@ -427,6 +436,7 @@ mod tests {
         assert!(inv.args.contains(&"hermes-win".to_string()));
         assert!(inv.args.contains(&"--git-parent-repo".to_string()));
         assert!(inv.args.contains(&"ro".to_string()));
+        assert!(inv.args.contains(&"--orca-bot".to_string()));
         assert!(inv.args.contains(&"--distribution".to_string()));
         assert!(inv.args.contains(&"Ubuntu".to_string()));
         let exec_idx = inv
@@ -471,6 +481,7 @@ mod tests {
             agent: None,
             persist: None,
             git_parent_repo: None,
+            orca_bot: false,
             mounts: Vec::new(),
             guest_env: BTreeMap::new(),
             secret_token: None,

@@ -33,6 +33,12 @@ pub enum ChannelPurpose {
     GitSign,
     /// Host-side Kubernetes API proxy tunnel (`kube.sock` or TCP).
     KubeProxy,
+    /// Host-side allowlisted Orca bot runtime RPC proxy (`orca-bot-rpc.sock` or TCP).
+    OrcaBotRpc,
+    /// Host-side Orca bot MCP execution bridge (`orca-bot-mcp.sock` or TCP).
+    OrcaBotMcp,
+    /// Host-side HTTPS git credential proxy (`git-cred.sock` or TCP).
+    GitCred,
 }
 
 impl ChannelPurpose {
@@ -45,6 +51,9 @@ impl ChannelPurpose {
             Self::McpGateway => 0x04,
             Self::GitSign => 0x05,
             Self::KubeProxy => 0x06,
+            Self::OrcaBotRpc => 0x07,
+            Self::OrcaBotMcp => 0x08,
+            Self::GitCred => 0x09,
         }
     }
 
@@ -57,6 +66,9 @@ impl ChannelPurpose {
             Self::McpGateway => b"gshell-mcp-gateway-v1",
             Self::GitSign => b"gshell-git-sign-v1",
             Self::KubeProxy => b"gshell-kube-proxy-v1",
+            Self::OrcaBotRpc => b"gshell-orca-bot-rpc-v1",
+            Self::OrcaBotMcp => b"gshell-orca-bot-mcp-v1",
+            Self::GitCred => b"gshell-git-cred-v1",
         }
     }
 }

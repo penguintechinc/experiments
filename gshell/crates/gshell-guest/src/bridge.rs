@@ -7,7 +7,7 @@ use crate::proc_ident;
 use crate::secure_channel;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
@@ -368,6 +368,183 @@ pub fn spawn_local_port_forward(config: LocalPortForwardConfig) -> Result<Bridge
         local_addr,
         _accept_thread: accept_thread,
     })
+}
+
+/// Handle to a background local Unix-domain-socket bridge listener thread.
+///
+/// Used inside the guest sandbox to present a `0600` Unix socket (for example
+/// `<bot_root>/sock/orca.sock`) backed by an encrypted `GSHELL_ENC_V1` upstream.
+pub struct UdsBridgeHandle {
+    uds_path: PathBuf,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    accept_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for UdsBridgeHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = UnixStream::connect(&self.uds_path);
+        if let Some(t) = self.accept_thread.take() {
+            let _ = t.join();
+        }
+        let _ = std::fs::remove_file(&self.uds_path);
+    }
+}
+
+/// Binds a `0600` Unix domain socket inside a `0700` directory and relays each
+/// connection bidirectionally over `GSHELL_ENC_V1` with the given `purpose`.
+pub fn spawn_uds_bridge(
+    listen_uds: PathBuf,
+    upstream: UpstreamTarget,
+    hmac_secret: String,
+    purpose: u8,
+    debug: bool,
+) -> Result<UdsBridgeHandle, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if hmac_secret.is_empty() {
+        return Err("GSHELL_HMAC_SECRET must not be empty".to_string());
+    }
+    let parent = listen_uds
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "listen UDS {} missing parent directory",
+                listen_uds.display()
+            )
+        })?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("failed chmod 0700 {}: {e}", parent.display()))?;
+    let _ = std::fs::remove_file(&listen_uds);
+    let listener = UnixListener::bind(&listen_uds)
+        .map_err(|e| format!("failed binding {}: {e}", listen_uds.display()))?;
+    std::fs::set_permissions(&listen_uds, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("failed chmod 0600 {}: {e}", listen_uds.display()))?;
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_t = Arc::clone(&stop);
+    let listen_clone = listen_uds.clone();
+    let accept_thread = thread::spawn(move || {
+        for conn in listener.incoming() {
+            if stop_t.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            match conn {
+                Ok(client) => {
+                    let up = upstream.clone();
+                    let secret = hmac_secret.clone();
+                    let listen_path = listen_clone.clone();
+                    thread::spawn(move || {
+                        if let Err(err) = handle_uds_bridge_client(client, &up, &secret, purpose) {
+                            if debug {
+                                eprintln!(
+                                    "gshell-guest uds bridge {} error: {err}",
+                                    listen_path.display()
+                                );
+                            }
+                        }
+                    });
+                }
+                Err(err) => {
+                    if debug {
+                        eprintln!("gshell-guest uds bridge accept error: {err}");
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    });
+
+    Ok(UdsBridgeHandle {
+        uds_path: listen_uds,
+        stop,
+        accept_thread: Some(accept_thread),
+    })
+}
+
+fn handle_uds_bridge_client(
+    mut client: UnixStream,
+    upstream: &UpstreamTarget,
+    hmac_secret: &str,
+    purpose: u8,
+) -> Result<(), String> {
+    match upstream {
+        UpstreamTarget::Uds(path) => {
+            let up = connect_uds_with_retry(path)
+                .map_err(|e| format!("upstream UDS {} failed: {e}", path.display()))?;
+            let up_wr = up
+                .try_clone()
+                .map_err(|e| format!("clone upstream uds failed: {e}"))?;
+            let (mut up_rd, mut up_wr) =
+                secure_channel::client_handshake(up, up_wr, hmac_secret, purpose).map_err(|e| {
+                    format!("upstream UDS {} handshake failed: {e}", path.display())
+                })?;
+            let mut client_rd = client
+                .try_clone()
+                .map_err(|e| format!("clone client uds failed: {e}"))?;
+            let c2u = thread::spawn(move || {
+                let res = io::copy(&mut client_rd, &mut up_wr);
+                let _ = up_wr.finish();
+                let _ = up_wr.inner_mut().shutdown(Shutdown::Write);
+                res
+            });
+            let u2c = io::copy(&mut up_rd, &mut client);
+            let _ = client.shutdown(Shutdown::Write);
+            let c2u_res = c2u
+                .join()
+                .map_err(|_| "uds bridge c2u thread panicked".to_string())?;
+            if let Err(e) = u2c {
+                if !(c2u_res.is_ok() && is_benign_close_error(&e)) {
+                    return Err(format!("upstream->client UDS relay error: {e}"));
+                }
+            }
+            if let Err(e) = c2u_res {
+                if !(is_benign_close_error(&e)) {
+                    return Err(format!("client->upstream UDS relay error: {e}"));
+                }
+            }
+            Ok(())
+        }
+        UpstreamTarget::Tcp(addr) => {
+            let up =
+                TcpStream::connect(addr).map_err(|e| format!("upstream TCP {addr} failed: {e}"))?;
+            let _ = up.set_nodelay(true);
+            let up_wr = up
+                .try_clone()
+                .map_err(|e| format!("clone upstream tcp failed: {e}"))?;
+            let (mut up_rd, mut up_wr) =
+                secure_channel::client_handshake(up, up_wr, hmac_secret, purpose)
+                    .map_err(|e| format!("upstream TCP {addr} handshake failed: {e}"))?;
+            let mut client_rd = client
+                .try_clone()
+                .map_err(|e| format!("clone client uds failed: {e}"))?;
+            let c2u = thread::spawn(move || {
+                let res = io::copy(&mut client_rd, &mut up_wr);
+                let _ = up_wr.finish();
+                let _ = up_wr.inner_mut().shutdown(Shutdown::Write);
+                res
+            });
+            let u2c = io::copy(&mut up_rd, &mut client);
+            let _ = client.shutdown(Shutdown::Write);
+            let c2u_res = c2u
+                .join()
+                .map_err(|_| "uds bridge c2u thread panicked".to_string())?;
+            if let Err(e) = u2c {
+                if !(c2u_res.is_ok() && is_benign_close_error(&e)) {
+                    return Err(format!("upstream TCP->client UDS relay error: {e}"));
+                }
+            }
+            if let Err(e) = c2u_res {
+                if !is_benign_close_error(&e) {
+                    return Err(format!("client UDS->upstream TCP relay error: {e}"));
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Accepts local loopback connections and spawns one thread per forwarded TCP tunnel.

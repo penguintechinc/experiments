@@ -40,6 +40,12 @@ pub struct PersistentSessionRecord {
     pub created_at_secs: u64,
     /// Last `runsc exec` Unix timestamp in seconds.
     pub last_exec_secs: u64,
+    /// `gshell` package version that created this persistent session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gshell_version: Option<String>,
+    /// Truncated SHA-256 hex fingerprint of the `gshell-guest` binary at creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_fingerprint: Option<String>,
 }
 
 /// Combined live status returned by `gshell session ls`.
@@ -63,6 +69,12 @@ pub struct PersistentSessionStatus {
     pub created_at_secs: u64,
     /// Last execution Unix timestamp in seconds.
     pub last_exec_secs: u64,
+    /// `gshell-guest` fingerprint stored when the session started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_fingerprint: Option<String>,
+    /// `true` when running on a different `gshell-guest` build than the current host install.
+    #[serde(default)]
+    pub outdated: bool,
 }
 
 /// Exclusive `flock` guard synchronizing persistent session transitions.
@@ -308,13 +320,15 @@ pub fn is_session_live(rec: &PersistentSessionRecord, sock_path: &Path) -> bool 
 
 /// Lists all tracked persistent sessions with live `"running"` / `"stale"` status.
 pub fn list_persistent_sessions(sock_path: &Path) -> Result<Vec<PersistentSessionStatus>, String> {
-    list_persistent_sessions_in(&sessions_root_dir(), sock_path)
+    let fp = crate::runner::compute_current_guest_fingerprint();
+    list_persistent_sessions_in(&sessions_root_dir(), sock_path, fp.as_deref())
 }
 
 /// Lists persistent sessions stored beneath an explicit `root` directory.
 pub fn list_persistent_sessions_in(
     root: &Path,
     sock_path: &Path,
+    current_guest_fp: Option<&str>,
 ) -> Result<Vec<PersistentSessionStatus>, String> {
     let Ok(entries) = fs::read_dir(root) else {
         return Ok(Vec::new());
@@ -352,6 +366,11 @@ pub fn list_persistent_sessions_in(
         } else {
             "stale"
         };
+        let outdated = status == "running"
+            && match current_guest_fp {
+                Some(cur) => rec.guest_fingerprint.as_deref() != Some(cur),
+                None => false,
+            };
         out.push(PersistentSessionStatus {
             session_key: rec.session_key,
             sandbox_id: rec.sandbox_id,
@@ -362,6 +381,8 @@ pub fn list_persistent_sessions_in(
             status: status.to_string(),
             created_at_secs: rec.created_at_secs,
             last_exec_secs: rec.last_exec_secs,
+            guest_fingerprint: rec.guest_fingerprint,
+            outdated,
         });
     }
     Ok(out)
@@ -411,6 +432,34 @@ pub fn stop_all_persistent_sessions(sock_path: &Path) -> Result<Vec<String>, Str
     Ok(stopped)
 }
 
+/// Restarts one persistent session by tearing down its container so the next run boots fresh.
+///
+/// Workspace files and persistent agent state on the host are untouched.
+pub fn restart_persistent_session(sock_path: &Path, name: &str) -> Result<bool, String> {
+    stop_persistent_session(sock_path, name)
+}
+
+/// Restarts persistent sessions (all running, or only those flagged `outdated`).
+pub fn restart_persistent_sessions(
+    sock_path: &Path,
+    only_outdated: bool,
+) -> Result<Vec<String>, String> {
+    let items = list_persistent_sessions(sock_path)?;
+    let mut restarted = Vec::new();
+    for item in items {
+        if item.status != "running" {
+            continue;
+        }
+        if only_outdated && !item.outdated {
+            continue;
+        }
+        if restart_persistent_session(sock_path, &item.session_key)? {
+            restarted.push(item.session_key);
+        }
+    }
+    Ok(restarted)
+}
+
 /// Removes stale persistent session directories and returns the count cleaned.
 pub fn clean_stale_sessions(sock_path: &Path) -> Result<usize, String> {
     clean_stale_sessions_in(&sessions_root_dir(), sock_path)
@@ -418,7 +467,7 @@ pub fn clean_stale_sessions(sock_path: &Path) -> Result<usize, String> {
 
 /// Removes stale persistent sessions under an explicit `root` directory.
 pub fn clean_stale_sessions_in(root: &Path, sock_path: &Path) -> Result<usize, String> {
-    let items = list_persistent_sessions_in(root, sock_path)?;
+    let items = list_persistent_sessions_in(root, sock_path, None)?;
     let mut cleaned = 0usize;
     for item in items {
         if item.status != "stale" {
@@ -504,6 +553,8 @@ mod tests {
             container_pid: Some(999_999_999),
             created_at_secs: 100,
             last_exec_secs: 200,
+            gshell_version: Some("0.1.0".to_string()),
+            guest_fingerprint: Some("0011223344556677".to_string()),
         };
         save_session_record(&sdir, &rec).expect("save session");
         let loaded = load_session_record(&sdir)
@@ -527,9 +578,11 @@ mod tests {
         assert!(resolve_exec_workdir(&ws, "/workspace", &outside).is_err());
 
         let sock = base.join("no.sock");
-        let listed = list_persistent_sessions_in(&base.join("sessions"), &sock).expect("list");
+        let listed = list_persistent_sessions_in(&base.join("sessions"), &sock, Some("deadbeef"))
+            .expect("list");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].status, "stale");
+        assert!(!listed[0].outdated);
         let cleaned = clean_stale_sessions_in(&base.join("sessions"), &sock).expect("clean");
         assert_eq!(cleaned, 1);
         assert!(!sdir.exists());
