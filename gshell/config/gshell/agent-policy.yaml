@@ -227,6 +227,9 @@ network_policies:
       - host: rubygems.org
         port: 443
         access: read-only
+      - host: api.osv.dev
+        port: 443
+        access: read-only
     binaries:
       - path: /usr/local/bin/agy
       - path: /usr/local/bin/claude
@@ -262,6 +265,8 @@ network_policies:
       - path: /usr/bin/pip3
       - path: /usr/local/bin/pip
       - path: /usr/local/bin/pip3
+      - path: /usr/local/bin/osv-scanner
+      - path: /usr/bin/osv-scanner
 
   model_registries:
     name: model-registries
