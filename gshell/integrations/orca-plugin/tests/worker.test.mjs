@@ -476,3 +476,30 @@ test('setFocusedContext posts state.changed and focusTerminal validates terminal
   await f.controller.focusTerminal({ terminalId: 'term-9' })
   assert.deepEqual(f.did('terminal.focus')[0][1], { terminalId: 'term-9' })
 })
+
+test('persistent session sandboxes expose canRestart and restart via gshell session restart', async () => {
+  const s1 = sandbox(1, { agent: 'hermes', workdir: '/home/u/project', orca: null })
+  const f = fixture({
+    sandboxes: [s1],
+    persistentSessions: [{ session_key: 'hermes-ws1', sandbox_id: s1.sandbox_id, status: 'running' }],
+    context: { workspaceId: 'ws1', displayName: 'ws1', branch: 'main', terminals: [] }
+  })
+
+  const st = await f.controller.state()
+  assert.equal(st.sandboxes[0].canRestart, true)
+  assert.equal(st.sandboxes[0].sessionKey, 'hermes-ws1')
+  assert.equal(st.currentWorktree.otherSandboxes[0].canRestart, true)
+
+  const res = await f.perform('sandbox.restart', { id: s1.sandbox_id })
+  assert.equal(res.ok, true)
+  assert.ok(f.world.log.some((entry) => entry[1] === 'session' && entry[2] === 'restart' && entry[3] === 'hermes-ws1'))
+})
+
+test('sandbox.recreate stops native chat sandbox so next turn starts fresh', async () => {
+  const chat = sandbox(2, { agent: 'agy', workdir: '/home/u/project', orca: { pane_key: null } })
+  const f = fixture({ sandboxes: [chat] })
+  const res = await f.perform('sandbox.recreate', { id: chat.sandbox_id })
+  assert.equal(res.ok, true, res.message)
+  assert.match(res.message, /fresh sandbox/)
+  assert.deepEqual(f.did('gshell stop').map((e) => e[2]), [chat.sandbox_id])
+})
