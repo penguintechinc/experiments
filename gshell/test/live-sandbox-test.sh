@@ -326,6 +326,13 @@ one_line() {
   fi
 }
 
+cleanup_live_test_sandboxes() {
+  if [ "$STANDALONE" -eq 0 ] && [ -x "$GSHELL_BIN" ]; then
+    "$GSHELL_BIN" clean >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup_live_test_sandboxes EXIT
+
 # 1. Host prerequisites (gshell doctor).
 if out="$("$GSHELL_BIN" doctor 2>&1)"; then
   if [ "$STANDALONE" -eq 0 ] && [ -x "${INSTALL_DIR}/gshelld" ] && printf '%s\n' "$out" | grep -qF "WARN: running gshelld"; then
