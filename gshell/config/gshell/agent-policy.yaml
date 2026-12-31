@@ -184,6 +184,14 @@ network_policies:
       - path: /usr/bin/python3
       - path: /usr/bin/go
       - path: /usr/local/go/bin/go
+      - path: /usr/local/bin/trivy
+      - path: /usr/local/bin/gitleaks
+      - path: /usr/local/bin/trufflehog
+      - path: /usr/local/bin/cargo-audit
+      - path: /usr/local/cargo/bin/cargo-audit
+      - path: /usr/local/bin/cargo-deny
+      - path: /usr/local/cargo/bin/cargo-deny
+      - path: /usr/local/bin/zizmor
 
   package_registries:
     name: package-registries
@@ -267,6 +275,23 @@ network_policies:
       - path: /usr/local/bin/pip3
       - path: /usr/local/bin/osv-scanner
       - path: /usr/bin/osv-scanner
+      - path: /usr/local/bin/pip-audit
+      - path: /usr/bin/pip-audit
+      - path: /usr/local/bin/cargo-audit
+      - path: /usr/local/cargo/bin/cargo-audit
+      - path: /usr/local/bin/cargo-deny
+      - path: /usr/local/cargo/bin/cargo-deny
+      - path: /usr/bin/ruby
+      - path: /usr/local/bin/ruby
+      - path: /usr/bin/gem
+      - path: /usr/local/bin/gem
+      - path: /usr/bin/bundle
+      - path: /usr/local/bin/bundle
+      - path: /usr/local/bin/bundler
+      - path: /usr/local/bin/rubocop
+      - path: /usr/local/bin/eslint
+      - path: /usr/local/bin/prettier
+      - path: /usr/local/bin/golangci-lint
 
   model_registries:
     name: model-registries
@@ -313,6 +338,89 @@ network_policies:
       - path: /usr/local/bin/node
       - path: /usr/bin/ollama
       - path: /usr/local/bin/ollama
+
+  security_scanners:
+    name: security-scanners
+    endpoints:
+      - host: api.osv.dev
+        port: 443
+        access: read-only
+      - host: semgrep.dev
+        port: 443
+        access: read-only
+      - host: "*.semgrep.dev"
+        port: 443
+        access: read-only
+      - host: mirror.gcr.io
+        port: 443
+        access: read-only
+      - host: toolbox-data.anchore.com
+        port: 443
+        access: read-only
+      - host: rustsec.org
+        port: 443
+        access: read-only
+      - host: vuln.go.dev
+        port: 443
+        access: read-only
+    binaries:
+      - path: /usr/bin/shellcheck
+      - path: /usr/local/bin/shellcheck
+      - path: /usr/local/bin/hadolint
+      - path: /usr/bin/hadolint
+      - path: /usr/local/bin/trivy
+      - path: /usr/bin/trivy
+      - path: /usr/local/bin/gitleaks
+      - path: /usr/bin/gitleaks
+      - path: /usr/local/bin/trufflehog
+      - path: /usr/bin/trufflehog
+      - path: /usr/local/bin/osv-scanner
+      - path: /usr/bin/osv-scanner
+      - path: /usr/local/bin/semgrep
+      - path: /usr/bin/semgrep
+      - path: /usr/local/bin/bandit
+      - path: /usr/bin/bandit
+      - path: /usr/local/bin/pip-audit
+      - path: /usr/bin/pip-audit
+      - path: /usr/local/bin/checkov
+      - path: /usr/bin/checkov
+      - path: /usr/local/bin/ruff
+      - path: /usr/bin/ruff
+      - path: /usr/local/bin/grype
+      - path: /usr/bin/grype
+      - path: /usr/local/bin/syft
+      - path: /usr/bin/syft
+      - path: /usr/local/bin/govulncheck
+      - path: /usr/local/bin/gosec
+      - path: /usr/local/bin/cargo-audit
+      - path: /usr/local/cargo/bin/cargo-audit
+      - path: /usr/local/bin/cargo-deny
+      - path: /usr/local/cargo/bin/cargo-deny
+      - path: /usr/local/bin/zizmor
+      - path: /usr/bin/zizmor
+      - path: /usr/local/bin/kube-score
+      - path: /usr/local/bin/kubesec
+      - path: /usr/local/bin/kubescape
+      - path: /usr/bin/ruby
+      - path: /usr/local/bin/ruby
+      - path: /usr/local/bin/rubocop
+      - path: /usr/bin/rubocop
+      - path: /usr/local/bin/eslint
+      - path: /usr/local/bin/prettier
+      - path: /usr/local/bin/golangci-lint
+      - path: /usr/local/bin/staticcheck
+      - path: /usr/local/bin/mypy
+      - path: /usr/bin/mypy
+      - path: /usr/bin/yamllint
+      - path: /usr/local/bin/yamllint
+      - path: /usr/local/bin/actionlint
+      - path: /usr/local/bin/tflint
+      - path: /usr/bin/shfmt
+      - path: /usr/local/bin/shfmt
+      - path: /usr/local/bin/clippy-driver
+      - path: /usr/local/bin/cargo-clippy
+      - path: /usr/bin/python3
+      - path: /usr/bin/curl
 
   cdn_releases:
     name: cdn-releases
