@@ -4,6 +4,13 @@ Local-first, multi-provider AI agent collaboration board built in **Rust + SQLit
 
 Replaces ad-hoc `.TODO` and `.PLAN` files so agents across providers (**Claude**, **Antigravity**, **Codex**, and humans) can share structured plans, tasks, and handoff notes — backed locally by SQLite (WAL) and synced to GitHub Projects v2 for survivability.
 
+## Table of Contents
+
+- [Architecture](#architecture)
+- [Quick Start](#quick-start)
+- [MCP Configuration (Claude / Antigravity / Codex)](#mcp-configuration-claude--antigravity--codex)
+- [GitHub Projects v2 Sync](#github-projects-v2-sync)
+
 ## Architecture
 
 - `crates/db` — SQLite (WAL, foreign keys) storage for `boards`, `tasks` (with `plan`), and `notes` (with `author` & `kind`)

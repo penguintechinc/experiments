@@ -5,6 +5,14 @@ description: Use the host-side Safe Read-Only Web Fetch MCP server (`safe_fetch`
 
 # Safe Read-Only Web Fetch (`penguintech-safe-fetch` MCP)
 
+## Table of Contents
+
+- [When to Use](#when-to-use)
+- [Enforced Limitations & Safety Barriers](#enforced-limitations--safety-barriers)
+- [Environment Variables (`GSHELL_*` Preferred, `OPENSHELL_*` Fallback)](#environment-variables-gshell_-preferred-openshell_-fallback)
+- [Rendering with Firecrawl (`render: true`)](#rendering-with-firecrawl-render-true)
+- [Host Installation](#host-installation)
+
 ## When to Use
 
 - Use `safe_fetch` whenever you need to read documentation, release notes, or web pages on external domains outside the gVisor sandbox's pre-approved `network_policies` (`*.penguintech.cloud`, `*.penguintech.io`, `github.com`, package registries, model providers).

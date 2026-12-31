@@ -2,6 +2,24 @@
 
 All projects integrate with the centralized PenguinTech License Server at `https://license.penguintech.io` for feature gating and enterprise functionality.
 
+## Table of Contents
+
+- [Universal JSON Response Format](#universal-json-response-format)
+- [Authentication](#authentication)
+- [License Key Format](#license-key-format)
+- [Core API Endpoints](#core-api-endpoints)
+  - [1. Universal License Validation](#1-universal-license-validation)
+  - [2. Feature Checking](#2-feature-checking)
+  - [3. Keepalive/Usage Reporting](#3-keepaliveusage-reporting)
+- [Client Library Integration](#client-library-integration)
+  - [Python Client Example](#python-client-example)
+  - [Go Client Example](#go-client-example)
+- [Environment Variables](#environment-variables)
+- [Feature Gating Examples](#feature-gating-examples)
+  - [Python](#python)
+  - [Go](#go)
+- [Support](#support)
+
 ## Universal JSON Response Format
 
 All API responses follow this standardized structure based on the `.JSONDESIGN` specification:

@@ -1,5 +1,23 @@
 # Python Language Standards
 
+## Table of Contents
+
+- [⚠️ CRITICAL RULES](#-critical-rules)
+- [Python Version](#python-version)
+- [Database Standards](#database-standards)
+  - [Dual-Library Architecture (MANDATORY)](#dual-library-architecture-mandatory)
+  - [Supported Databases](#supported-databases)
+  - [Database Connection Pattern](#database-connection-pattern)
+  - [Thread-Safe Database Access](#thread-safe-database-access)
+- [Performance Standards](#performance-standards)
+  - [Dataclasses with Slots (MANDATORY)](#dataclasses-with-slots-mandatory)
+  - [Type Hints (MANDATORY)](#type-hints-mandatory)
+  - [Concurrency Selection](#concurrency-selection)
+- [Linting & Code Quality (MANDATORY)](#linting--code-quality-mandatory)
+- [PEP Compliance](#pep-compliance)
+- [Flask Integration](#flask-integration)
+- [Common Pitfalls](#common-pitfalls)
+
 ## ⚠️ CRITICAL RULES
 
 **MANDATORY REQUIREMENTS - Non-negotiable:**

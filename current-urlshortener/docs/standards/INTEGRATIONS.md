@@ -4,6 +4,41 @@ Part of [Development Standards](../STANDARDS.md)
 
 ---
 
+## Table of Contents
+
+- [Overview](#overview)
+- [🚦 MarchProxy (Load Balancer & API Gateway)](#-marchproxy-load-balancer--api-gateway)
+  - [How It Works](#how-it-works)
+  - [Service Configuration](#service-configuration)
+  - [Route Configuration](#route-configuration)
+  - [Python Config Generator](#python-config-generator)
+  - [Import Script](#import-script)
+  - [MarchProxy API Reference](#marchproxy-api-reference)
+- [🤖 WaddleAI Integration](#-waddleai-integration)
+  - [When to Use WaddleAI](#when-to-use-waddleai)
+  - [Architecture Pattern](#architecture-pattern)
+  - [Setup Steps](#setup-steps)
+  - [AI Features License Gating](#ai-features-license-gating)
+  - [Environment Variables](#environment-variables)
+  - [Important Notes](#important-notes)
+- [🔑 License Server Integration](#-license-server-integration)
+  - [Why License Server?](#why-license-server)
+  - [Environment Setup](#environment-setup)
+  - [Validation Flow](#validation-flow)
+  - [Feature Gating](#feature-gating)
+  - [Tiers and Features](#tiers-and-features)
+  - [Keepalive Check-in](#keepalive-check-in)
+- [🔧 Configuration Management](#-configuration-management)
+  - [Setup Process](#setup-process)
+  - [Database Schema](#database-schema)
+  - [PyDAL Table Definition](#pydal-table-definition)
+  - [Bootstrap Function](#bootstrap-function)
+  - [Admin API Endpoints](#admin-api-endpoints)
+  - [Settings Page (React)](#settings-page-react)
+  - [Security Best Practices](#security-best-practices)
+  - [Configuration Categories](#configuration-categories)
+- [Key Principles](#key-principles)
+
 ## Overview
 
 This guide covers integrating your application with external services and platforms. We support three major integrations to power your apps:

@@ -6,6 +6,31 @@ Welcome! Building beautiful, accessible UIs doesn't have to be complicated. This
 
 ---
 
+## Table of Contents
+
+- [🤔 Our Design Philosophy](#-our-design-philosophy)
+- [🎭 Color Palette (Dark Theme)](#-color-palette-dark-theme)
+  - [CSS Variables (Copy This!)](#css-variables-copy-this)
+  - [Color Usage Quick Guide](#color-usage-quick-guide)
+- [🧭 Layout Patterns](#-layout-patterns)
+  - [Left Sidebar (Elder Style)](#left-sidebar-elder-style)
+  - [Tab Navigation (WaddlePerf Style)](#tab-navigation-waddleperf-style)
+- [🧱 Component Library](#-component-library)
+  - [Card Component](#card-component)
+  - [Button Component](#button-component)
+- [📱 Responsive Design Tips](#-responsive-design-tips)
+- [♿ Making It Work for Everyone](#-making-it-work-for-everyone)
+  - [Keyboard Navigation ⌨️](#keyboard-navigation-)
+  - [Focus States 👁️](#focus-states-)
+  - [Semantic HTML 🏗️](#semantic-html-)
+  - [ARIA Labels 🗣️](#aria-labels-)
+  - [Color Contrast ⚫⚪](#color-contrast-)
+  - [Respect Motion Preferences 🎬](#respect-motion-preferences-)
+- [🚫 Common UI Mistakes (Don't Do These!)](#-common-ui-mistakes-dont-do-these)
+- [📦 Required Dependencies](#-required-dependencies)
+- [🎨 Tailwind CSS v4 Theme Configuration](#-tailwind-css-v4-theme-configuration)
+- [✨ Design Quick Checklist](#-design-quick-checklist)
+
 ## 🤔 Our Design Philosophy
 
 We believe great UI is about respect: respect for user time, respect for eyeballs, and respect for accessibility. Here's what that means in practice:

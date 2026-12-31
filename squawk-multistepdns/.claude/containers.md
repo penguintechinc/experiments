@@ -1,5 +1,18 @@
 # Container Image Standards
 
+## Table of Contents
+
+- [⚠️ CRITICAL RULES](#-critical-rules)
+- [Base Image Selection](#base-image-selection)
+  - [Priority Order (MUST follow)](#priority-order-must-follow)
+- [Standard Images](#standard-images)
+- [Dockerfile Patterns](#dockerfile-patterns)
+  - [Python Service](#python-service)
+  - [Go Service](#go-service)
+  - [Node.js/React Service](#nodejsreact-service)
+- [Why Not Alpine?](#why-not-alpine)
+- [Docker Compose Example](#docker-compose-example)
+
 ## ⚠️ CRITICAL RULES
 
 1. **Debian 12 (bookworm) ONLY** - all container images must use Debian-based images

@@ -4,6 +4,11 @@ Integrates the unified `aia` server and Edge WSS daemon (`aia serve`) into Orca 
 live sidebar WebUI panel, status bar EA/TPM mode indicator, auto-start launcher,
 and Orca lifecycle hook forwarding.
 
+## Table of Contents
+
+- [Features](#features)
+- [Validation](#validation)
+
 ## Features
 
 - **Embedded WebUI panel (`agentic-assistant`):** displays `http://127.0.0.1:3847` with live EA, TPM, and `aia edge` indicators, board-scoped tasks/handoffs/activities (filtered to the active board), and offline startup controls.

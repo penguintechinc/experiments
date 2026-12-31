@@ -2,6 +2,23 @@
 
 This guide covers deploying the project template to Kubernetes using three deployment approaches: Helm charts, raw manifests, and Kustomize overlays.
 
+## Table of Contents
+
+- [Deployment Options](#deployment-options)
+  - [Option 1: Helm Charts (Recommended)](#option-1-helm-charts-recommended)
+  - [Option 2: Raw Manifests](#option-2-raw-manifests)
+  - [Option 3: Kustomize Overlays](#option-3-kustomize-overlays)
+- [Quick Start Commands](#quick-start-commands)
+  - [Using Helm (Fastest)](#using-helm-fastest)
+  - [Using kubectl + Manifests](#using-kubectl--manifests)
+  - [Using Kustomize](#using-kustomize)
+- [Environment Configuration](#environment-configuration)
+  - [For Helm](#for-helm)
+  - [For Kustomize](#for-kustomize)
+- [Common Operations](#common-operations)
+- [Documentation](#documentation)
+- [Support](#support)
+
 ## Deployment Options
 
 ### Option 1: Helm Charts (Recommended)

@@ -24,6 +24,27 @@
 # Current - URL Shortener & Management Platform
 
 A comprehensive URL shortener and management platform with enterprise features including custom aliases, analytics tracking, QR code generation, and role-based access control. Built with a modern three-container microservices architecture for scalability and performance.
+## Table of Contents
+
+- [✨ Why Choose This Template?](#-why-choose-this-template)
+  - [🏭 Enterprise-Ready Architecture](#-enterprise-ready-architecture)
+  - [🔒 Security First](#-security-first)
+  - [🚀 Performance Optimized](#-performance-optimized)
+  - [🏢 PenguinTech License Server Integration](#-penguintech-license-server-integration)
+  - [🔄 Self-Healing & Monitoring](#-self-healing--monitoring)
+  - [🌐 Multi-Environment Support](#-multi-environment-support)
+- [🛠️ Quick Start](#-quick-start)
+- [📚 Key Components](#-key-components)
+  - [Core Technologies](#core-technologies)
+  - [Security Features](#security-features)
+  - [Development Workflow](#development-workflow)
+- [📖 Documentation](#-documentation)
+- [🤝 Contributing](#-contributing)
+  - [Maintainers](#maintainers)
+  - [Community Contributors](#community-contributors)
+- [📞 Support & Resources](#-support--resources)
+- [📄 License](#-license)
+
 ## ✨ Why Choose This Template?
 
 ### 🏭 Enterprise-Ready Architecture

@@ -1,5 +1,13 @@
 # OpenShell Policy Updates
 
+## Table of Contents
+
+- [Changes Made](#changes-made)
+  - [Added Claude AI Domains](#added-claude-ai-domains)
+  - [Files Modified](#files-modified)
+  - [Validation](#validation)
+  - [Related Issue](#related-issue)
+
 ## Changes Made
 
 ### Added Claude AI Domains

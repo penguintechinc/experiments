@@ -1,5 +1,18 @@
 # gshell Integrations, Proxies & Optional Tools
 
+## Table of Contents
+
+- [Declarative Host MCP Gateway (`mcp_servers:`)](#declarative-host-mcp-gateway-mcp_servers)
+  - [MCP Isolation Tiers (`host` vs `os`)](#mcp-isolation-tiers-host-vs-os)
+  - [Google-Hosted Workspace MCP Servers (`google-workspace-mcp`)](#google-hosted-workspace-mcp-servers-google-workspace-mcp)
+- [Host-Side Kubernetes API Proxy (`gshell kube`)](#host-side-kubernetes-api-proxy-gshell-kube)
+- [Cross-Platform Plugin Marketplace (`gshell plugin` & `gshell harness`)](#cross-platform-plugin-marketplace-gshell-plugin--gshell-harness)
+- [Hermes Agent Integration (`make hermes`)](#hermes-agent-integration-make-hermes)
+- [Upgrading & Reloading Live Sandboxes](#upgrading--reloading-live-sandboxes)
+- [Host-Side Orca Bot Bridge (Bot Sessions Only)](#host-side-orca-bot-bridge-bot-sessions-only)
+- [Optional Firecrawl Rendering (Opt-In)](#optional-firecrawl-rendering-opt-in)
+- [Optional Safe Docker (Linux, Local Only, Opt-In)](#optional-safe-docker-linux-local-only-opt-in)
+
 ## Declarative Host MCP Gateway (`mcp_servers:`)
 
 Add remote hosted HTTP, local host HTTP (`allow_private: true`), or local host `stdio` MCP servers in any policy overlay (`~/.config/gshell/agent-policy.local.yaml` or `policy.d/*.yaml` — see `config/gshell/examples/agent-policy.local.yaml.example`):

@@ -1,5 +1,27 @@
 # Flask Backend Service Standards
 
+## Table of Contents
+
+- [⚠️ CRITICAL RULES](#-critical-rules)
+- [Authentication & Authorization](#authentication--authorization)
+  - [Flask-Security-Too Setup](#flask-security-too-setup)
+  - [Role-Based Access Control](#role-based-access-control)
+  - [JWT & OAuth2 Scopes](#jwt--oauth2-scopes)
+- [Database Standards](#database-standards)
+  - [Dual-Library Architecture](#dual-library-architecture)
+  - [Database Support](#database-support)
+  - [Connection Management](#connection-management)
+- [API Design](#api-design)
+  - [REST API Structure](#rest-api-structure)
+  - [Version Management](#version-management)
+  - [Response Format](#response-format)
+- [Password Management](#password-management)
+  - [Features Required](#features-required)
+  - [Configuration](#configuration)
+- [Login Page Standards](#login-page-standards)
+- [Development Best Practices](#development-best-practices)
+- [License Gating](#license-gating)
+
 ## ⚠️ CRITICAL RULES
 
 1. **Flask + Flask-Security-Too**: MANDATORY authentication for ALL Flask applications

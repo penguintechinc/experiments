@@ -3,6 +3,12 @@
 Read-only Orca plugin that reports facts we cannot test from inside the gVisor sandbox.
 It stops, starts, launches, closes and types into nothing, and writes no files.
 
+## Table of Contents
+
+- [Load](#load)
+- [Run](#run)
+- [Unload](#unload)
+
 ## Load
     orca-ide plugin dev load /home/penguin/orca/workspaces/experiments/gvisor-sandbox/gshell/integrations/orca-plugin-probe
 Orca prints an approval command (`--approve <fingerprint>`). Run it yourself.

@@ -1,5 +1,29 @@
 # gshell Architecture, Configuration & CLI Reference
 
+## Table of Contents
+
+- [System Overview](#system-overview)
+- [Workspace Layout](#workspace-layout)
+- [Layered Org & User Customization](#layered-org--user-customization)
+  - [Rust Toolchains (`rustup`, host-proxied mode)](#rust-toolchains-rustup-host-proxied-mode)
+- [Daemon Service Control (Linux `systemd --user`)](#daemon-service-control-linux-systemd---user)
+- [Weekly Binary Packages](#weekly-binary-packages)
+- [CLI Reference](#cli-reference)
+
+## System Overview
+
+```mermaid
+flowchart LR
+  User["CLI / Orca IDE / g{claude,codex,agy,opencode,hermes}"] --> CLI["gshell CLI"]
+  CLI -->|"GSHELL_ENC_V1 (UDS)"| Daemon["gshelld (Host Daemon)"]
+  CLI -->|"Spawns rootless sandbox"| Guest["gVisor Sentry (runsc / sentrydarwin) + gshell-guest"]
+  Guest -->|"Loopback HTTP CONNECT + GSHELL_ENC_V1"| Daemon
+  Guest -->|"McpSafeFetch / McpGateway"| Mcp["safe-fetch / http-bridge (Host)"]
+  Guest -->|"KubeProxy / GitSign / GitCred"| Proxies["Host Kube, GPG/SSH & Git Cred Proxies"]
+  Guest -->|"OrcaBotRpc / OrcaBotMcp (bot only)"| Orca["Host Orca Runtime / CLI"]
+  Daemon -->|"SNI + SSRF + /proc check"| Net["Approved Internet / Local APIs"]
+```
+
 ## Workspace Layout
 
 - **`crates/gshell-core/`** — Shared Rust library (`rustc 1.75` compatible, zero external crypto crates):

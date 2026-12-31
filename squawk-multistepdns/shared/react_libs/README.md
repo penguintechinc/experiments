@@ -2,6 +2,18 @@
 
 Shared React components and utilities for Penguin Tech Inc projects.
 
+## Table of Contents
+
+- [Installation](#installation)
+- [Components](#components)
+  - [FormModalBuilder](#formmodalbuilder)
+  - [SidebarMenu](#sidebarmenu)
+  - [ConsoleVersion](#consoleversion)
+  - [AppConsoleVersion (RECOMMENDED)](#appconsoleversion-recommended)
+- [Development](#development)
+- [License](#license)
+- [Author](#author)
+
 ## Installation
 
 ```bash

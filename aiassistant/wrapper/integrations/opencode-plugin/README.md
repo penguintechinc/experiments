@@ -4,6 +4,12 @@ Native OpenCode plugin connecting directly to `wss://127.0.0.1:3848/v1/ws`
 over authenticated TLS WebSocket (`node:tls` + Bearer JWT) with zero child-process spawns on the hot path,
 falling back to `aia hook opencode <Event>` only when the edge daemon transport is unreachable (never bypassing auth failures).
 
+## Table of Contents
+
+- [Capabilities](#capabilities)
+- [Installation](#installation)
+- [Environment Overrides](#environment-overrides)
+
 ## Capabilities
 
 - **Lifecycle hooks:** `session.created`, `session.idle`, `session.compacted`, `chat.message`

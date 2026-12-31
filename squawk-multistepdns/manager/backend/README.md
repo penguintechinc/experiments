@@ -2,6 +2,37 @@
 
 Flask-based control plane for Squawk DNS with PyDAL database abstraction.
 
+## Table of Contents
+
+- [Features](#features)
+- [Quick Start](#quick-start)
+  - [1. Install Dependencies](#1-install-dependencies)
+  - [2. Configure Environment](#2-configure-environment)
+  - [3. Initialize Database](#3-initialize-database)
+  - [4. Run Development Server](#4-run-development-server)
+  - [5. Run Production Server](#5-run-production-server)
+- [API Endpoints](#api-endpoints)
+  - [Authentication](#authentication)
+  - [User Management (SystemAdmin, UserManager)](#user-management-systemadmin-usermanager)
+  - [Team Management](#team-management)
+  - [DNS Server Management](#dns-server-management)
+  - [DNS Zone Management](#dns-zone-management)
+  - [IOC Feed Management](#ioc-feed-management)
+  - [Token Management](#token-management)
+  - [Analytics](#analytics)
+- [Database Support](#database-support)
+- [Environment Variables](#environment-variables)
+- [Architecture](#architecture)
+  - [Components](#components)
+  - [Security](#security)
+- [Development](#development)
+  - [Run Tests](#run-tests)
+  - [Database Migrations](#database-migrations)
+  - [gRPC Proto Compilation](#grpc-proto-compilation)
+- [Docker Deployment](#docker-deployment)
+- [License Server Integration](#license-server-integration)
+- [Support](#support)
+
 ## Features
 
 - **Authentication**: JWT-based authentication with bcrypt password hashing

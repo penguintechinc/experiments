@@ -1,5 +1,25 @@
 # gvisor-windows-sandbox (`gwshell`) Architecture & Reference
 
+## Table of Contents
+
+- [Execution Flow](#execution-flow)
+- [Crate & Script Architecture](#crate--script-architecture)
+- [Multi-Arch Matrix (Windows x86/amd64 & arm64)](#multi-arch-matrix-windows-x86amd64--arm64)
+- [Host Integrations (MCP, Kubernetes, Plugins & Orca Bot Bridge)](#host-integrations-mcp-kubernetes-plugins--orca-bot-bridge)
+- [Setup Details & Offline/Online Behavior](#setup-details--offlineonline-behavior)
+
+## Execution Flow
+
+```mermaid
+flowchart LR
+  Win["Windows 11 App / Orca / g*.cmd"] --> GW["gwshell.exe (winpath + resolver + args)"]
+  GW -->|"Query DPAPI / Credential Manager"| Cred["gwshell-wincred.ps1"]
+  Cred -->|"0600 single-use tmpfs"| Entry["gwshell-wsl-entry.sh (WSL2/WSL3)"]
+  GW -->|"wsl.exe --exec (ConPTY TTY)"| Entry
+  Entry --> GShell["gshell run + gshelld (runsc)"]
+  GShell -->|"PortableBundle / ManagedAgent / WinePe64 / WslNative"| Guest["Sandboxed Guest"]
+```
+
 ## Crate & Script Architecture
 
 - **`crates/gwshell-core`**: Pure-Rust cross-platform library (`std`, `serde`, `serde_json`, `tracing`, `tracing-core`) with zero Unix-only or C dependencies:

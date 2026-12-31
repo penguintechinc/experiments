@@ -6,6 +6,40 @@ Modern TypeScript library providing secure, reusable components for validation, 
 **Node.js**: 18.0.0+
 **Status**: Stable (v1.0.0)
 
+## Table of Contents
+
+- [Installation](#installation)
+- [Features](#features)
+  - [Validation (PyDAL-style)](#validation-pydal-style)
+  - [Security](#security)
+  - [Cryptography](#cryptography)
+  - [HTTP Client](#http-client)
+  - [gRPC Integration](#grpc-integration)
+- [Quick Start Examples](#quick-start-examples)
+  - [Express Application with Validation](#express-application-with-validation)
+  - [Custom Validator](#custom-validator)
+  - [API Request Validation with Multiple Fields](#api-request-validation-with-multiple-fields)
+  - [TypeScript Types](#typescript-types)
+- [Configuration](#configuration)
+  - [Environment Variables](#environment-variables)
+- [Development](#development)
+  - [Setup](#setup)
+  - [Running Tests](#running-tests)
+  - [Code Quality](#code-quality)
+  - [Building](#building)
+- [Performance](#performance)
+  - [Optimization Tips](#optimization-tips)
+- [Common Issues](#common-issues)
+  - [Module not found errors](#module-not-found-errors)
+  - [TypeScript errors](#typescript-errors)
+  - [Crypto import errors](#crypto-import-errors)
+  - [gRPC import errors](#grpc-import-errors)
+- [Browser Compatibility](#browser-compatibility)
+- [ESM/CommonJS Support](#esmcommonjs-support)
+- [License](#license)
+- [Support](#support)
+- [See Also](#see-also)
+
 ## Installation
 
 ```bash

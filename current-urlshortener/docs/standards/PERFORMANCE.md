@@ -2,6 +2,20 @@
 
 Part of [Development Standards](../STANDARDS.md)
 
+## Table of Contents
+
+- [🧘 Don't Optimize Prematurely](#-dont-optimize-prematurely)
+- [🔍 Finding Bottlenecks](#-finding-bottlenecks)
+- [⚡ Python Performance Tips](#-python-performance-tips)
+  - [Dataclasses with Slots - MANDATORY for Memory Efficiency](#dataclasses-with-slots---mandatory-for-memory-efficiency)
+  - [Type Hints - MANDATORY for Code Quality](#type-hints---mandatory-for-code-quality)
+- [🔄 Concurrency: Async vs Threading vs Multiprocessing](#-concurrency-async-vs-threading-vs-multiprocessing)
+- [🗄️ Database Query Optimization](#-database-query-optimization)
+- [💾 Caching Strategies](#-caching-strategies)
+- [🦫 Go Performance for High-Traffic Services](#-go-performance-for-high-traffic-services)
+- [📊 Monitoring in Production](#-monitoring-in-production)
+- [🚀 High-Performance Networking (Case-by-Case)](#-high-performance-networking-case-by-case)
+
 ## 🧘 Don't Optimize Prematurely
 
 Before diving into optimization, remember: **premature optimization is the root of all evil**. Always:

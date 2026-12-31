@@ -19,6 +19,14 @@ Squawk is a DNS-over-HTTPS (DoH) proxy system designed with a microservices arch
 
 ### High-Level Architecture
 
+```mermaid
+flowchart LR
+  Client["DNS Client (UDP/TCP :53 Forwarder)"] -->|"HTTPS DoH + Auth Token"| Server["Squawk DoH Server"]
+  Console["Py4web Web Console"] -->|"Admin / Policy API"| Server
+  Server -->|"Policy & Token Check"| DB["Policy / Cache Store"]
+  Server -->|"Upstream DoH / DNS"| Upstream["Upstream Resolvers"]
+```
+
 ```
 ┌─────────────────────────────────────────────────────────────┐
 │                    Squawk DNS System                         │

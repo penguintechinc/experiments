@@ -5,6 +5,14 @@ description: Use the safe-fetch MCP's local Docker tools (docker_build, docker_r
 
 # Safe Docker (Local, Opt-In)
 
+## Table of Contents
+
+- [When to Use](#when-to-use)
+- [Tools](#tools)
+- [Guarantees](#guarantees)
+- [Limits](#limits)
+- [Setup Status](#setup-status)
+
 ## When to Use
 
 - Build or run a container to develop or test the project in the current session, when the operator has enabled safe docker.

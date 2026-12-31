@@ -2,6 +2,14 @@
 
 Integrates the [Agentic Kanban](../../README.md) board into Orca IDE as a sidebar panel with an optional local server launcher.
 
+## Table of Contents
+
+- [Features](#features)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Usage](#usage)
+- [Validation](#validation)
+
 ## Features
 
 - **Agentic Kanban sidebar panel** — embeds the Agentic Kanban WebUI (`http://127.0.0.1:3847` by default) directly in Orca.

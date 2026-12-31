@@ -1,5 +1,21 @@
 # Testing Standards
 
+## Table of Contents
+
+- [⚠️ CRITICAL RULES](#-critical-rules)
+- [Beta Testing Infrastructure](#beta-testing-infrastructure)
+  - [Docker Registry](#docker-registry)
+  - [Beta Domains](#beta-domains)
+  - [Beta Smoke Tests (Bypassing Cloudflare)](#beta-smoke-tests-bypassing-cloudflare)
+- [Test Types](#test-types)
+- [Mock Data](#mock-data)
+- [Running Tests](#running-tests)
+- [Kubernetes Testing](#kubernetes-testing)
+  - [Kubectl Context Naming](#kubectl-context-naming)
+  - [Alpha Testing (Local K8s)](#alpha-testing-local-k8s)
+  - [Beta Cluster Deployment](#beta-cluster-deployment)
+  - [Validate & Verify](#validate--verify)
+
 ## ⚠️ CRITICAL RULES
 
 1. **Run smoke tests before commit** - build, run, API health, page loads

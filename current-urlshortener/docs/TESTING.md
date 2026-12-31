@@ -1,5 +1,31 @@
 # Testing Guide
 
+## Table of Contents
+
+- [Overview](#overview)
+- [Test Structure](#test-structure)
+- [Running Tests](#running-tests)
+  - [Quick Test Run](#quick-test-run)
+  - [With pytest (if available)](#with-pytest-if-available)
+- [Test Categories](#test-categories)
+  - [1. Security Tests (`test_security_isolated.py`)](#1-security-tests-test_security_isolatedpy)
+  - [2. Utility Tests (`test_utils.py`)](#2-utility-tests-test_utilspy)
+  - [3. Integration Tests (`test_integration.py`)](#3-integration-tests-test_integrationpy)
+  - [4. Startup Tests (`test_startup.py`)](#4-startup-tests-test_startuppy)
+- [Test Results](#test-results)
+  - [Test Breakdown:](#test-breakdown)
+- [Continuous Integration](#continuous-integration)
+  - [GitHub Actions Integration](#github-actions-integration)
+  - [Local Pre-commit Testing](#local-pre-commit-testing)
+- [Adding New Tests](#adding-new-tests)
+  - [Test File Structure](#test-file-structure)
+  - [Best Practices](#best-practices)
+  - [Test Categories to Add](#test-categories-to-add)
+- [Performance Testing](#performance-testing)
+- [Troubleshooting Tests](#troubleshooting-tests)
+  - [Common Issues](#common-issues)
+  - [Debugging Failed Tests](#debugging-failed-tests)
+
 ## Overview
 
 The ShortURL application includes a comprehensive test suite to ensure code quality and functionality.

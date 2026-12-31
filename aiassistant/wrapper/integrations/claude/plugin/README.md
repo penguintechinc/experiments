@@ -2,6 +2,11 @@
 
 Cross-harness Executive Assistant (EA), Technical Program Manager / Kanban (TPM), and hybrid Dev code-graph plugin for Claude Code, Codex, Antigravity, OpenCode, and Orca. Replaces `agentic-kanban`.
 
+## Table of Contents
+
+- [What It Provides](#what-it-provides)
+- [Setup](#setup)
+
 ## What It Provides
 - **Code-Mode MCP (`aia mcp`)**: Exposes `aa_discover` and `aa_exec` (~977 bytes) with up to 16 batched actions per call.
 - **Lifecycle Hooks**: Automatic context recall, Auto-Kanban tracking, cross-pane collision warnings, and incremental DEV code-graph updates.

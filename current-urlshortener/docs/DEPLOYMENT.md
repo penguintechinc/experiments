@@ -1,5 +1,31 @@
 # Deployment Guide
 
+## Table of Contents
+
+- [Quick Start Deployment](#quick-start-deployment)
+- [Production Deployment](#production-deployment)
+  - [Prerequisites](#prerequisites)
+  - [Step-by-step Production Setup](#step-by-step-production-setup)
+- [Database Options](#database-options)
+  - [SQLite (Default)](#sqlite-default)
+  - [PostgreSQL (Recommended for Production)](#postgresql-recommended-for-production)
+  - [MySQL](#mysql)
+- [Scaling and Performance](#scaling-and-performance)
+  - [Horizontal Scaling](#horizontal-scaling)
+  - [Performance Tuning](#performance-tuning)
+- [Monitoring](#monitoring)
+  - [Health Checks](#health-checks)
+  - [Log Management](#log-management)
+  - [Backup Strategy](#backup-strategy)
+- [Troubleshooting](#troubleshooting)
+  - [Common Issues](#common-issues)
+  - [Log Analysis](#log-analysis)
+- [Security Checklist](#security-checklist)
+- [Maintenance](#maintenance)
+  - [Updates](#updates)
+  - [Certificate Renewal](#certificate-renewal)
+  - [Database Maintenance](#database-maintenance)
+
 ## Quick Start Deployment
 
 1. **Clone the repository**:

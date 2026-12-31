@@ -2,6 +2,17 @@
 
 This directory contains focused standards files for Claude Code to reference when working on specific parts of the codebase.
 
+## Table of Contents
+
+- [🚫 DO NOT MODIFY EXISTING FILES](#-do-not-modify-existing-files)
+- [⚠️ CRITICAL RULES](#-critical-rules)
+- [File Index](#file-index)
+  - [Language Standards](#language-standards)
+  - [Service Standards](#service-standards)
+  - [Domain Standards](#domain-standards)
+- [Usage](#usage)
+- [File Size Limit](#file-size-limit)
+
 ## 🚫 DO NOT MODIFY EXISTING FILES
 
 **These are centralized template standards that will be overwritten when updated.**

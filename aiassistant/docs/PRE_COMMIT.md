@@ -6,6 +6,11 @@ Run the full pre-commit gate before requesting commit review:
 make pre-commit
 ```
 
+## Table of Contents
+
+- [Execution Order (Fails on First Error)](#execution-order-fails-on-first-error)
+- [Manual Verification Before Commit](#manual-verification-before-commit)
+
 ## Execution Order (Fails on First Error)
 
 1. **`make lint`**

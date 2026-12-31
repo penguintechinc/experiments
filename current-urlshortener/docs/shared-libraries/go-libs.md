@@ -6,6 +6,36 @@ High-performance Go library providing secure, reusable components for validation
 **Go**: 1.23+
 **Status**: Stable (v1.0.0)
 
+## Table of Contents
+
+- [Installation](#installation)
+- [Features](#features)
+  - [Validation (PyDAL-style)](#validation-pydal-style)
+  - [Security](#security)
+  - [Cryptography](#cryptography)
+  - [HTTP Client](#http-client)
+  - [gRPC Integration](#grpc-integration)
+- [Quick Start Examples](#quick-start-examples)
+  - [Gin Application with Validation](#gin-application-with-validation)
+  - [Custom Validator](#custom-validator)
+  - [API Request Validation](#api-request-validation)
+- [Configuration](#configuration)
+  - [Environment Variables](#environment-variables)
+- [Development](#development)
+  - [Setup](#setup)
+  - [Running Tests](#running-tests)
+  - [Code Quality](#code-quality)
+  - [Build](#build)
+- [Performance](#performance)
+  - [Optimization Tips](#optimization-tips)
+- [Common Issues](#common-issues)
+  - [Import errors with go.mod](#import-errors-with-gomod)
+  - [golangci-lint errors](#golangci-lint-errors)
+  - [TLS certificate errors with gRPC](#tls-certificate-errors-with-grpc)
+- [License](#license)
+- [Support](#support)
+- [See Also](#see-also)
+
 ## Installation
 
 ```bash

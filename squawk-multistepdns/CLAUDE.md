@@ -1,5 +1,46 @@
 # Project Template - Claude Code Context
 
+## Table of Contents
+
+- [🚫 DO NOT MODIFY THIS FILE OR `.claude/` STANDARDS](#-do-not-modify-this-file-or-claude-standards)
+- [⚠️ CRITICAL RULES - READ FIRST](#-critical-rules---read-first)
+- [Project Overview](#project-overview)
+- [Technology Stack](#technology-stack)
+  - [Languages & Frameworks](#languages--frameworks)
+  - [Infrastructure & DevOps](#infrastructure--devops)
+  - [Databases & Storage](#databases--storage)
+  - [Security & Authentication](#security--authentication)
+- [PenguinTech License Server Integration](#penguintech-license-server-integration)
+- [WaddleAI Integration (Optional)](#waddleai-integration-optional)
+- [Project Structure](#project-structure)
+  - [Three-Container Architecture](#three-container-architecture)
+- [Version Management System](#version-management-system)
+- [Development Workflow](#development-workflow)
+  - [Quick Start](#quick-start)
+  - [Essential Documentation (Complete for Your Project)](#essential-documentation-complete-for-your-project)
+  - [Essential Commands](#essential-commands)
+- [Critical Development Rules](#critical-development-rules)
+  - [Development Philosophy: Safe, Stable, and Feature-Complete](#development-philosophy-safe-stable-and-feature-complete)
+  - [Git Workflow](#git-workflow)
+  - [Local State Management (Crash Recovery)](#local-state-management-crash-recovery)
+  - [Dependency Security Requirements](#dependency-security-requirements)
+  - [Linting & Code Quality Requirements](#linting--code-quality-requirements)
+  - [Build & Deployment Requirements](#build--deployment-requirements)
+  - [Documentation Standards](#documentation-standards)
+  - [File Size Limits](#file-size-limits)
+  - [Task Agent Usage Guidelines](#task-agent-usage-guidelines)
+- [Development Standards](#development-standards)
+  - [Quick Reference](#quick-reference)
+- [Application Architecture](#application-architecture)
+- [Common Integration Patterns](#common-integration-patterns)
+- [Website Integration Requirements](#website-integration-requirements)
+- [Troubleshooting & Support](#troubleshooting--support)
+- [CI/CD & Workflows](#cicd--workflows)
+  - [Pre-Commit Checklist](#pre-commit-checklist)
+  - [Applying Code Changes](#applying-code-changes)
+- [Template Customization](#template-customization)
+- [License & Legal](#license--legal)
+
 ## 🚫 DO NOT MODIFY THIS FILE OR `.claude/` STANDARDS
 
 **These are centralized template files that will be overwritten when standards are updated.**

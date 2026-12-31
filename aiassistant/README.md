@@ -4,6 +4,14 @@ Cross-harness AI **Executive Assistant (EA)**, **Technical Program Manager / Kan
 
 ![Agentic Assistant Orca Kanban Plugin Sidebar](docs/screenshots/orca-kanban-sidebar.png)
 
+## Table of Contents
+
+- [Key Capabilities](#key-capabilities)
+- [Quick Start](#quick-start)
+- [Architecture](#architecture)
+- [Documentation](#documentation)
+- [License](#license)
+
 ## Key Capabilities
 
 - **Three Independently Toggleable Modes (`[modes]`)**:

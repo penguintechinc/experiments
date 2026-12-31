@@ -4,6 +4,33 @@ Part of [Development Standards](../STANDARDS.md)
 
 Think of APIs like postal services: REST is standard mail (reliable, understood everywhere), gRPC is like express shipping (faster, direct service-to-service), and HTTP/3 is like teleportation for the impatient.
 
+## Table of Contents
+
+- [🎯 API Design Principles](#-api-design-principles)
+- [🔌 REST vs gRPC: Which One to Use?](#-rest-vs-grpc-which-one-to-use)
+  - [🌐 REST (External Communication)](#-rest-external-communication)
+  - [⚡ gRPC (Internal Communication)](#-grpc-internal-communication)
+- [📝 Creating Your First Endpoint](#-creating-your-first-endpoint)
+  - [Step 1: Plan Your Resource](#step-1-plan-your-resource)
+  - [Step 2: Write the Flask Route](#step-2-write-the-flask-route)
+  - [Step 3: Test It](#step-3-test-it)
+- [📍 Versioning: Why `/api/v1/` AND `/api/v2/` Exist](#-versioning-why-apiv1-and-apiv2-exist)
+  - [Version Numbers in URLs](#version-numbers-in-urls)
+  - [Version Lifecycle (N-2 Model)](#version-lifecycle-n-2-model)
+- [📊 Request/Response Examples](#-requestresponse-examples)
+  - [GET Users List](#get-users-list)
+  - [CREATE New User](#create-new-user)
+  - [UPDATE User](#update-user)
+- [❌ Error Handling Done Right](#-error-handling-done-right)
+  - [Common HTTP Status Codes](#common-http-status-codes)
+- [💡 Tips for Good API Design](#-tips-for-good-api-design)
+- [🧪 Testing Your APIs](#-testing-your-apis)
+  - [Unit Test Example](#unit-test-example)
+  - [Integration Test Example](#integration-test-example)
+- [🔧 Configuration](#-configuration)
+- [📚 Quick Reference](#-quick-reference)
+- [🎓 Learning Resources](#-learning-resources)
+
 ## 🎯 API Design Principles
 
 **Keep it Simple. Keep it Flexible. Keep it Versioned.**

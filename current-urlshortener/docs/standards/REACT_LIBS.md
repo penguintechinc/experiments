@@ -4,6 +4,43 @@ Part of [Development Standards](../STANDARDS.md)
 
 The `@penguintechinc/react-libs` package provides shared React components that **MUST** be used across all Penguin Tech applications. This ensures consistency, reduces code duplication, and centralizes security-critical functionality.
 
+## Table of Contents
+
+- [Installation](#installation)
+- [Required Components](#required-components)
+- [LoginPageBuilder](#loginpagebuilder)
+  - [Features](#features)
+  - [Basic Usage](#basic-usage)
+  - [Props Reference](#props-reference)
+  - [CAPTCHA Configuration](#captcha-configuration)
+  - [MFA Configuration](#mfa-configuration)
+  - [Social Login Providers](#social-login-providers)
+  - [GDPR Cookie Consent](#gdpr-cookie-consent)
+  - [Custom Theming](#custom-theming)
+  - [UI Options](#ui-options)
+  - [Error Handling](#error-handling)
+  - [Logging](#logging)
+- [FormModalBuilder](#formmodalbuilder)
+  - [Basic Usage](#basic-usage-1)
+  - [Field Types](#field-types)
+  - [Field Configuration](#field-configuration)
+  - [Tabs](#tabs)
+  - [Conditional Fields](#conditional-fields)
+- [SidebarMenu](#sidebarmenu)
+  - [Basic Usage](#basic-usage-2)
+  - [Props Reference](#props-reference-1)
+- [AppConsoleVersion](#appconsoleversion)
+  - [Usage](#usage)
+  - [Vite Configuration](#vite-configuration)
+  - [Console Output](#console-output)
+- [Utility Exports](#utility-exports)
+  - [OAuth2/OIDC Utilities](#oauth2oidc-utilities)
+  - [SAML Utilities](#saml-utilities)
+  - [Hooks](#hooks)
+  - [Theme](#theme)
+- [Do NOT Implement Custom Versions](#do-not-implement-custom-versions)
+- [Examples](#examples)
+
 ## Installation
 
 ```bash

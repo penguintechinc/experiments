@@ -1,5 +1,20 @@
 # Squawk DNS v2.1.0 Testing Strategy
 
+## Table of Contents
+
+- [Overview](#overview)
+- [What Changed](#what-changed)
+  - [❌ Removed (Moved to `tests_full_future/`)](#-removed-moved-to-tests_full_future)
+  - [✅ Kept (Now in `tests/`)](#-kept-now-in-tests)
+- [Test Results](#test-results)
+- [Benefits](#benefits)
+- [Test Categories](#test-categories)
+  - [Core DNS (7 tests)](#core-dns-7-tests)
+  - [Authentication (4 tests)](#authentication-4-tests)
+  - [Health & Integration (7 tests)](#health--integration-7-tests)
+- [Future Testing](#future-testing)
+- [Philosophy](#philosophy)
+
 ## Overview
 
 The test suite has been **streamlined** to focus on **working functionality only**, moving from 165 failing tests to **18 passing tests** with 100% success rate.

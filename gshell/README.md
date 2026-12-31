@@ -2,6 +2,13 @@
 
 **gshell** is a VM-less, userspace-kernel sandbox for AI coding agents (**Claude Code**, **Codex**, **Antigravity / `agy`**, **OpenCode**, and **Hermes**) using `runsc` (`systrap` + Gofer) on Linux and `sentrydarwin` (`hvf` + Seatbelt) on Apple Silicon macOS, paired with an HMAC/TLS-SNI/SSRF egress proxy (`gshelld`) and host-side MCP/kube/git proxies.
 
+## Table of Contents
+
+- [Why `gshell` (ROI at a Glance)](#why-gshell-roi-at-a-glance)
+- [Quick Start](#quick-start)
+- [Key Highlights](#key-highlights)
+- [Documentation](#documentation)
+
 ## Why `gshell` (ROI at a Glance)
 
 | Dimension | `bwrap` / Namespace-Only | Full microVM (`openshell-driver-vm`) | **`gshell` (`gVisor` + `gshelld`)** |

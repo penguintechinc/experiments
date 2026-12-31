@@ -2,6 +2,13 @@
 
 This document supplements [CLAUDE.md](../CLAUDE.md) and `~/.claude/rules/*.md`. Global org rules take precedence on any conflict.
 
+## Table of Contents
+
+- [Transport & Endpoint Override](#transport--endpoint-override)
+- [Rust Stack & Safety Rules](#rust-stack--safety-rules)
+- [Database, Tenancy & PII Rules](#database-tenancy--pii-rules)
+- [Containers, Scheduling & Licensing](#containers-scheduling--licensing)
+
 ## Transport & Endpoint Override
 
 - **gRPC Primary:** `aia serve` (`server/` daemon module in unified `aia` binary) exposes Tonic gRPC (`proto/` `agentic_assistant.v1`) on `:50055`, Unix Domain Socket, and `AF_VSOCK`, plus native `grpc.health.v1`, alongside the embedded authenticated WSS edge listener (`wss://127.0.0.1:3848/v1/ws`, disable via `--no-edge` / `AA_SERVER_NO_EDGE=1`).

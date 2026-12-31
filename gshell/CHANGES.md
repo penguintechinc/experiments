@@ -1,5 +1,15 @@
 # gshell (gVisor Agent Sandbox) — Changelog
 
+## Table of Contents
+
+- [Unreleased — Host-Side Git Credential Proxy, Worktree Parent Mount & Orca Bot Bridge](#unreleased--host-side-git-credential-proxy-worktree-parent-mount--orca-bot-bridge)
+- [Unreleased — Kube Proxy, Google Workspace MCP, Persistent Hermes & Plugin Marketplace](#unreleased--kube-proxy-google-workspace-mcp-persistent-hermes--plugin-marketplace)
+- [Unreleased — Rustup Host-Proxied Mode](#unreleased--rustup-host-proxied-mode)
+- [Unreleased — Orca Plugin Install and Service Targets](#unreleased--orca-plugin-install-and-service-targets)
+- [Unreleased — Optional Safe Docker (Linux, Local Only)](#unreleased--optional-safe-docker-linux-local-only)
+- [Unreleased — Optional Firecrawl Rendering](#unreleased--optional-firecrawl-rendering)
+- [v0.1.0 — Initial gVisor Sandbox & Safe-Fetch MCP Implementation](#v010--initial-gvisor-sandbox--safe-fetch-mcp-implementation)
+
 ## Unreleased — Host-Side Git Credential Proxy, Worktree Parent Mount & Orca Bot Bridge
 
 - **Host-side HTTPS git credential proxy (`ChannelPurpose::GitCred`, `0x09`)**: wires `/run/gshell/gshell-git-cred` into the sandbox `.gitconfig` so `git fetch`/`pull`/`push` fetch fresh host credentials on demand (surviving mid-session token refreshes across `GSHELL_GITHUB_MCP_TOKEN`, host keychain, `oauth-tokens/github.json`, `gh auth token`, `GITHUB_TOKEN`/`GH_TOKEN`, and `GIT_CREDENTIAL_*`). Restricts requests to HTTPS `action: "get"` for `git_credentials.allow_hosts` (defaults to `github.com` and `gist.github.com`), rejects bare `"*"` / `allow_host_git_credential_fill: true` in plugins, stops forwarding static `GH_TOKEN` in wrappers by default (`GSHELL_FORWARD_GH_TOKEN=1` to opt in), and adds kill-switch `gshell.disable-git-cred`.

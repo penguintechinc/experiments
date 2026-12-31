@@ -2,6 +2,32 @@
 
 React TypeScript frontend for Squawk DNS Manager control plane.
 
+## Table of Contents
+
+- [Features](#features)
+- [Tech Stack](#tech-stack)
+- [Color Scheme](#color-scheme)
+- [Development](#development)
+  - [Prerequisites](#prerequisites)
+  - [Setup](#setup)
+  - [Environment Variables](#environment-variables)
+- [Build](#build)
+- [Docker](#docker)
+  - [Build Image](#build-image)
+  - [Run Container](#run-container)
+  - [Docker Compose](#docker-compose)
+- [Project Structure](#project-structure)
+- [Features](#features-1)
+  - [Dashboard](#dashboard)
+  - [User Management](#user-management)
+  - [Team Management](#team-management)
+  - [DNS Server Fleet](#dns-server-fleet)
+  - [DNS Zone Management](#dns-zone-management)
+  - [Analytics](#analytics)
+- [Authentication](#authentication)
+- [Permissions](#permissions)
+- [License](#license)
+
 ## Features
 
 - **Material-UI Design System** - Navy blue, dark grey, and gold color scheme

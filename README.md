@@ -2,6 +2,12 @@
 
 Self-contained prototypes and sandboxes from Penguin Tech Inc. Active projects live at the top; completed or superseded experiments are archived below.
 
+## Table of Contents
+
+- [Currently Maintained](#currently-maintained)
+- [Archived / No Longer Maintained](#archived--no-longer-maintained)
+- [License](#license)
+
 ## Currently Maintained
 
 | Experiment | What It Solves | Docs |

@@ -1,5 +1,47 @@
 # DNS Client gRPC Implementation - Deliverables Checklist
 
+## Table of Contents
+
+- [Project: Update Python and Go DNS Clients for gRPC Support](#project-update-python-and-go-dns-clients-for-grpc-support)
+- [Core Implementation Files](#core-implementation-files)
+  - [Python Client gRPC Support](#python-client-grpc-support)
+  - [Go Client gRPC Support](#go-client-grpc-support)
+- [Documentation Files](#documentation-files)
+- [Feature Implementation Status](#feature-implementation-status)
+  - [Core Features](#core-features)
+  - [Python-Specific Features](#python-specific-features)
+  - [Go-Specific Features](#go-specific-features)
+- [Command-Line Interface Support](#command-line-interface-support)
+  - [Python Client](#python-client)
+  - [Go Client](#go-client)
+- [Protocol Definitions](#protocol-definitions)
+  - [Implemented Proto Service](#implemented-proto-service)
+- [Testing & Validation](#testing--validation)
+  - [Code Quality](#code-quality)
+  - [Backward Compatibility](#backward-compatibility)
+  - [Example Validation](#example-validation)
+- [Dependencies](#dependencies)
+  - [Python Dependencies](#python-dependencies)
+  - [Go Dependencies](#go-dependencies)
+- [Documentation Completeness](#documentation-completeness)
+  - [User Documentation](#user-documentation)
+  - [Developer Documentation](#developer-documentation)
+  - [Example Programs](#example-programs)
+- [Performance Metrics](#performance-metrics)
+  - [Code Size](#code-size)
+  - [Documentation Size](#documentation-size)
+  - [Example Code Size](#example-code-size)
+- [Files Checklist Summary](#files-checklist-summary)
+- [Sign-Off](#sign-off)
+  - [Implementation Review](#implementation-review)
+  - [Production Readiness](#production-readiness)
+  - [Delivery Status](#delivery-status)
+- [Verification Instructions](#verification-instructions)
+  - [Quick Verification](#quick-verification)
+  - [Code Verification](#code-verification)
+- [Next Steps](#next-steps)
+- [Contact & Support](#contact--support)
+
 ## Project: Update Python and Go DNS Clients for gRPC Support
 **Status**: COMPLETE
 **Date**: December 8, 2025

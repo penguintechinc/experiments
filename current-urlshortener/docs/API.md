@@ -1,5 +1,44 @@
 # API Documentation
 
+## Table of Contents
+
+- [Authentication](#authentication)
+  - [Login](#login)
+  - [Logout](#logout)
+- [URL Management](#url-management)
+  - [List URLs](#list-urls)
+  - [Create Short URL](#create-short-url)
+  - [Update URL](#update-url)
+  - [Delete URL](#delete-url)
+  - [Search URLs](#search-urls)
+- [Category Management](#category-management)
+  - [List Categories](#list-categories)
+  - [Create Category](#create-category)
+  - [Update Category](#update-category)
+  - [Delete Category](#delete-category)
+- [Analytics](#analytics)
+  - [URL Analytics](#url-analytics)
+  - [Global Analytics](#global-analytics)
+  - [Top Visitors](#top-visitors)
+- [Certificate Management](#certificate-management)
+  - [Get Certificate Info](#get-certificate-info)
+  - [Request ACME Certificate](#request-acme-certificate)
+  - [Renew Certificate](#renew-certificate)
+- [Settings Management](#settings-management)
+  - [Get Settings](#get-settings)
+  - [Update Settings](#update-settings)
+- [Monitoring Endpoints](#monitoring-endpoints)
+  - [Health Check](#health-check)
+  - [Prometheus Metrics](#prometheus-metrics)
+- [Role-Based Access](#role-based-access)
+  - [Admin](#admin)
+  - [Contributor](#contributor)
+  - [Viewer](#viewer)
+  - [Reporter](#reporter)
+- [Error Responses](#error-responses)
+- [Rate Limiting](#rate-limiting)
+- [QR Codes](#qr-codes)
+
 ## Authentication
 
 All admin API endpoints require authentication. Use the login endpoint to establish a session.

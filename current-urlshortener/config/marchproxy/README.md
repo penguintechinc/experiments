@@ -2,6 +2,18 @@
 
 This directory contains MarchProxy-compatible configuration files for importing this application's services into MarchProxy API Gateway.
 
+## Table of Contents
+
+- [Files](#files)
+- [Usage](#usage)
+  - [Prerequisites](#prerequisites)
+  - [Import Configuration](#import-configuration)
+  - [Customization](#customization)
+  - [Service Configuration](#service-configuration)
+  - [Mapping Configuration](#mapping-configuration)
+- [Regenerating Configuration](#regenerating-configuration)
+- [MarchProxy Documentation](#marchproxy-documentation)
+
 ## Files
 
 | File | Purpose |

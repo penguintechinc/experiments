@@ -1,5 +1,21 @@
 # Database Standards Quick Reference
 
+## Table of Contents
+
+- [⚠️ CRITICAL RULES](#-critical-rules)
+- [Database Support Matrix](#database-support-matrix)
+- [Dual-Library Architecture (Python)](#dual-library-architecture-python)
+  - [SQLAlchemy + Alembic](#sqlalchemy--alembic)
+  - [PyDAL](#pydal)
+- [Environment Variables](#environment-variables)
+- [PyDAL Connection Pattern](#pydal-connection-pattern)
+- [Thread-Safe Usage Pattern](#thread-safe-usage-pattern)
+- [MariaDB Galera Special Requirements](#mariadb-galera-special-requirements)
+- [Connection Pooling & Retry Logic](#connection-pooling--retry-logic)
+- [Concurrency Selection](#concurrency-selection)
+- [Go Database Requirements](#go-database-requirements)
+- [See Also](#see-also)
+
 ## ⚠️ CRITICAL RULES
 
 1. **PyDAL MANDATORY for ALL runtime operations** - no exceptions

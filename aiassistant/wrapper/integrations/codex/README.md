@@ -9,6 +9,11 @@ If the `aia` binary is not yet installed in `PATH`, each hook command outputs
 `{}` and exits `0` so interactive Codex sessions never crash on startup or tool
 calls.
 
+## Table of Contents
+
+- [Trust State (`[hooks.state]` SHA-256 Entries)](#trust-state-hooksstate-sha-256-entries)
+- [Installation](#installation)
+
 ## Trust State (`[hooks.state]` SHA-256 Entries)
 
 Codex `0.173.0` verifies every command hook in `~/.codex/hooks.json` against

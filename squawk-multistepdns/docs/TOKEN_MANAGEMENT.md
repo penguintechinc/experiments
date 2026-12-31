@@ -1,5 +1,41 @@
 # Token Management System Documentation
 
+## Table of Contents
+
+- [Overview](#overview)
+- [Features](#features)
+- [Getting Started](#getting-started)
+  - [1. Starting the System](#1-starting-the-system)
+  - [2. Accessing the Web Console](#2-accessing-the-web-console)
+  - [3. Creating Your First Token](#3-creating-your-first-token)
+  - [4. Assigning Domain Permissions](#4-assigning-domain-permissions)
+  - [5. Using Tokens with DNS Queries](#5-using-tokens-with-dns-queries)
+- [Permission Model](#permission-model)
+  - [Domain Matching Rules](#domain-matching-rules)
+  - [Token States](#token-states)
+- [Web Console Pages](#web-console-pages)
+  - [Dashboard (`/dns_console`)](#dashboard-dns_console)
+  - [Tokens (`/dns_console/tokens`)](#tokens-dns_consoletokens)
+  - [Domains (`/dns_console/domains`)](#domains-dns_consoledomains)
+  - [Permissions (`/dns_console/permissions`)](#permissions-dns_consolepermissions)
+  - [Logs (`/dns_console/logs`)](#logs-dns_consolelogs)
+- [API Endpoints](#api-endpoints)
+  - [Check Permission](#check-permission)
+  - [List Tokens](#list-tokens)
+  - [Validate Token](#validate-token)
+- [Security Considerations](#security-considerations)
+- [Migration from Legacy System](#migration-from-legacy-system)
+- [Troubleshooting](#troubleshooting)
+  - [Token Not Working](#token-not-working)
+  - [Console Not Loading](#console-not-loading)
+  - [Database Issues](#database-issues)
+- [Example Scenarios](#example-scenarios)
+  - [Scenario 1: Development vs Production Tokens](#scenario-1-development-vs-production-tokens)
+  - [Scenario 2: Per-Customer Access](#scenario-2-per-customer-access)
+  - [Scenario 3: Service-Based Access](#scenario-3-service-based-access)
+- [Best Practices](#best-practices)
+- [Support](#support)
+
 ## Overview
 
 The Squawk DNS Server now includes a comprehensive token management system that allows fine-grained control over which tokens can access which domains. This replaces the single-token authentication system with a more flexible multi-token approach.
