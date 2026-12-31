@@ -13,7 +13,7 @@ use crate::flags::FeatureFlags;
 use crate::layering::{merge_policy_values, merge_tools_values};
 use crate::policy::{
     is_valid_mcp_server_name, validate_mcp_isolation_path, validate_mcp_tool_glob,
-    McpIsolationConfig, McpIsolationMode, PolicyManifest,
+    GitParentRepoMount, McpIsolationConfig, McpIsolationMode, PolicyManifest,
 };
 use crate::tools::ToolsManifest;
 use crate::yaml::{parse_yaml, to_yaml};
@@ -1203,6 +1203,18 @@ fn check_raw_policy_no_downgrade(val: &Value, ctx: &str) -> Result<(), String> {
             return Err(format!(
                 "{ctx}: isolation downgrade forbidden (filesystem_policy.protect_git_hooks: false)"
             ));
+        }
+        if let Some(gpm_val) = fp.get("git_parent_repo_mount") {
+            let gpm_s = gpm_val.as_str().ok_or_else(|| {
+                format!("{ctx}.filesystem_policy.git_parent_repo_mount must be a string")
+            })?;
+            let gpm = GitParentRepoMount::parse(gpm_s)
+                .map_err(|e| format!("{ctx}.filesystem_policy.git_parent_repo_mount: {e}"))?;
+            if gpm == GitParentRepoMount::ReadWrite {
+                return Err(format!(
+                    "{ctx}: isolation downgrade forbidden (filesystem_policy.git_parent_repo_mount: rw)"
+                ));
+            }
         }
     }
     if let Some(ll) = obj.get("landlock").and_then(Value::as_object) {
@@ -2926,6 +2938,8 @@ mcp_servers:
             "gvisor:\n  guest_landlock: false\n",
             "gvisor:\n  allow_userns: false\n",
             "filesystem_policy:\n  protect_git_hooks: false\n",
+            "filesystem_policy:\n  git_parent_repo_mount: rw\n",
+            "filesystem_policy:\n  git_parent_repo_mount: read-write\n",
             "filesystem_policy:\n  remove_deny: [/etc/shadow]\n",
             "landlock:\n  compatibility: disabled\n",
             "mcp_servers:\n  bad:\n    transport: stdio\n    command: /usr/bin/x\n    isolation:\n      mode: gvisor\n",
@@ -2936,6 +2950,16 @@ mcp_servers:
             assert!(
                 validate_plugin_dir(&root).is_err(),
                 "must reject: {bad_policy}"
+            );
+        }
+        for ok_policy in [
+            "filesystem_policy:\n  git_parent_repo_mount: ro\n",
+            "filesystem_policy:\n  git_parent_repo_mount: none\n",
+        ] {
+            fs::write(root.join("policy.yaml"), ok_policy).expect("write ok policy");
+            assert!(
+                validate_plugin_dir(&root).is_ok(),
+                "must allow: {ok_policy}"
             );
         }
         let _ = fs::remove_dir_all(&root);

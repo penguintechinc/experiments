@@ -38,6 +38,8 @@ pub const FLAG_DISABLE_MCP_ISOLATION: &str = "gshell.disable-mcp-isolation";
 pub const FLAG_DISABLE_PERSISTENT_SESSIONS: &str = "gshell.disable-persistent-sessions";
 /// PostHog kill-switch flag key disabling the host-side Kubernetes API proxy.
 pub const FLAG_DISABLE_KUBE_PROXY: &str = "gshell.disable-kube-proxy";
+/// PostHog kill-switch flag key disabling automatic parent git repo mounting for worktrees.
+pub const FLAG_DISABLE_GIT_PARENT_MOUNT: &str = "gshell.disable-git-parent-mount";
 
 /// Cached snapshot of `gshell` opt-out kill-switch feature flags.
 ///
@@ -166,6 +168,11 @@ impl FeatureFlags {
     pub fn kube_proxy_enabled(&self) -> bool {
         !self.is_disabled(FLAG_DISABLE_KUBE_PROXY)
     }
+
+    /// Returns whether automatic parent git repo mounting for worktrees is active.
+    pub fn git_parent_mount_enabled(&self) -> bool {
+        !self.is_disabled(FLAG_DISABLE_GIT_PARENT_MOUNT)
+    }
 }
 
 #[cfg(test)]
@@ -191,6 +198,7 @@ mod tests {
         assert!(flags.mcp_isolation_enabled());
         assert!(flags.persistent_sessions_enabled());
         assert!(flags.kube_proxy_enabled());
+        assert!(flags.git_parent_mount_enabled());
 
         let corrupt = std::env::temp_dir().join("gshell-corrupt-flags.json");
         fs::write(&corrupt, "{bad json").expect("write");
@@ -209,6 +217,7 @@ mod tests {
         assert!(flags2.mcp_isolation_enabled());
         assert!(flags2.persistent_sessions_enabled());
         assert!(flags2.kube_proxy_enabled());
+        assert!(flags2.git_parent_mount_enabled());
     }
 
     #[test]
@@ -350,5 +359,18 @@ mod tests {
         assert!(!flags13.kube_proxy_enabled());
         assert!(flags13.persistent_sessions_enabled());
         assert!(flags13.git_sign_enabled());
+        assert!(flags13.git_parent_mount_enabled());
+
+        let path14 = std::env::temp_dir().join("gshell-git-parent-flags.json");
+        fs::write(
+            &path14,
+            r#"{"flags":{"gshell.disable-git-parent-mount":true}}"#,
+        )
+        .expect("write");
+        let flags14 = FeatureFlags::load_from(&path14);
+        let _ = fs::remove_file(&path14);
+        assert!(!flags14.git_parent_mount_enabled());
+        assert!(flags14.kube_proxy_enabled());
+        assert!(flags14.git_sign_enabled());
     }
 }

@@ -172,6 +172,8 @@ pub struct WslLaunchPlan {
     pub agent: Option<String>,
     /// Optional reusable persistent session key forwarded to `gshell run --persist`.
     pub persist: Option<String>,
+    /// Optional parent git repo mount mode (`rw`, `ro`, or `none`) forwarded to `gshell run --git-parent-repo`.
+    pub git_parent_repo: Option<String>,
     /// Bind mounts forwarded to `gshell run --mount`.
     pub mounts: Vec<MountSpec>,
     /// Non-secret env vars passed via `gshell run --env`.
@@ -306,6 +308,10 @@ pub fn build_wsl_command(plan: &WslLaunchPlan) -> WslInvocation {
         args.push("--persist".to_string());
         args.push(persist.clone());
     }
+    if let Some(ref mode) = plan.git_parent_repo {
+        args.push("--git-parent-repo".to_string());
+        args.push(mode.clone());
+    }
     for mount in &plan.mounts {
         args.push("--mount".to_string());
         args.push(mount.to_cli_spec());
@@ -336,6 +342,10 @@ pub fn build_direct_wsl_entry_command(plan: &WslLaunchPlan) -> WslInvocation {
     if let Some(ref persist) = plan.persist {
         args.push("--persist".to_string());
         args.push(persist.clone());
+    }
+    if let Some(ref mode) = plan.git_parent_repo {
+        args.push("--git-parent-repo".to_string());
+        args.push(mode.clone());
     }
     for mount in &plan.mounts {
         args.push("--mount".to_string());
@@ -399,6 +409,7 @@ mod tests {
             wsl_entry: "gwshell-wsl-entry".to_string(),
             agent: Some("claude".to_string()),
             persist: Some("hermes-win".to_string()),
+            git_parent_repo: Some("ro".to_string()),
             mounts: vec![MountSpec {
                 source_wsl: "/mnt/c/Users/Alice/proj".to_string(),
                 guest_path: "/mnt/c/Users/Alice/proj".to_string(),
@@ -414,6 +425,8 @@ mod tests {
         assert!(inv.args.contains(&"--consume-secrets".to_string()));
         assert!(inv.args.contains(&"--persist".to_string()));
         assert!(inv.args.contains(&"hermes-win".to_string()));
+        assert!(inv.args.contains(&"--git-parent-repo".to_string()));
+        assert!(inv.args.contains(&"ro".to_string()));
         assert!(inv.args.contains(&"--distribution".to_string()));
         assert!(inv.args.contains(&"Ubuntu".to_string()));
         let exec_idx = inv
@@ -457,6 +470,7 @@ mod tests {
             wsl_entry: "gwshell-wsl-entry".to_string(),
             agent: None,
             persist: None,
+            git_parent_repo: None,
             mounts: Vec::new(),
             guest_env: BTreeMap::new(),
             secret_token: None,

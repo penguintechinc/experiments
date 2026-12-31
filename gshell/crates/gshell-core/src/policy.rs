@@ -331,10 +331,58 @@ pub struct PolicyMount {
     pub optional: bool,
 }
 
+/// How the parent repository root is mounted when launching inside a git worktree.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GitParentRepoMount {
+    /// Mount the parent repository root read-write (default; `.git/hooks` stays read-only and secret files are masked).
+    #[default]
+    ReadWrite,
+    /// Mount the parent repository root read-only (active worktree remains read-write).
+    ReadOnly,
+    /// Do not mount the parent repository root (only `/workspace/.git-common` and the active worktree are mounted).
+    None,
+}
+
+impl GitParentRepoMount {
+    /// Returns the canonical lowercase string (`"rw"`, `"ro"`, or `"none"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadWrite => "rw",
+            Self::ReadOnly => "ro",
+            Self::None => "none",
+        }
+    }
+
+    /// Parses a parent-repo mount mode (`rw`, `ro`, `none`, and common aliases).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "rw" | "read_write" | "read-write" => Ok(Self::ReadWrite),
+            "ro" | "read_only" | "read-only" => Ok(Self::ReadOnly),
+            "none" | "not-mounted" | "not_mounted" | "off" | "disabled" => Ok(Self::None),
+            other => Err(format!(
+                "invalid git_parent_repo_mount '{other}' (expected rw, ro, or none)"
+            )),
+        }
+    }
+}
+
+impl Serialize for GitParentRepoMount {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for GitParentRepoMount {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Guest filesystem mount and masking rules.
 ///
 /// Controls workdir mounting, declarative multi-host-path binds, read-only root
-/// enforcement, git-hook masking, and denied paths.
+/// enforcement, git-hook masking, parent repo mounting for worktrees, and denied paths.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FilesystemPolicy {
     /// Whether the caller's working directory is bind-mounted into the sandbox.
@@ -358,6 +406,9 @@ pub struct FilesystemPolicy {
     /// When `true` (default), masks `.git/hooks` and `.git-common/hooks` inside `/workspace`.
     #[serde(default = "default_true")]
     pub protect_git_hooks: bool,
+    /// How the parent repository root is mounted when launching inside a git worktree (`rw`, `ro`, or `none`; default `rw`).
+    #[serde(default)]
+    pub git_parent_repo_mount: GitParentRepoMount,
 }
 
 impl Default for FilesystemPolicy {
@@ -373,6 +424,7 @@ impl Default for FilesystemPolicy {
             mounts: Vec::new(),
             read_only_root: false,
             protect_git_hooks: true,
+            git_parent_repo_mount: GitParentRepoMount::ReadWrite,
         }
     }
 }
@@ -3169,5 +3221,75 @@ kubernetes:
             .contexts
             .insert("bad pattern".to_string(), KubeAccessMode::ReadOnly);
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn test_git_parent_repo_mount_parse_and_yaml_roundtrip() {
+        let def = PolicyManifest::default();
+        assert_eq!(
+            def.filesystem_policy.git_parent_repo_mount,
+            GitParentRepoMount::ReadWrite
+        );
+        assert_eq!(
+            GitParentRepoMount::parse("rw").expect("rw"),
+            GitParentRepoMount::ReadWrite
+        );
+        assert_eq!(
+            GitParentRepoMount::parse("READ-WRITE").expect("read-write"),
+            GitParentRepoMount::ReadWrite
+        );
+        assert_eq!(
+            GitParentRepoMount::parse("read_only").expect("read_only"),
+            GitParentRepoMount::ReadOnly
+        );
+        assert_eq!(
+            GitParentRepoMount::parse("read-only").expect("read-only"),
+            GitParentRepoMount::ReadOnly
+        );
+        assert_eq!(
+            GitParentRepoMount::parse("ro").expect("ro"),
+            GitParentRepoMount::ReadOnly
+        );
+        assert_eq!(
+            GitParentRepoMount::parse("none").expect("none"),
+            GitParentRepoMount::None
+        );
+        assert_eq!(
+            GitParentRepoMount::parse("not-mounted").expect("not-mounted"),
+            GitParentRepoMount::None
+        );
+        assert_eq!(
+            GitParentRepoMount::parse("not_mounted").expect("not_mounted"),
+            GitParentRepoMount::None
+        );
+        assert_eq!(
+            GitParentRepoMount::parse("off").expect("off"),
+            GitParentRepoMount::None
+        );
+        assert_eq!(
+            GitParentRepoMount::parse("disabled").expect("disabled"),
+            GitParentRepoMount::None
+        );
+        assert!(GitParentRepoMount::parse("invalid").is_err());
+
+        let yaml_ro = "version: 1\nfilesystem_policy:\n  git_parent_repo_mount: read-only\n";
+        let parsed_ro = PolicyManifest::from_yaml_str(yaml_ro).expect("parse ro");
+        assert_eq!(
+            parsed_ro.filesystem_policy.git_parent_repo_mount,
+            GitParentRepoMount::ReadOnly
+        );
+        let roundtrip =
+            PolicyManifest::from_yaml_str(&parsed_ro.to_yaml_string().expect("yaml")).expect("rt");
+        assert_eq!(
+            roundtrip.filesystem_policy.git_parent_repo_mount,
+            GitParentRepoMount::ReadOnly
+        );
+        assert_eq!(
+            roundtrip.filesystem_policy.git_parent_repo_mount.as_str(),
+            "ro"
+        );
+
+        let yaml_bad = "version: 1\nfilesystem_policy:\n  git_parent_repo_mount: bogus\n";
+        assert!(PolicyManifest::from_yaml_str(yaml_bad).is_err());
     }
 }

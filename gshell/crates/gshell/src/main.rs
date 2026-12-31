@@ -4281,6 +4281,7 @@ mod tests {
             no_overlays: false,
             workdir: workdir.clone(),
             mirror_workdir: false,
+            git_parent_repo: None,
             agent: None,
             agents_dir: base.join("agents"),
             agent_dot: Some((dot_dir.clone(), "/root/.claude".to_string())),
@@ -4464,6 +4465,7 @@ mod tests {
             no_overlays: false,
             workdir: workdir.clone(),
             mirror_workdir: false,
+            git_parent_repo: None,
             agent: Some(AgentKind::Claude),
             agents_dir: agents_dir.clone(),
             agent_dot: None,
@@ -5237,6 +5239,7 @@ mod tests {
             no_overlays: false,
             workdir: workdir.clone(),
             mirror_workdir: false,
+            git_parent_repo: None,
             agent: Some(AgentKind::Claude),
             agents_dir: base.join("agents"),
             agent_dot: Some((dot_dir.clone(), "/root/.claude".to_string())),
@@ -5374,6 +5377,7 @@ mod tests {
             no_overlays: false,
             workdir,
             mirror_workdir,
+            git_parent_repo: None,
             agent: None,
             agents_dir: base.join("agents"),
             agent_dot: None,
@@ -5400,6 +5404,7 @@ mod tests {
             EffectiveRootfsMode::Host,
             Some(&fake_home),
             &[],
+            true,
         )
         .expect("mirror repo subdir");
         assert!(mirrored
@@ -5448,6 +5453,7 @@ mod tests {
             EffectiveRootfsMode::Host,
             Some(&fake_home),
             &[],
+            true,
         )
         .expect("mirror worktree subdir");
         assert_eq!(wt_res.workdir_guest, format!("{wt_str}/nested"));
@@ -5468,6 +5474,7 @@ mod tests {
             EffectiveRootfsMode::Host,
             Some(&fake_home),
             &[],
+            true,
         )
         .expect("home mirror fallback");
         assert_eq!(home_res.workdir_guest, "/workspace");
@@ -5488,6 +5495,7 @@ mod tests {
             EffectiveRootfsMode::Host,
             Some(&fake_home),
             &ro_binds,
+            true,
         )
         .expect("ro overlap fallback");
         assert_eq!(overlap_res.workdir_guest, "/workspace/sub/pkg");
@@ -6017,5 +6025,272 @@ terminal:
                 .map(String::from)
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_parse_git_parent_repo_flag_aliases_and_errors() {
+        use gshell_core::policy::GitParentRepoMount;
+        let cases = [
+            ("rw", GitParentRepoMount::ReadWrite),
+            ("read-write", GitParentRepoMount::ReadWrite),
+            ("ro", GitParentRepoMount::ReadOnly),
+            ("read-only", GitParentRepoMount::ReadOnly),
+            ("none", GitParentRepoMount::None),
+            ("not-mounted", GitParentRepoMount::None),
+        ];
+        for (raw, expected) in cases {
+            let parsed = parse_cli(
+                ["run", "--git-parent-repo", raw, "--", "/bin/true"]
+                    .into_iter()
+                    .map(String::from),
+            )
+            .expect("parse --git-parent-repo");
+            match parsed {
+                CliCommand::Run(opts) => assert_eq!(opts.git_parent_repo, Some(expected)),
+                other => panic!("expected Run, got {other:?}"),
+            }
+        }
+        assert!(parse_cli(
+            ["run", "--git-parent-repo", "bogus", "--", "/bin/true"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_git_parent_repo_mount_modes_hooks_and_secret_masks() {
+        use gshell_core::policy::GitParentRepoMount;
+        let base = env::temp_dir().join(format!("gshell-parent-repo-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let parent_repo = fake_home.join("parent");
+        let common_git = parent_repo.join(".git");
+        let wt_gitdir = common_git.join("worktrees/active");
+        let nested_wt = parent_repo.join(".worktrees/active");
+
+        fs::create_dir_all(common_git.join("hooks")).expect("mkdir hooks");
+        fs::create_dir_all(&wt_gitdir).expect("mkdir wt gitdir");
+        fs::create_dir_all(&nested_wt).expect("mkdir nested wt");
+        fs::create_dir_all(parent_repo.join("sub")).expect("mkdir sub");
+        fs::create_dir_all(parent_repo.join("secrets")).expect("mkdir secrets");
+        fs::write(wt_gitdir.join("commondir"), "../..\n").expect("write commondir");
+        fs::write(
+            nested_wt.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .expect("write nested .git");
+        fs::write(parent_repo.join(".env"), "A=1\n").expect("write .env");
+        fs::write(parent_repo.join(".env.local"), "B=2\n").expect("write .env.local");
+        fs::write(parent_repo.join(".env.example"), "C=3\n").expect("write .env.example");
+        fs::write(parent_repo.join("sub/.env.prod"), "D=4\n").expect("write .env.prod");
+        fs::write(parent_repo.join("sub/tls.key"), "KEY\n").expect("write tls.key");
+        fs::write(parent_repo.join("credentials.json"), "{}\n").expect("write creds");
+        fs::write(parent_repo.join("secrets/tok.txt"), "TOK\n").expect("write secret");
+        fs::write(nested_wt.join(".env"), "ACTIVE=1\n").expect("write active .env");
+
+        let canon_parent = fs::canonicalize(&parent_repo).unwrap_or_else(|_| parent_repo.clone());
+        let parent_str = canon_parent.to_string_lossy().into_owned();
+        let canon_nested = fs::canonicalize(&nested_wt).unwrap_or_else(|_| nested_wt.clone());
+        let nested_str = canon_nested.to_string_lossy().into_owned();
+
+        let mk_opts =
+            |workdir: PathBuf, mode: Option<GitParentRepoMount>, mirror: bool| RunOptions {
+                policy_path: PathBuf::from("/tmp/p.yaml"),
+                policy_overlays: Vec::new(),
+                no_overlays: false,
+                workdir,
+                mirror_workdir: mirror,
+                git_parent_repo: mode,
+                agent: None,
+                agents_dir: base.join("agents"),
+                agent_dot: None,
+                mounts: Vec::new(),
+                name: None,
+                rootfs: base.join("rootfs"),
+                rootfs_explicit: false,
+                rootfs_mode: Some("host".to_string()),
+                persist: None,
+                standalone: false,
+                dry_run: true,
+                debug: false,
+                extra_env: std::collections::BTreeMap::new(),
+                command: vec!["/bin/true".to_string()],
+            };
+
+        // 1. Default (rw) mounts parent repo rw, hooks ro, masks secrets (not .env.example or active wt .env).
+        let rw_res = runner::resolve_sandbox_mounts_full(
+            &PolicyManifest::default(),
+            &mk_opts(nested_wt.clone(), None, true),
+            &nested_wt,
+            EffectiveRootfsMode::Host,
+            Some(&fake_home),
+            &[],
+            true,
+        )
+        .expect("resolve rw");
+        assert!(rw_res
+            .host_binds
+            .iter()
+            .any(|b| b.guest_path == parent_str && !b.read_only && b.host_path == canon_parent));
+        assert!(rw_res
+            .host_binds
+            .iter()
+            .any(|b| b.guest_path == format!("{parent_str}/.git/hooks") && b.read_only));
+        for must_mask in [
+            format!("{parent_str}/.env"),
+            format!("{parent_str}/.env.local"),
+            format!("{parent_str}/sub/.env.prod"),
+            format!("{parent_str}/sub/tls.key"),
+            format!("{parent_str}/credentials.json"),
+            format!("{parent_str}/secrets"),
+        ] {
+            assert!(
+                rw_res.extra_deny_paths.contains(&must_mask),
+                "expected secret mask {must_mask} in {:?}",
+                rw_res.extra_deny_paths
+            );
+        }
+        assert!(!rw_res
+            .extra_deny_paths
+            .contains(&format!("{parent_str}/.env.example")));
+        assert!(!rw_res
+            .extra_deny_paths
+            .contains(&format!("{nested_str}/.env")));
+
+        // 2. Read-only mode mounts parent repo ro while nested mirrored active worktree stays rw.
+        let ro_res = runner::resolve_sandbox_mounts_full(
+            &PolicyManifest::default(),
+            &mk_opts(nested_wt.clone(), Some(GitParentRepoMount::ReadOnly), true),
+            &nested_wt,
+            EffectiveRootfsMode::Host,
+            Some(&fake_home),
+            &[],
+            true,
+        )
+        .expect("resolve ro");
+        assert!(ro_res
+            .host_binds
+            .iter()
+            .any(|b| b.guest_path == parent_str && b.read_only));
+        assert!(ro_res
+            .host_binds
+            .iter()
+            .any(|b| b.guest_path == nested_str && !b.read_only));
+        assert!(ro_res
+            .host_binds
+            .iter()
+            .any(|b| b.guest_path == format!("{parent_str}/.git/hooks") && b.read_only));
+
+        // 3. None mode omits parent repo mount while keeping /workspace/.git-common.
+        let none_res = runner::resolve_sandbox_mounts_full(
+            &PolicyManifest::default(),
+            &mk_opts(nested_wt.clone(), Some(GitParentRepoMount::None), false),
+            &nested_wt,
+            EffectiveRootfsMode::Host,
+            Some(&fake_home),
+            &[],
+            true,
+        )
+        .expect("resolve none");
+        assert!(none_res
+            .host_binds
+            .iter()
+            .all(|b| b.guest_path != parent_str));
+        assert!(none_res
+            .host_binds
+            .iter()
+            .any(|b| b.guest_path == "/workspace/.git-common" && !b.read_only));
+
+        // 4. Kill-switch disables parent repo mount even when CLI passes rw.
+        let ks_res = runner::resolve_sandbox_mounts_full(
+            &PolicyManifest::default(),
+            &mk_opts(
+                nested_wt.clone(),
+                Some(GitParentRepoMount::ReadWrite),
+                false,
+            ),
+            &nested_wt,
+            EffectiveRootfsMode::Host,
+            Some(&fake_home),
+            &[],
+            false,
+        )
+        .expect("resolve kill-switch");
+        assert!(ks_res.host_binds.iter().all(|b| b.guest_path != parent_str));
+
+        // 5. Bare repo (foo.git) is never mounted as a parent repo working tree.
+        let bare = base.join("bare.git");
+        let bare_wt_gitdir = bare.join("worktrees/bwt");
+        let bare_wt = base.join("bwt");
+        fs::create_dir_all(&bare_wt_gitdir).expect("mkdir bare wt gitdir");
+        fs::create_dir_all(&bare_wt).expect("mkdir bare wt");
+        fs::write(bare_wt_gitdir.join("commondir"), "../..\n").expect("write bare commondir");
+        fs::write(
+            bare_wt.join(".git"),
+            format!("gitdir: {}\n", bare_wt_gitdir.display()),
+        )
+        .expect("write bare .git");
+        let bare_ws = runner::resolve_workspace_git(&bare_wt, Some(&fake_home), true)
+            .expect("resolve bare wt");
+        assert!(bare_ws.parent_repo_host_root.is_none());
+
+        // 6. Parent repo at $HOME or inside forbidden ~/.config/gshell is never mounted.
+        let home_git = fake_home.join(".git/worktrees/hw");
+        let home_wt = base.join("hw");
+        fs::create_dir_all(&home_git).expect("mkdir home wt gitdir");
+        fs::create_dir_all(&home_wt).expect("mkdir home wt");
+        fs::write(home_git.join("commondir"), "../..\n").expect("write home commondir");
+        fs::write(
+            home_wt.join(".git"),
+            format!("gitdir: {}\n", home_git.display()),
+        )
+        .expect("write home .git");
+        let home_res = runner::resolve_sandbox_mounts_full(
+            &PolicyManifest::default(),
+            &mk_opts(home_wt.clone(), Some(GitParentRepoMount::ReadWrite), false),
+            &home_wt,
+            EffectiveRootfsMode::Host,
+            Some(&fake_home),
+            &[],
+            true,
+        )
+        .expect("resolve home parent");
+        assert!(home_res
+            .host_binds
+            .iter()
+            .all(|b| b.guest_path != fake_home.to_string_lossy()));
+
+        let secret_repo = fake_home.join(".config/gshell");
+        let secret_git = secret_repo.join(".git/worktrees/sw");
+        let secret_wt = base.join("sw");
+        fs::create_dir_all(&secret_git).expect("mkdir secret wt gitdir");
+        fs::create_dir_all(&secret_wt).expect("mkdir secret wt");
+        fs::write(secret_git.join("commondir"), "../..\n").expect("write secret commondir");
+        fs::write(
+            secret_wt.join(".git"),
+            format!("gitdir: {}\n", secret_git.display()),
+        )
+        .expect("write secret .git");
+        let secret_res = runner::resolve_sandbox_mounts_full(
+            &PolicyManifest::default(),
+            &mk_opts(
+                secret_wt.clone(),
+                Some(GitParentRepoMount::ReadWrite),
+                false,
+            ),
+            &secret_wt,
+            EffectiveRootfsMode::Host,
+            Some(&fake_home),
+            &[],
+            true,
+        )
+        .expect("resolve secret parent");
+        assert!(secret_res
+            .host_binds
+            .iter()
+            .all(|b| b.guest_path != secret_repo.to_string_lossy()));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

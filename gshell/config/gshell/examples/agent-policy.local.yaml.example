@@ -3,6 +3,8 @@
 # You can also place named fragments in ~/.config/gshell/policy.d/*.yaml.
 
 filesystem_policy:
+  # Control parent git repo mounting when launching inside a git worktree (rw default, ro, or none):
+  # git_parent_repo_mount: ro
   # Add personal read-only or read-write mounts:
   mounts:
     - host: ~/dotfiles/agent-rules

@@ -388,6 +388,11 @@ os.execvp(gshell_bin, [gshell_bin, "run", *forward_args])'
         persist_name="$2"
         shift 2
         ;;
+      --git-parent-repo)
+        [ "$#" -ge 2 ] || { printf 'gwshell-wsl-entry: --git-parent-repo requires a mode (rw, ro, or none)\n' >&2; exit 2; }
+        forward_run_args+=("--git-parent-repo" "$2")
+        shift 2
+        ;;
       *)
         forward_run_args+=("$1")
         shift
