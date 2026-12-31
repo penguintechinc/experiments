@@ -43,6 +43,16 @@ aia hooks status
 - `server/` — Server daemon library (`aa-daemon`, embedded inside the unified `aia` binary via `aia serve` / `aia server`): Tonic gRPC, Axum HTTP/WebSocket, embedded WSS edge listener, SeaORM SQLite/legacy-Postgres DAL, sidecar LLM worker, skill distiller, and React WebUI.
 - `wrapper/` — Unified `aia` CLI (`aia serve`, `aia edge`, `aia mcp`, `aia lsp`, `aia hook`, plus EA/TPM workflows) and 5-harness plugin bundles (`wrapper/integrations/`).
 
+## Documentation
+
+| Guide | Contents |
+|---|---|
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Protocol, daemon, SQLite/pgvector DAL, Edge WSS, and plugin architecture |
+| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Local dev setup, config, and CLI/MCP workflows |
+| [docs/TESTING.md](docs/TESTING.md) | Unit, integration, smoke, and E2E test suites |
+| [docs/APP_STANDARDS.md](docs/APP_STANDARDS.md) | Coding, security, and observability standards |
+| [docs/PRE_COMMIT.md](docs/PRE_COMMIT.md) | Pre-commit gates and checks |
+
 ## License
 
 Mozilla Public License 2.0 (`MPL-2.0`) — see the repository [LICENSE](../LICENSE).
