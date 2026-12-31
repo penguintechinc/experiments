@@ -30,6 +30,7 @@ export const sandbox = (n, extra = {}) => ({
  */
 export function fixture({
   sandboxes = [sandbox(1)],
+  persistentSessions = [],
   agents,
   overrides = OVERRIDES,
   launches = true,
@@ -86,6 +87,8 @@ export function fixture({
       return ''
     }
     if (args[0] === 'ps') return JSON.stringify(world.sandboxes)
+    if (args[0] === 'session' && args[1] === 'ls') return JSON.stringify(persistentSessions)
+    if (args[0] === 'session' && args[1] === 'restart') return ''
     if (args[0] === 'stop') {
       Object.assign(world.sandboxes.find((s) => s.sandbox_id === args[1]), { status: 'stopped', pid: null })
       return ''

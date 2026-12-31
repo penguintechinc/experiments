@@ -98,9 +98,18 @@ export function createController(orca, deps = {}) {
     return focusedContext
   }
 
+  async function readPersistentSessions() {
+    if (typeof gshell.sessionLs !== 'function') return new Map()
+    return gshell.sessionLs().catch(() => new Map())
+  }
+
   async function snapshot() {
     await loaded
-    const [records, context] = await Promise.all([gshell.ps(), readFocusedContext()])
+    const [records, context, persistentSessions] = await Promise.all([
+      gshell.ps(),
+      readFocusedContext(),
+      readPersistentSessions()
+    ])
     const needsOrca = records.some((r) => r.status === 'running' && r.orca && !isNativeChat(r))
     let workspaces = []
     const agentsByWorkspace = new Map()
@@ -124,7 +133,7 @@ export function createController(orca, deps = {}) {
       }
     }
     const sessions = resolveSessions(records, { links, workspaces, agentsByWorkspace })
-    return { records, workspaces, sessions, agentsByWorkspace, context }
+    return { records, workspaces, sessions, persistentSessions, agentsByWorkspace, context }
   }
 
   async function state() {
@@ -139,7 +148,7 @@ export function createController(orca, deps = {}) {
       pollSeconds: Math.max(2, Number(await setting('pollSeconds')) || 5)
     }
     try {
-      const { records, workspaces, sessions, agentsByWorkspace, context } = await snapshot()
+      const { records, workspaces, sessions, persistentSessions, agentsByWorkspace, context } = await snapshot()
       const overrides = await readOverrides().catch(() => null)
       const currentWorktree = resolveWorktreeTabs({
         context,
@@ -147,6 +156,7 @@ export function createController(orca, deps = {}) {
         workspaces,
         agents: context?.workspaceId ? (agentsByWorkspace.get(context.workspaceId) ?? []) : [],
         sessions,
+        persistentSessions,
         links,
         overrides,
         platform,
@@ -155,6 +165,7 @@ export function createController(orca, deps = {}) {
       const rows = records.filter((r) => !isNativeChat(r)).map((r) => {
         const link = sessions.get(r.id)
         const linked = Boolean(link?.linked)
+        const sessionKey = persistentSessions.get(r.id) ?? null
         return {
           id: r.id,
           agent: r.agent,
@@ -167,7 +178,10 @@ export function createController(orca, deps = {}) {
           features: r.features,
           linked,
           reason: link?.reason ?? null,
-          canRestart: linked && Boolean(link.sessionId) && isWrapperOverride(overrides, link.agent, platform),
+          sessionKey,
+          canRestart:
+            Boolean(sessionKey) ||
+            (linked && Boolean(link.sessionId) && isWrapperOverride(overrides, link.agent, platform)),
           canStartFresh: linked
         }
       })
@@ -298,9 +312,22 @@ export function createController(orca, deps = {}) {
         await restarter.stopAndWait(id)
       })
     },
+    'sandbox.recreate': ({ id }) => {
+      assertSandboxId(id)
+      return operate(`Recreate ${id}`, async () => {
+        await restarter.stopAndWait(id)
+        return { message: `Stopped ${id}; the next message or command will start a fresh sandbox` }
+      })
+    },
     'sandbox.restart': ({ id }) => {
       assertSandboxId(id)
       return operate(`Restart ${id}`, async () => {
+        const persistentSessions = await readPersistentSessions()
+        const sessionKey = persistentSessions.get(id) ?? null
+        if (sessionKey && typeof gshell.sessionRestart === 'function') {
+          await gshell.sessionRestart(sessionKey)
+          return { message: `Restarted persistent session ${sessionKey} (${id})` }
+        }
         const result = await restarter.restart(id, await linkFor(id))
         return { message: `${id} resumed as ${result.sandboxId}` }
       })

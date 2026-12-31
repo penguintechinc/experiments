@@ -219,6 +219,11 @@ export default function Panel() {
                         Restart
                       </Button>
                     )}
+                    {t.sandbox?.canStartFresh && !t.sandbox?.canRestart && (
+                      <Button size="xs" disabled={busy} onPress={() => send('sandbox.fresh', { id: t.sandbox!.id })}>
+                        Start fresh
+                      </Button>
+                    )}
                     {t.sandbox && (
                       <Button
                         size="xs"
@@ -248,8 +253,28 @@ export default function Panel() {
                     </Row>
                   </Row>
                   <Text muted size="xs">{sandboxDetailsLine(sb)}</Text>
-                  {!sb.isNativeChat && (
+                  {sb.isNativeChat ? (
                     <Row gap="xs" wrap>
+                      <Button
+                        size="xs"
+                        disabled={busy}
+                        onPress={() => send('sandbox.recreate', { id: sb.id })}
+                      >
+                        Recreate
+                      </Button>
+                    </Row>
+                  ) : (
+                    <Row gap="xs" wrap>
+                      {sb.canRestart && (
+                        <Button size="xs" disabled={busy} onPress={() => send('sandbox.restart', { id: sb.id })}>
+                          Restart
+                        </Button>
+                      )}
+                      {sb.canStartFresh && !sb.canRestart && (
+                        <Button size="xs" disabled={busy} onPress={() => send('sandbox.fresh', { id: sb.id })}>
+                          Start fresh
+                        </Button>
+                      )}
                       <Button
                         size="xs"
                         tone="danger"
