@@ -156,6 +156,9 @@ impl LandlockPlan {
         if let Some(ref mcp_uds) = input.orca_bot_mcp_uds_host {
             insert_rule(&mut map, mcp_uds.clone(), false);
         }
+        if let Some(ref gc_uds) = input.git_cred_uds_host {
+            insert_rule(&mut map, gc_uds.clone(), false);
+        }
         if let Some(bus) = systemd_bus_path {
             insert_rule(&mut map, bus.to_path_buf(), false);
         }
@@ -655,6 +658,8 @@ mod tests {
             macos_orca_bot_mcp_addr: None,
             orca_bot_runtime_id: None,
             orca_bot_real_cli: None,
+            git_cred_uds_host: Some(base.join("git-cred.sock")),
+            macos_git_cred_addr: None,
             guest_proxy_port: 3128,
             hmac_secret: "secret".to_string(),
             extra_deny_paths: Vec::new(),

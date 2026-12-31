@@ -251,6 +251,15 @@ PY
     fi
   fi
   if [ "$wrap_ok" -eq 1 ]; then
+    wrap_gh_default="$(ORCA_CONFIG_DIR="$TMP/wrap_orca" GH_TOKEN="gho_test_secret" GSHELL_KEYCHAIN_ENV="$TMP/wrap_stub/no-kc" GSHELL_BIN="$TMP/wrap_stub/gshell" bash "$TMP/bin_cfg/gshell-wrap-claude")"
+    wrap_gh_optin="$(ORCA_CONFIG_DIR="$TMP/wrap_orca" GSHELL_FORWARD_GH_TOKEN=1 GH_TOKEN="gho_test_secret" GSHELL_KEYCHAIN_ENV="$TMP/wrap_stub/no-kc" GSHELL_BIN="$TMP/wrap_stub/gshell" bash "$TMP/bin_cfg/gshell-wrap-claude")"
+    if printf '%s\n' "$wrap_gh_default" | grep -qxF -- 'GH_TOKEN' \
+      || ! printf '%s\n' "$wrap_gh_optin" | grep -qxF -- 'GH_TOKEN'; then
+      wrap_ok=0
+      fail "gshell-wrap-claude GH_TOKEN must stay opt-in via GSHELL_FORWARD_GH_TOKEN=1"
+    fi
+  fi
+  if [ "$wrap_ok" -eq 1 ]; then
     mkdir -p "$TMP/wrap_orca/skills" "$TMP/wrap_orca/bot-mcp" "$TMP/wrap_orca/bot-injected" "$TMP/wrap_orca/bot-plug"
     printf '{}\n' > "$TMP/wrap_orca/bot-mcp/mcp.json"
     printf 'prompt\n' > "$TMP/wrap_orca/bot-mcp/system.md"

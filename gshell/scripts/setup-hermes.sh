@@ -667,16 +667,20 @@ if command -v git >/dev/null 2>&1; then
     _extra_args+=(--env "GIT_AUTHOR_EMAIL=\${_git_email}" --env "GIT_COMMITTER_EMAIL=\${_git_email}")
   fi
 fi
-_gh_token="\${GH_TOKEN:-\${GITHUB_TOKEN:-}}"
-if [ -z "\$_gh_token" ] && command -v gh >/dev/null 2>&1; then
-  if _gh_out="\$(gh auth token 2>/dev/null)" && [ -n "\$_gh_out" ]; then
-    _gh_token="\$_gh_out"
-  fi
-fi
-if [ -n "\$_gh_token" ]; then
-  export GH_TOKEN="\$_gh_token"
-  _extra_args+=(--env-from GH_TOKEN)
-fi
+case "\${GSHELL_FORWARD_GH_TOKEN:-0}" in
+  1|[Tt][Rr][Uu][Ee])
+    _gh_token="\${GH_TOKEN:-\${GITHUB_TOKEN:-}}"
+    if [ -z "\$_gh_token" ] && command -v gh >/dev/null 2>&1; then
+      if _gh_out="\$(gh auth token 2>/dev/null)" && [ -n "\$_gh_out" ]; then
+        _gh_token="\$_gh_out"
+      fi
+    fi
+    if [ -n "\$_gh_token" ]; then
+      export GH_TOKEN="\$_gh_token"
+      _extra_args+=(--env-from GH_TOKEN)
+    fi
+    ;;
+esac
 case "\${GSHELL_DEBUG:-0}" in
   1|[Tt][Rr][Uu][Ee]) _extra_args+=(--debug) ;;
 esac

@@ -1326,6 +1326,32 @@ fn check_raw_policy_no_downgrade(val: &Value, ctx: &str) -> Result<(), String> {
             }
         }
     }
+    if let Some(gc) = obj.get("git_credentials").and_then(Value::as_object) {
+        if gc
+            .get("allow_host_git_credential_fill")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return Err(format!(
+                "{ctx}: git_credentials.allow_host_git_credential_fill: true is forbidden in plugins"
+            ));
+        }
+        if let Some(allow_val) = gc.get("allow_hosts") {
+            let allow_arr = allow_val.as_array().ok_or_else(|| {
+                format!("{ctx}.git_credentials.allow_hosts must be a list of strings")
+            })?;
+            for (idx, item) in allow_arr.iter().enumerate() {
+                let pat = item.as_str().ok_or_else(|| {
+                    format!("{ctx}.git_credentials.allow_hosts[{idx}] must be a string")
+                })?;
+                if pat == "*" || pat == "*.*" {
+                    return Err(format!(
+                        "{ctx}: git_credentials.allow_hosts entry '{pat}' is forbidden in plugins"
+                    ));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3166,6 +3192,28 @@ mcp_servers:
             "orca_bot": {
                 "enabled": true,
                 "allow_methods": ["slack.*", "bots.connectors", "mcpServers.list"]
+            }
+        });
+        assert!(check_raw_policy_no_downgrade(&safe, "test-plugin").is_ok());
+    }
+
+    #[test]
+    fn test_plugin_policy_rejects_unsafe_git_credentials() {
+        for raw in [
+            serde_json::json!({"git_credentials": {"enabled": true, "allow_hosts": ["*"]}}),
+            serde_json::json!({"git_credentials": {"enabled": true, "allow_hosts": ["*.*"]}}),
+            serde_json::json!({"git_credentials": {"enabled": true, "allow_host_git_credential_fill": true}}),
+        ] {
+            let err = check_raw_policy_no_downgrade(&raw, "test-plugin")
+                .expect_err("expected unsafe git_credentials to be rejected");
+            assert!(err.contains("forbidden in plugins"), "unexpected: {err}");
+        }
+
+        let safe = serde_json::json!({
+            "git_credentials": {
+                "enabled": true,
+                "allow_hosts": ["github.com", "*.corp.example"],
+                "allow_host_git_credential_fill": false
             }
         });
         assert!(check_raw_policy_no_downgrade(&safe, "test-plugin").is_ok());

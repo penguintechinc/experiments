@@ -390,6 +390,12 @@ pub enum DaemonResponse {
         /// Initial Orca `runtimeId` advertised inside the bot sandbox.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         orca_bot_runtime_id: Option<String>,
+        /// Host HTTPS git credential proxy UDS path (Linux).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_cred_uds: Option<String>,
+        /// Host HTTPS git credential proxy TCP address (macOS).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_cred_tcp: Option<String>,
     },
     /// Reply to [`DaemonRequest::ListSandboxes`].
     SandboxList {
@@ -584,6 +590,8 @@ mod tests {
                 orca_bot_mcp_uds: None,
                 orca_bot_mcp_tcp: None,
                 orca_bot_runtime_id: None,
+                git_cred_uds: None,
+                git_cred_tcp: None,
             }
         );
         srv.join().expect("join");

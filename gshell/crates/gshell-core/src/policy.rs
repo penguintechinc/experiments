@@ -48,6 +48,9 @@ pub struct PolicyManifest {
     /// Host-side Orca bot RPC and MCP bridge policy (bot sessions only).
     #[serde(default)]
     pub orca_bot: OrcaBotPolicy,
+    /// Host-side HTTPS git credential proxy policy.
+    #[serde(default)]
+    pub git_credentials: GitCredentialPolicy,
 }
 
 impl Default for PolicyManifest {
@@ -67,6 +70,7 @@ impl Default for PolicyManifest {
             mcp_servers: BTreeMap::new(),
             kubernetes: KubernetesPolicy::default(),
             orca_bot: OrcaBotPolicy::default(),
+            git_credentials: GitCredentialPolicy::default(),
         }
     }
 }
@@ -294,6 +298,93 @@ impl OrcaBotPolicy {
                 .iter()
                 .any(|pat| orca_glob_match(pat, id))
         }
+    }
+}
+
+/// Policy configuration for the host-side HTTPS git credential proxy (`gshelld`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitCredentialPolicy {
+    /// Enables the host-side git credential proxy when `true`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Allowlisted exact hostnames or `*.suffix` patterns (never bare `"*"`).
+    #[serde(default)]
+    pub allow_hosts: Vec<String>,
+    /// Denylisted exact hostnames or `*.suffix` patterns overriding `allow_hosts`.
+    #[serde(default)]
+    pub deny_hosts: Vec<String>,
+    /// When `true`, allows host `git credential fill` for non-GitHub allowlisted HTTPS hosts.
+    #[serde(default)]
+    pub allow_host_git_credential_fill: bool,
+}
+
+/// Validates a host pattern under `git_credentials.allow_hosts` / `deny_hosts`.
+pub fn is_valid_git_cred_host_pattern(pattern: &str) -> bool {
+    if pattern.is_empty() || pattern.len() > 253 || pattern == "*" || pattern.contains("..") {
+        return false;
+    }
+    if pattern.bytes().any(|b| {
+        !b.is_ascii_graphic()
+            || b.is_ascii_whitespace()
+            || matches!(b, b'/' | b'\\' | b':' | b'@' | b'?' | b'#')
+    }) {
+        return false;
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        !suffix.is_empty()
+            && suffix.contains('.')
+            && !suffix.starts_with('.')
+            && !suffix.ends_with('.')
+            && !suffix.starts_with('-')
+            && !suffix.ends_with('-')
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    } else {
+        !pattern.starts_with('.')
+            && !pattern.ends_with('.')
+            && !pattern.starts_with('-')
+            && !pattern.ends_with('-')
+            && pattern
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    }
+}
+
+/// Matches a hostname against an exact host or `*.suffix` pattern (ASCII case-insensitive).
+pub fn git_cred_host_matches(pattern: &str, host: &str) -> bool {
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        let dot_suffix = format!(".{}", suffix.to_ascii_lowercase());
+        let h = host.to_ascii_lowercase();
+        h.len() > dot_suffix.len() && h.ends_with(&dot_suffix)
+    } else {
+        pattern.eq_ignore_ascii_case(host)
+    }
+}
+
+impl GitCredentialPolicy {
+    /// Returns `true` when `host` is valid and allowed by policy (deny always wins).
+    pub fn is_host_allowed(&self, host: &str) -> bool {
+        if !self.enabled || host.is_empty() || host.contains("..") {
+            return false;
+        }
+        if host.bytes().any(|b| {
+            !b.is_ascii_graphic()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'@' | b'/' | b'\\' | b':' | b'?' | b'#')
+        }) {
+            return false;
+        }
+        if self
+            .deny_hosts
+            .iter()
+            .any(|pat| git_cred_host_matches(pat, host))
+        {
+            return false;
+        }
+        self.allow_hosts
+            .iter()
+            .any(|pat| git_cred_host_matches(pat, host))
     }
 }
 
@@ -1894,6 +1985,25 @@ impl PolicyManifest {
                 if !is_valid_orca_pattern(pat) {
                     errors.push(format!(
                         "{field}[{idx}] '{pat}' must be 1..=128 printable ASCII chars without whitespace"
+                    ));
+                }
+            }
+        }
+
+        for (field, list) in [
+            (
+                "git_credentials.allow_hosts",
+                &self.git_credentials.allow_hosts,
+            ),
+            (
+                "git_credentials.deny_hosts",
+                &self.git_credentials.deny_hosts,
+            ),
+        ] {
+            for (idx, pat) in list.iter().enumerate() {
+                if !is_valid_git_cred_host_pattern(pat) {
+                    errors.push(format!(
+                        "{field}[{idx}] '{pat}' must be a valid hostname or '*.suffix' pattern"
                     ));
                 }
             }
@@ -3540,5 +3650,30 @@ kubernetes:
         assert!(orca_glob_match("bots.?", "bots.a"));
         assert!(!is_valid_orca_pattern("bad method"));
         assert!(!is_valid_orca_pattern("bad\nmethod"));
+    }
+
+    #[test]
+    fn test_default_agent_policy_git_credentials_rules() {
+        let base =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/gshell/agent-policy.yaml");
+        let manifest = PolicyManifest::from_yaml_file(&base).expect("load default agent-policy");
+        manifest.validate().expect("validate default agent-policy");
+        assert!(manifest.git_credentials.enabled);
+        assert!(!manifest.git_credentials.allow_host_git_credential_fill);
+        assert!(manifest.git_credentials.is_host_allowed("github.com"));
+        assert!(manifest.git_credentials.is_host_allowed("GITHUB.COM"));
+        assert!(manifest.git_credentials.is_host_allowed("gist.github.com"));
+        assert!(!manifest.git_credentials.is_host_allowed("gitlab.com"));
+        assert!(!manifest.git_credentials.is_host_allowed("evil.example.com"));
+        assert!(!manifest
+            .git_credentials
+            .is_host_allowed("github.com@evil.com"));
+        assert!(!manifest.git_credentials.is_host_allowed("github.com/path"));
+        assert!(!manifest.git_credentials.is_host_allowed("github.com:443"));
+        assert!(!is_valid_git_cred_host_pattern("*"));
+        assert!(!is_valid_git_cred_host_pattern("*.com"));
+        assert!(is_valid_git_cred_host_pattern("*.corp.example"));
+        assert!(git_cred_host_matches("*.corp.example", "git.corp.example"));
+        assert!(!git_cred_host_matches("*.corp.example", "corp.example"));
     }
 }

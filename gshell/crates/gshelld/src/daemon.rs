@@ -7,6 +7,9 @@ use crate::reaper;
 use gshell_core::agent::AgentKind;
 use gshell_core::crypto::generate_capability_token;
 use gshell_core::flags::FeatureFlags;
+use gshell_core::git_cred::{
+    start_tcp_git_cred_bridge, start_uds_git_cred_bridge, GitCredConfig, GitCredHandle,
+};
 use gshell_core::git_sign::{
     start_tcp_git_sign_bridge, start_uds_git_sign_bridge, GitSignBridgeConfig, GitSignHandle,
 };
@@ -223,6 +226,8 @@ pub struct ManagedSandbox {
     pub orca_bot_rpc: Option<OrcaBotRpcHandle>,
     /// Active host-side Orca bot MCP bridge handle (bot sessions only).
     pub orca_bot_mcp: Option<OrcaBotMcpHandle>,
+    /// Active host-side HTTPS git credential proxy handle.
+    pub git_cred: Option<GitCredHandle>,
     /// Per-sandbox socket directory under `<state_dir>/sandboxes/<id>`.
     pub socket_dir: PathBuf,
     /// Policy overlay paths associated with this sandbox for live reload.
@@ -315,6 +320,9 @@ struct StartedSandboxServices {
     orca_bot_mcp_uds: Option<String>,
     orca_bot_mcp_tcp: Option<String>,
     orca_bot_runtime_id: Option<String>,
+    git_cred: Option<GitCredHandle>,
+    git_cred_uds: Option<String>,
+    git_cred_tcp: Option<String>,
     applied_aliases: usize,
     socket_dir: PathBuf,
 }
@@ -395,6 +403,7 @@ impl DaemonState {
                 || entry.kube_proxy.is_some()
                 || entry.orca_bot_rpc.is_some()
                 || entry.orca_bot_mcp.is_some()
+                || entry.git_cred.is_some()
         })
     }
 
@@ -404,6 +413,9 @@ impl DaemonState {
     /// reconnect once `gshelld` restarts and re-binds their UDS proxies.
     fn shutdown_all_proxies(&mut self) {
         for entry in self.sandboxes.values_mut() {
+            if let Some(gc) = entry.git_cred.take() {
+                gc.shutdown();
+            }
             if let Some(mcp) = entry.orca_bot_mcp.take() {
                 mcp.shutdown();
             }
@@ -928,6 +940,9 @@ fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -> Daem
                     message: format!("unknown sandbox_id: {sandbox_id}"),
                 };
             };
+            if let Some(gc) = entry.git_cred.take() {
+                gc.shutdown();
+            }
             if let Some(mcp) = entry.orca_bot_mcp.take() {
                 mcp.shutdown();
             }
@@ -979,6 +994,9 @@ fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -> Daem
                 if let Err(err) = reaper::terminate_process(pid) {
                     return DaemonResponse::Error { message: err };
                 }
+            }
+            if let Some(gc) = entry.git_cred.take() {
+                gc.shutdown();
             }
             if let Some(mcp) = entry.orca_bot_mcp.take() {
                 mcp.shutdown();
@@ -1186,6 +1204,7 @@ fn reload_sandbox_policies(guard: &mut DaemonState, only_changed: bool) -> (usiz
                 let next_mcp_count = next_mcp_servers.len();
                 let next_kube_policy = effective_policy.kubernetes.clone();
                 let next_orca_bot_policy = effective_policy.orca_bot.clone();
+                let next_git_cred_policy = effective_policy.git_credentials.clone();
                 proxy.update_policy(Arc::new(effective_policy));
                 if let Some(ref gw) = sb.mcp_gateway {
                     gw.update_mcp_servers(next_mcp_servers);
@@ -1204,6 +1223,9 @@ fn reload_sandbox_policies(guard: &mut DaemonState, only_changed: bool) -> (usiz
                 }
                 if let Some(ref mcp) = sb.orca_bot_mcp {
                     mcp.update_policy(next_orca_bot_policy);
+                }
+                if let Some(ref gc) = sb.git_cred {
+                    gc.update_policy(next_git_cred_policy);
                 }
                 sb.policy_overlays = next_overlays;
                 sb.policy_stamp = next_stamp;
@@ -1258,6 +1280,7 @@ fn start_sandbox_services(
     let enabled_mcp_servers = effective_policy.enabled_mcp_servers();
     let kube_policy = effective_policy.kubernetes.clone();
     let orca_bot_policy = effective_policy.orca_bot.clone();
+    let git_cred_policy = effective_policy.git_credentials.clone();
     let proxy_cfg = ProxySessionConfig {
         sandbox_id: sandbox_id.to_string(),
         policy: Arc::new(effective_policy),
@@ -1656,6 +1679,47 @@ fn start_sandbox_services(
         (None, None, None, None, None, None, None)
     };
 
+    let (git_cred, git_cred_uds, git_cred_tcp) = if guard.flags.git_cred_enabled()
+        && git_cred_policy.enabled
+    {
+        let gc_cfg = GitCredConfig::new(
+            sandbox_id.to_string(),
+            hmac_secret.to_string(),
+            git_cred_policy,
+        );
+        if is_tcp {
+            let addr: SocketAddr = "127.0.0.1:0".parse().expect("valid loopback addr");
+            match start_tcp_git_cred_bridge(addr, gc_cfg, Some(Arc::clone(&guard.audit_events))) {
+                Ok(h) => {
+                    let bound = h.local_tcp_addr().map(|a| a.to_string());
+                    (Some(h), None, bound)
+                }
+                Err(err) => {
+                    tracing::warn!(sandbox_id = %sandbox_id, error = %err, "failed starting TCP git-cred bridge");
+                    (None, None, None)
+                }
+            }
+        } else {
+            let gc_sock = socket_dir.join("git-cred.sock");
+            match start_uds_git_cred_bridge(&gc_sock, gc_cfg, Some(Arc::clone(&guard.audit_events)))
+            {
+                Ok(h) => {
+                    let actual = h
+                        .uds_path()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| gc_sock.to_string_lossy().into_owned());
+                    (Some(h), Some(actual), None)
+                }
+                Err(err) => {
+                    tracing::warn!(sandbox_id = %sandbox_id, error = %err, "failed starting UDS git-cred bridge");
+                    (None, None, None)
+                }
+            }
+        }
+    } else {
+        (None, None, None)
+    };
+
     Ok(StartedSandboxServices {
         proxy,
         egress_uds,
@@ -1680,6 +1744,9 @@ fn start_sandbox_services(
         orca_bot_mcp_uds,
         orca_bot_mcp_tcp,
         orca_bot_runtime_id,
+        git_cred,
+        git_cred_uds,
+        git_cred_tcp,
         applied_aliases,
         socket_dir,
     })
@@ -1798,6 +1865,7 @@ fn restore_live_sandboxes(guard: &mut DaemonState) {
                         kube_proxy: services.kube_proxy,
                         orca_bot_rpc: services.orca_bot_rpc,
                         orca_bot_mcp: services.orca_bot_mcp,
+                        git_cred: services.git_cred,
                         socket_dir: services.socket_dir,
                         policy_overlays: rec.policy_overlays,
                         no_overlays: rec.no_overlays,
@@ -1969,6 +2037,7 @@ fn register_sandbox(
             kube_proxy: services.kube_proxy,
             orca_bot_rpc: services.orca_bot_rpc,
             orca_bot_mcp: services.orca_bot_mcp,
+            git_cred: services.git_cred,
             socket_dir: services.socket_dir,
             policy_overlays: recovery.policy_overlays,
             no_overlays: recovery.no_overlays,
@@ -2011,6 +2080,8 @@ fn register_sandbox(
         orca_bot_mcp_uds: services.orca_bot_mcp_uds,
         orca_bot_mcp_tcp: services.orca_bot_mcp_tcp,
         orca_bot_runtime_id: services.orca_bot_runtime_id,
+        git_cred_uds: services.git_cred_uds,
+        git_cred_tcp: services.git_cred_tcp,
     }
 }
 

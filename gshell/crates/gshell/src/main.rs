@@ -1599,6 +1599,8 @@ fn cmd_sandbox_register(
             orca_bot_mcp_uds: _,
             orca_bot_mcp_tcp: _,
             orca_bot_runtime_id: _,
+            git_cred_uds: _,
+            git_cred_tcp: _,
         } => {
             write_secret_file_0600(secret_file, &hmac_secret)?;
             if json_out {

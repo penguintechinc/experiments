@@ -17,6 +17,9 @@ use gshell_core::compiler::{
 use gshell_core::compiler::{HostBindMount, SandboxCompileInput};
 use gshell_core::crypto::generate_capability_token;
 use gshell_core::flags::FeatureFlags;
+use gshell_core::git_cred::{
+    start_tcp_git_cred_bridge, start_uds_git_cred_bridge, GitCredConfig, GitCredHandle,
+};
 use gshell_core::git_sign::{
     discover_host_git_sign_config, start_tcp_git_sign_bridge, start_uds_git_sign_bridge,
     GitSignBridgeConfig, GitSignFormat, GitSignHandle,
@@ -90,6 +93,8 @@ struct ActiveSession {
     orca_bot_mcp_uds: Option<PathBuf>,
     orca_bot_mcp_tcp: Option<SocketAddr>,
     orca_bot_runtime_id: Option<String>,
+    git_cred_uds: Option<PathBuf>,
+    git_cred_tcp: Option<SocketAddr>,
     hmac_secret: String,
     socket_path: PathBuf,
     standalone_proxy: Option<EgressProxyHandle>,
@@ -99,6 +104,7 @@ struct ActiveSession {
     standalone_kube_proxy: Option<KubeProxyHandle>,
     standalone_orca_bot_rpc: Option<OrcaBotRpcHandle>,
     standalone_orca_bot_mcp: Option<OrcaBotMcpHandle>,
+    standalone_git_cred: Option<GitCredHandle>,
     standalone_dir: Option<PathBuf>,
     deregistered: bool,
 }
@@ -112,6 +118,9 @@ impl ActiveSession {
             return;
         }
         self.deregistered = true;
+        if let Some(gc) = self.standalone_git_cred.take() {
+            gc.shutdown();
+        }
         if let Some(mcp) = self.standalone_orca_bot_mcp.take() {
             mcp.shutdown();
         }
@@ -1790,6 +1799,10 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
     if orca_bot_active {
         active_features.push("orca_bot_bridge".to_string());
     }
+    let git_cred_active = flags.git_cred_enabled() && effective_policy.git_credentials.enabled;
+    if git_cred_active {
+        active_features.push("git_cred".to_string());
+    }
     active_features.sort();
     let mut session = if opts.dry_run {
         let dry_bundle_dir = env::temp_dir().join("gshell-bundle-gs-dryrun000000");
@@ -1877,6 +1890,16 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
                 None
             },
             orca_bot_runtime_id: orca_bot_active.then(|| "gshell-orca-bot-dryrun".to_string()),
+            git_cred_uds: if !cfg!(target_os = "macos") && git_cred_active {
+                Some(dry_bundle_dir.join("git-cred.sock"))
+            } else {
+                None
+            },
+            git_cred_tcp: if cfg!(target_os = "macos") && git_cred_active {
+                Some("127.0.0.1:0".parse().expect("valid loopback addr"))
+            } else {
+                None
+            },
             hmac_secret: "0".repeat(64),
             socket_path,
             standalone_proxy: None,
@@ -1886,6 +1909,7 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
             standalone_kube_proxy: None,
             standalone_orca_bot_rpc: None,
             standalone_orca_bot_mcp: None,
+            standalone_git_cred: None,
             standalone_dir: None,
             deregistered: true,
         }
@@ -2375,6 +2399,8 @@ pub fn execute_run(opts: RunOptions, telemetry: &TelemetryHandle) -> Result<i32,
         } else {
             None
         },
+        git_cred_uds_host: session.git_cred_uds.clone(),
+        macos_git_cred_addr: session.git_cred_tcp,
         guest_proxy_port: 3128,
         hmac_secret: session.hmac_secret.clone(),
         extra_deny_paths: resolved.extra_deny_paths,
@@ -2640,6 +2666,30 @@ fn start_standalone_session(
         } else {
             (None, None, None, None, None)
         };
+        let (standalone_git_cred, git_cred_tcp) = if flags.git_cred_enabled()
+            && policy.git_credentials.enabled
+        {
+            match start_tcp_git_cred_bridge(
+                addr,
+                GitCredConfig::new(
+                    sandbox_id.clone(),
+                    hmac_secret.clone(),
+                    policy.git_credentials.clone(),
+                ),
+                None,
+            ) {
+                Ok(h) => {
+                    let b = h.local_tcp_addr();
+                    (Some(h), b)
+                }
+                Err(err) => {
+                    tracing::warn!(sandbox_id = %sandbox_id, error = %err, "failed starting standalone TCP git-cred");
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
         Ok(ActiveSession {
             sandbox_id,
             egress_uds: None,
@@ -2658,6 +2708,8 @@ fn start_standalone_session(
             orca_bot_mcp_uds: None,
             orca_bot_mcp_tcp,
             orca_bot_runtime_id,
+            git_cred_uds: None,
+            git_cred_tcp,
             hmac_secret,
             socket_path: socket_path.to_path_buf(),
             standalone_proxy: Some(handle),
@@ -2667,6 +2719,7 @@ fn start_standalone_session(
             standalone_kube_proxy,
             standalone_orca_bot_rpc,
             standalone_orca_bot_mcp,
+            standalone_git_cred,
             standalone_dir: None,
             deregistered: false,
         })
@@ -2874,6 +2927,31 @@ fn start_standalone_session(
         } else {
             (None, None, None, None, None)
         };
+        let (standalone_git_cred, git_cred_uds) = if flags.git_cred_enabled()
+            && policy.git_credentials.enabled
+        {
+            let gc_sock = dir.join("git-cred.sock");
+            match start_uds_git_cred_bridge(
+                &gc_sock,
+                GitCredConfig::new(
+                    sandbox_id.clone(),
+                    hmac_secret.clone(),
+                    policy.git_credentials.clone(),
+                ),
+                None,
+            ) {
+                Ok(h) => {
+                    let p = h.uds_path().map(Path::to_path_buf).or(Some(gc_sock));
+                    (Some(h), p)
+                }
+                Err(err) => {
+                    tracing::warn!(sandbox_id = %sandbox_id, error = %err, "failed starting standalone UDS git-cred");
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
         Ok(ActiveSession {
             sandbox_id,
             egress_uds: actual_uds,
@@ -2892,6 +2970,8 @@ fn start_standalone_session(
             orca_bot_mcp_uds,
             orca_bot_mcp_tcp: None,
             orca_bot_runtime_id,
+            git_cred_uds,
+            git_cred_tcp: None,
             hmac_secret,
             socket_path: socket_path.to_path_buf(),
             standalone_proxy: Some(handle),
@@ -2901,6 +2981,7 @@ fn start_standalone_session(
             standalone_kube_proxy,
             standalone_orca_bot_rpc,
             standalone_orca_bot_mcp,
+            standalone_git_cred,
             standalone_dir: Some(dir),
             deregistered: false,
         })
@@ -2974,6 +3055,8 @@ fn start_daemon_session(
             orca_bot_mcp_uds,
             orca_bot_mcp_tcp,
             orca_bot_runtime_id,
+            git_cred_uds,
+            git_cred_tcp,
         } => {
             tracing::debug!(
                 sandbox_id = %sandbox_id,
@@ -3042,6 +3125,13 @@ fn start_daemon_session(
                 })?),
                 None => None,
             };
+            let parsed_gc_tcp =
+                match git_cred_tcp {
+                    Some(addr_str) => Some(addr_str.parse::<SocketAddr>().map_err(|e| {
+                        format!("invalid git_cred_tcp '{addr_str}' from gshelld: {e}")
+                    })?),
+                    None => None,
+                };
             Ok(ActiveSession {
                 sandbox_id,
                 egress_uds: egress_uds.map(PathBuf::from),
@@ -3060,6 +3150,8 @@ fn start_daemon_session(
                 orca_bot_mcp_uds: orca_bot_mcp_uds.map(PathBuf::from),
                 orca_bot_mcp_tcp: parsed_ob_mcp_tcp,
                 orca_bot_runtime_id,
+                git_cred_uds: git_cred_uds.map(PathBuf::from),
+                git_cred_tcp: parsed_gc_tcp,
                 hmac_secret,
                 socket_path: socket_path.to_path_buf(),
                 standalone_proxy: None,
@@ -3069,6 +3161,7 @@ fn start_daemon_session(
                 standalone_kube_proxy: None,
                 standalone_orca_bot_rpc: None,
                 standalone_orca_bot_mcp: None,
+                standalone_git_cred: None,
                 standalone_dir: None,
                 deregistered: false,
             })

@@ -93,6 +93,12 @@ pub struct SandboxCompileInput {
     /// Resolved host Orca CLI executable passed to guest trampoline for non-MCP commands.
     #[serde(default)]
     pub orca_bot_real_cli: Option<String>,
+    /// Optional host Unix domain socket path for the git credential proxy (Linux).
+    #[serde(default)]
+    pub git_cred_uds_host: Option<PathBuf>,
+    /// Optional host TCP socket address for the git credential proxy (macOS).
+    #[serde(default)]
+    pub macos_git_cred_addr: Option<SocketAddr>,
     /// Guest loopback TCP port listened on by `gshell-guest`.
     pub guest_proxy_port: u16,
     /// Per-sandbox 256-bit HMAC secret shared with `gshell-guest`.
@@ -404,6 +410,12 @@ fn build_sanitized_env(
                 mcp_addr.to_string(),
             );
         }
+        if let Some(gc_addr) = input.macos_git_cred_addr {
+            env_map.insert(
+                "GSHELL_GIT_CRED_UPSTREAM_TCP".to_string(),
+                gc_addr.to_string(),
+            );
+        }
     } else {
         env_map.insert(
             "GSHELL_UPSTREAM_UDS".to_string(),
@@ -443,6 +455,12 @@ fn build_sanitized_env(
             env_map.insert(
                 "GSHELL_ORCA_BOT_MCP_UPSTREAM_UDS".to_string(),
                 resolve_guest_uds(&input.orca_bot_mcp_uds_host, "orca-bot-mcp.sock"),
+            );
+        }
+        if input.git_cred_uds_host.is_some() {
+            env_map.insert(
+                "GSHELL_GIT_CRED_UPSTREAM_UDS".to_string(),
+                resolve_guest_uds(&input.git_cred_uds_host, "git-cred.sock"),
             );
         }
     }
@@ -696,6 +714,11 @@ pub fn compile_linux_runsc(
         &mut mounts,
         &input.orca_bot_mcp_uds_host,
         "/run/gshell/orca-bot-mcp.sock",
+    );
+    push_fallback_uds_mount(
+        &mut mounts,
+        &input.git_cred_uds_host,
+        "/run/gshell/git-cred.sock",
     );
 
     if let Some(host_shim) = &input.guest_shim_host {
@@ -966,6 +989,8 @@ pub fn compile_linux_exec_process(
         "GSHELL_ORCA_BOT_MCP_UPSTREAM_TCP",
         "GSHELL_ORCA_BOT_RUNTIME_ID",
         "GSHELL_ORCA_REAL_CLI",
+        "GSHELL_GIT_CRED_UPSTREAM_UDS",
+        "GSHELL_GIT_CRED_UPSTREAM_TCP",
         "GSHELL_LOCAL_FORWARDS",
     ];
 
@@ -1163,6 +1188,12 @@ pub fn compile_macos_sentrydarwin(
                 "(allow network-outbound (remote tcp \"{escaped_mcp}\"))\n"
             ));
         }
+        if let Some(gc_addr) = input.macos_git_cred_addr {
+            let escaped_gc = escape_sbpl_str(&gc_addr.to_string())?;
+            sb.push_str(&format!(
+                "(allow network-outbound (remote tcp \"{escaped_gc}\"))\n"
+            ));
+        }
 
         // 2. Host write confinement.
         sb.push_str("(deny file-write*)\n");
@@ -1286,6 +1317,8 @@ mod tests {
             macos_orca_bot_mcp_addr: None,
             orca_bot_runtime_id: None,
             orca_bot_real_cli: None,
+            git_cred_uds_host: None,
+            macos_git_cred_addr: None,
             guest_proxy_port: 18080,
             hmac_secret: "secret123".to_string(),
             extra_deny_paths: Vec::new(),

@@ -40,6 +40,7 @@ const GUEST_KUBECONFIG_LIVE_SEED: &str = "/run/gshell/kube-seed/kubeconfig.seed"
 const GUEST_KUBECONFIG_LIVE_DIR: &str = "/run/gshell/kube-seed";
 const GUEST_KUBE_PORT_PLACEHOLDER: &str = "__GSHELL_KUBE_PORT__";
 const GUEST_GIT_SIGN_TRAMPOLINE: &str = "/run/gshell/gshell-git-sign";
+const GUEST_GIT_CRED_TRAMPOLINE: &str = "/run/gshell/gshell-git-cred";
 const GUEST_SESSION_ENV_PATH: &str = "/run/gshell/session-env";
 const GUEST_PERSIST_READY_PATH: &str = "/run/gshell/persist-ready";
 const WNOHANG: i32 = 1;
@@ -145,6 +146,11 @@ enum GuestMode {
         /// Raw arguments passed by git (`gpg.program` / `gpg.ssh.program`).
         args: Vec<String>,
     },
+    /// Host-side HTTPS git credential proxy client (`--git-credential [args...]`).
+    GitCred {
+        /// Raw arguments passed by git (`get`, `store`, or `erase`).
+        args: Vec<String>,
+    },
     /// Host-side Orca bot MCP execution client (`--orca-bot-mcp [args...]`).
     OrcaBotMcp {
         /// Raw arguments passed by the guest Orca trampoline (`mcp connect|exec ...`).
@@ -183,6 +189,11 @@ where
     let raw: Vec<String> = args.into_iter().collect();
     if raw.first().map(String::as_str) == Some("--git-sign") {
         return Ok(GuestMode::GitSign {
+            args: raw[1..].to_vec(),
+        });
+    }
+    if raw.first().map(String::as_str) == Some("--git-credential") {
+        return Ok(GuestMode::GitCred {
             args: raw[1..].to_vec(),
         });
     }
@@ -458,6 +469,14 @@ fn git_sign_upstream_from_env() -> Result<Option<UpstreamTarget>, String> {
     mcp_upstream_from_values(
         env::var("GSHELL_GIT_SIGN_UPSTREAM_UDS").ok().as_deref(),
         env::var("GSHELL_GIT_SIGN_UPSTREAM_TCP").ok().as_deref(),
+    )
+}
+
+/// Resolves the optional host git credential proxy upstream from `GSHELL_GIT_CRED_UPSTREAM_*`.
+fn git_cred_upstream_from_env() -> Result<Option<UpstreamTarget>, String> {
+    mcp_upstream_from_values(
+        env::var("GSHELL_GIT_CRED_UPSTREAM_UDS").ok().as_deref(),
+        env::var("GSHELL_GIT_CRED_UPSTREAM_TCP").ok().as_deref(),
     )
 }
 
@@ -1110,13 +1129,22 @@ fn run_git_sign(args: &[String]) -> Result<i32, String> {
 
 /// Writes the `0755` `/run/gshell/gshell-git-sign` trampoline invoking `gshell-guest --git-sign`.
 fn write_git_sign_trampoline(path: &Path, debug: bool) -> Option<String> {
+    write_guest_trampoline(path, "--git-sign", "git-sign", debug)
+}
+
+/// Writes the `0755` `/run/gshell/gshell-git-cred` trampoline invoking `gshell-guest --git-credential`.
+fn write_git_cred_trampoline(path: &Path, debug: bool) -> Option<String> {
+    write_guest_trampoline(path, "--git-credential", "git-cred", debug)
+}
+
+fn write_guest_trampoline(path: &Path, flag: &str, label: &str, debug: bool) -> Option<String> {
     use std::os::unix::fs::PermissionsExt;
 
     let exe = match env::current_exe() {
         Ok(p) => p,
         Err(err) => {
             if debug {
-                eprintln!("gshell-guest: warning: cannot resolve current_exe for git-sign: {err}");
+                eprintln!("gshell-guest: warning: cannot resolve current_exe for {label}: {err}");
             }
             return None;
         }
@@ -1125,11 +1153,11 @@ fn write_git_sign_trampoline(path: &Path, debug: bool) -> Option<String> {
         let _ = fs::create_dir_all(parent);
     }
     let exe_quoted = exe.to_string_lossy().replace('\'', "'\\''");
-    let script = format!("#!/bin/sh\nexec '{exe_quoted}' --git-sign \"$@\"\n");
+    let script = format!("#!/bin/sh\nexec '{exe_quoted}' {flag} \"$@\"\n");
     if let Err(err) = fs::write(path, script.as_bytes()) {
         if debug {
             eprintln!(
-                "gshell-guest: warning: failed writing git-sign trampoline {}: {err}",
+                "gshell-guest: warning: failed writing {label} trampoline {}: {err}",
                 path.display()
             );
         }
@@ -1144,6 +1172,188 @@ fn write_git_sign_trampoline(path: &Path, debug: bool) -> Option<String> {
         }
     }
     Some(path.to_string_lossy().into_owned())
+}
+
+fn parse_git_cred_stdin(raw: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let mut protocol = None;
+    let mut host = None;
+    let mut path = None;
+    for line in raw.lines() {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            match k {
+                "protocol" if !v.is_empty() => protocol = Some(v.to_string()),
+                "host" if !v.is_empty() => host = Some(v.to_string()),
+                "path" if !v.is_empty() => path = Some(v.to_string()),
+                _ => {}
+            }
+        }
+    }
+    (protocol, host, path)
+}
+
+fn json_find_value_start<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let mut search = json;
+    while let Some(pos) = search.find(&needle) {
+        let after_key = &search[pos + needle.len()..];
+        let trimmed = after_key.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            return Some(after_colon.trim_start());
+        }
+        search = after_key;
+    }
+    None
+}
+
+fn json_extract_bool(json: &str, key: &str) -> Option<bool> {
+    let val = json_find_value_start(json, key)?;
+    if val.starts_with("true") {
+        Some(true)
+    } else if val.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn json_extract_string(json: &str, key: &str) -> Option<String> {
+    let val = json_find_value_start(json, key)?;
+    let mut chars = val.chars();
+    if chars.next()? != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000c}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        hex.push(chars.next()?);
+                    }
+                    let code = u16::from_str_radix(&hex, 16).ok()?;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if chars.next()? != '\\' || chars.next()? != 'u' {
+                            return None;
+                        }
+                        let mut hex2 = String::with_capacity(4);
+                        for _ in 0..4 {
+                            hex2.push(chars.next()?);
+                        }
+                        let low = u16::from_str_radix(&hex2, 16).ok()?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return None;
+                        }
+                        let combined =
+                            0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                        out.push(char::from_u32(combined)?);
+                    } else {
+                        out.push(char::from_u32(code as u32)?);
+                    }
+                }
+                _ => return None,
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+fn run_git_cred_with_addr(
+    addr: &str,
+    args: &[String],
+    stdin_raw: &str,
+) -> Result<Option<String>, String> {
+    let action = args.first().map(String::as_str).unwrap_or("");
+    match action {
+        "store" | "erase" => return Ok(None),
+        "get" => {}
+        other => {
+            return Err(format!(
+                "unsupported git credential action '{other}' (expected get, store, or erase)"
+            ));
+        }
+    }
+    let (protocol, host, path) = parse_git_cred_stdin(stdin_raw);
+    let protocol = protocol.ok_or_else(|| "git credential request missing protocol".to_string())?;
+    if !protocol.eq_ignore_ascii_case("https") {
+        return Err(format!(
+            "git credential proxy only permits https protocol (got '{protocol}')"
+        ));
+    }
+    let host = host.ok_or_else(|| "git credential request missing host".to_string())?;
+    let path_field = match path {
+        Some(p) => format!(",\"path\":\"{}\"", json_escape(&p)),
+        None => String::new(),
+    };
+    let req = format!(
+        "{{\"action\":\"get\",\"protocol\":\"https\",\"host\":\"{}\"{}}}\n",
+        json_escape(&host),
+        path_field
+    );
+    let mut stream = TcpStream::connect(addr)
+        .map_err(|e| format!("failed connecting to git-cred proxy {addr}: {e}"))?;
+    let _ = stream.set_nodelay(true);
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("failed sending git-cred request: {e}"))?;
+    let resp = read_line_bounded(&mut stream, 16 * 1024)?;
+    if json_extract_bool(&resp, "ok") == Some(true) {
+        let user = json_extract_string(&resp, "username")
+            .ok_or_else(|| "git-cred response missing username".to_string())?;
+        let pass = json_extract_string(&resp, "password")
+            .ok_or_else(|| "git-cred response missing password".to_string())?;
+        if user.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+            || pass.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err("git-cred response contained control character".to_string());
+        }
+        Ok(Some(format!(
+            "protocol=https\nhost={host}\nusername={user}\npassword={pass}\n\n"
+        )))
+    } else {
+        let msg = json_extract_string(&resp, "message")
+            .unwrap_or_else(|| "git credential lookup denied or unavailable".to_string());
+        Err(msg)
+    }
+}
+
+fn run_git_cred(args: &[String]) -> Result<i32, String> {
+    let action = args.first().map(String::as_str).unwrap_or("");
+    if action == "store" || action == "erase" {
+        return Ok(0);
+    }
+    let addr = env::var("GSHELL_GIT_CRED_LOCAL_ADDR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            "missing GSHELL_GIT_CRED_LOCAL_ADDR (git credential proxy unavailable)".to_string()
+        })?;
+    let mut stdin = io::stdin().lock();
+    let bytes = read_to_vec_bounded(&mut stdin, 16 * 1024, "git credential stdin")?;
+    let raw = String::from_utf8(bytes)
+        .map_err(|_| "git credential stdin must be valid UTF-8".to_string())?;
+    if let Some(out) = run_git_cred_with_addr(&addr, args, &raw)? {
+        let mut stdout = io::stdout().lock();
+        stdout
+            .write_all(out.as_bytes())
+            .and_then(|()| stdout.flush())
+            .map_err(|e| format!("failed writing git credential stdout: {e}"))?;
+    }
+    Ok(0)
 }
 
 /// Validates a declarative MCP server identifier (`[A-Za-z0-9._-]{1,64}`, not `.`/`..`).
@@ -1512,12 +1722,35 @@ fn xdg_env_for_agent_dot(
 ///
 /// Copies read-only seed files from `/run/gshell/*.seed` onto the ephemeral `/root`
 /// `tmpfs` so atomic `rename()` succeeds without `EBUSY` and host files stay untouched.
+fn collect_credential_urls(gitconfig_content: &str) -> Vec<String> {
+    let mut urls = vec![
+        "https://github.com".to_string(),
+        "https://gist.github.com".to_string(),
+    ];
+    for line in gitconfig_content.lines() {
+        let trimmed = line.trim();
+        if trimmed.len() > 14
+            && trimmed[..12].eq_ignore_ascii_case("[credential ")
+            && trimmed.ends_with(']')
+        {
+            let inner = trimmed[12..trimmed.len() - 1].trim();
+            if let Some(url) = inner.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                if !url.is_empty() && !urls.iter().any(|u| u.eq_ignore_ascii_case(url)) {
+                    urls.push(url.to_string());
+                }
+            }
+        }
+    }
+    urls
+}
+
 fn seed_guest_home_files_from(
     home_dir: &Path,
     claude_seed: &Path,
     gitconfig_seed: &Path,
     git_sign_program: Option<&str>,
     git_sign_format: Option<&str>,
+    git_cred_program: Option<&str>,
     debug: bool,
 ) {
     use std::os::unix::fs::PermissionsExt;
@@ -1570,9 +1803,21 @@ fn seed_guest_home_files_from(
         } else {
             String::new()
         };
-        content.push_str(
-            "\n[safe]\n\tdirectory = *\n[credential]\n\thelper =\n\thelper = !gh auth git-credential\n",
-        );
+        if let Some(cred_prog) = git_cred_program {
+            let urls = collect_credential_urls(&content);
+            content.push_str(&format!(
+                "\n[safe]\n\tdirectory = *\n[credential]\n\thelper =\n\thelper = {cred_prog}\n"
+            ));
+            for url in urls {
+                content.push_str(&format!(
+                    "[credential \"{url}\"]\n\thelper =\n\thelper = {cred_prog}\n"
+                ));
+            }
+        } else {
+            content.push_str(
+                "\n[safe]\n\tdirectory = *\n[credential]\n\thelper =\n\thelper = !gh auth git-credential\n",
+            );
+        }
         if let Some(prog) = git_sign_program {
             let needs_ssh_format =
                 git_sign_format == Some("ssh") && !content.contains("format = ssh");
@@ -1673,6 +1918,8 @@ const FORBIDDEN_SESSION_ENV_KEYS: &[&str] = &[
     "GSHELL_ORCA_BOT_RPC_UPSTREAM_TCP",
     "GSHELL_ORCA_BOT_MCP_UPSTREAM_UDS",
     "GSHELL_ORCA_BOT_MCP_UPSTREAM_TCP",
+    "GSHELL_GIT_CRED_UPSTREAM_UDS",
+    "GSHELL_GIT_CRED_UPSTREAM_TCP",
     "GSHELL_LOCAL_FORWARDS",
 ];
 
@@ -1753,6 +2000,7 @@ struct GuestRuntime {
     mcp_local_addr: Option<String>,
     mcp_gw_local_addr: Option<String>,
     git_sign_local_addr: Option<String>,
+    git_cred_local_addr: Option<String>,
     kubeconfig_path: Option<String>,
     orca_bot_cli: Option<String>,
     orca_bot_user_data_path: Option<String>,
@@ -1768,6 +2016,7 @@ struct GuestRuntime {
     _mcp: Option<bridge::BridgeHandle>,
     _mcp_gw: Option<bridge::BridgeHandle>,
     _git_sign: Option<bridge::BridgeHandle>,
+    _git_cred: Option<bridge::BridgeHandle>,
     _kube: Option<bridge::BridgeHandle>,
     _kube_watcher: Option<KubeSeedWatcher>,
     _orca_bot_rpc: Option<bridge::UdsBridgeHandle>,
@@ -1783,6 +2032,7 @@ fn start_bridges_and_seed() -> Result<GuestRuntime, String> {
     let mcp_upstream = mcp_upstream_from_env()?;
     let mcp_gw_upstream = mcp_gateway_upstream_from_env()?;
     let git_sign_upstream = git_sign_upstream_from_env()?;
+    let git_cred_upstream = git_cred_upstream_from_env()?;
     let kube_upstream = kube_upstream_from_env()?;
     let orca_bot_rpc_upstream = orca_bot_rpc_upstream_from_env()?;
     let orca_bot_mcp_upstream = orca_bot_mcp_upstream_from_env()?;
@@ -1839,6 +2089,18 @@ fn start_bridges_and_seed() -> Result<GuestRuntime, String> {
             upstream: gs_up,
             hmac_secret: hmac_secret.clone(),
             purpose: secure_channel::PURPOSE_GIT_SIGN,
+            debug,
+        })?)
+    } else {
+        None
+    };
+
+    let git_cred_bridge_handle = if let Some(gc_up) = git_cred_upstream {
+        Some(bridge::spawn_mcp_bridge(McpLocalBridgeConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            upstream: gc_up,
+            hmac_secret: hmac_secret.clone(),
+            purpose: secure_channel::PURPOSE_GIT_CRED,
             debug,
         })?)
     } else {
@@ -1942,6 +2204,11 @@ fn start_bridges_and_seed() -> Result<GuestRuntime, String> {
     } else {
         None
     };
+    let git_cred_prog = if git_cred_bridge_handle.is_some() {
+        write_git_cred_trampoline(Path::new(GUEST_GIT_CRED_TRAMPOLINE), debug)
+    } else {
+        None
+    };
     let git_sign_format = env::var("GSHELL_GIT_SIGN_FORMAT").ok();
     seed_guest_home_files_from(
         Path::new(&guest_home),
@@ -1949,6 +2216,7 @@ fn start_bridges_and_seed() -> Result<GuestRuntime, String> {
         Path::new(GUEST_GITCONFIG_SEED),
         git_sign_prog.as_deref(),
         git_sign_format.as_deref(),
+        git_cred_prog.as_deref(),
         debug,
     );
     let (kubeconfig_path, kube_watcher) = if let Some(ref h) = kube_bridge_handle {
@@ -1996,6 +2264,9 @@ fn start_bridges_and_seed() -> Result<GuestRuntime, String> {
     let git_sign_local_addr = git_sign_bridge_handle
         .as_ref()
         .map(|h| h.local_addr().to_string());
+    let git_cred_local_addr = git_cred_bridge_handle
+        .as_ref()
+        .map(|h| h.local_addr().to_string());
     let orca_bot_mcp_local_addr = orca_bot_mcp_handle
         .as_ref()
         .map(|h| h.local_addr().to_string());
@@ -2006,6 +2277,7 @@ fn start_bridges_and_seed() -> Result<GuestRuntime, String> {
         mcp_local_addr,
         mcp_gw_local_addr,
         git_sign_local_addr,
+        git_cred_local_addr,
         kubeconfig_path,
         orca_bot_cli,
         orca_bot_user_data_path,
@@ -2021,6 +2293,7 @@ fn start_bridges_and_seed() -> Result<GuestRuntime, String> {
         _mcp: mcp_bridge_handle,
         _mcp_gw: mcp_gw_bridge_handle,
         _git_sign: git_sign_bridge_handle,
+        _git_cred: git_cred_bridge_handle,
         _kube: kube_bridge_handle,
         _kube_watcher: kube_watcher,
         _orca_bot_rpc: orca_bot_rpc_handle,
@@ -2039,6 +2312,7 @@ fn spawn_and_wait_guest_child(
     mcp_local_addr: Option<&str>,
     mcp_gw_local_addr: Option<&str>,
     git_sign_local_addr: Option<&str>,
+    git_cred_local_addr: Option<&str>,
     kubeconfig_path: Option<&str>,
     sandbox_id: Option<&str>,
     agent_env: Option<&str>,
@@ -2082,6 +2356,9 @@ fn spawn_and_wait_guest_child(
     }
     if let Some(addr) = git_sign_local_addr {
         command.env("GSHELL_GIT_SIGN_LOCAL_ADDR", addr);
+    }
+    if let Some(addr) = git_cred_local_addr {
+        command.env("GSHELL_GIT_CRED_LOCAL_ADDR", addr);
     }
     if let Some(kc) = kubeconfig_path {
         command.env("KUBECONFIG", kc);
@@ -2209,6 +2486,7 @@ fn run() -> Result<i32, String> {
         }
         GuestMode::McpStdio { addr, server } => run_mcp_stdio(addr, server),
         GuestMode::GitSign { args } => run_git_sign(&args),
+        GuestMode::GitCred { args } => run_git_cred(&args),
         GuestMode::OrcaBotMcp { args } => run_orca_bot_mcp(&args),
         GuestMode::PersistInit => {
             use std::os::unix::fs::PermissionsExt;
@@ -2245,6 +2523,9 @@ fn run() -> Result<i32, String> {
             }
             if let Some(ref addr) = rt.git_sign_local_addr {
                 pairs.push(("GSHELL_GIT_SIGN_LOCAL_ADDR", addr.clone()));
+            }
+            if let Some(ref addr) = rt.git_cred_local_addr {
+                pairs.push(("GSHELL_GIT_CRED_LOCAL_ADDR", addr.clone()));
             }
             if let Some(ref kc) = rt.kubeconfig_path {
                 pairs.push(("KUBECONFIG", kc.clone()));
@@ -2316,6 +2597,7 @@ fn run() -> Result<i32, String> {
                 lookup("GSHELL_MCP_LOCAL_ADDR"),
                 lookup("GSHELL_MCP_GATEWAY_LOCAL_ADDR"),
                 lookup("GSHELL_GIT_SIGN_LOCAL_ADDR"),
+                lookup("GSHELL_GIT_CRED_LOCAL_ADDR"),
                 lookup("KUBECONFIG"),
                 lookup("GSHELL_SANDBOX_ID"),
                 lookup("GSHELL_AGENT"),
@@ -2343,6 +2625,7 @@ fn run() -> Result<i32, String> {
                 rt.mcp_local_addr.as_deref(),
                 rt.mcp_gw_local_addr.as_deref(),
                 rt.git_sign_local_addr.as_deref(),
+                rt.git_cred_local_addr.as_deref(),
                 rt.kubeconfig_path.as_deref(),
                 Some(&rt.sandbox_id),
                 agent_env.as_deref(),
@@ -2519,6 +2802,7 @@ mod tests {
             &git_seed,
             Some("/run/gshell/gshell-git-sign"),
             Some("ssh"),
+            None,
             false,
         );
 
@@ -2555,7 +2839,7 @@ mod tests {
 
         // Existing files must not be overwritten.
         fs::write(&dst_claude, b"{\"custom\":true}").expect("overwrite");
-        seed_guest_home_files_from(&home, &claude_seed, &git_seed, None, None, false);
+        seed_guest_home_files_from(&home, &claude_seed, &git_seed, None, None, None, false);
         assert_eq!(
             fs::read_to_string(&dst_claude).expect("re-read"),
             "{\"custom\":true}"
@@ -3172,6 +3456,108 @@ mod tests {
         .expect_err("expected ERR rejection");
         assert!(err.contains("ERR denied"), "{err}");
         srv.join().expect("join");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_git_cred_client_roundtrip_escapes_and_gitconfig_overrides() {
+        use std::net::TcpListener;
+
+        let base = PathBuf::from(format!("/tmp/gc-guest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        fs::create_dir_all(&home).expect("mkdir home");
+        let git_seed = base.join("gitconfig.seed");
+        fs::write(
+            &git_seed,
+            "[credential \"https://github.com\"]\n\thelper = !/usr/bin/gh auth git-credential\n[credential \"https://git.corp.local\"]\n\thelper = store\n",
+        )
+        .expect("write git seed");
+        seed_guest_home_files_from(
+            &home,
+            &base.join("missing.json"),
+            &git_seed,
+            None,
+            None,
+            Some("/run/gshell/gshell-git-cred"),
+            false,
+        );
+        let gc_txt = fs::read_to_string(home.join(".gitconfig")).expect("read gitconfig");
+        assert!(gc_txt.contains("[credential]\n\thelper =\n\thelper = /run/gshell/gshell-git-cred"));
+        assert!(gc_txt.contains(
+            "[credential \"https://github.com\"]\n\thelper =\n\thelper = /run/gshell/gshell-git-cred"
+        ));
+        assert!(gc_txt.contains(
+            "[credential \"https://gist.github.com\"]\n\thelper =\n\thelper = /run/gshell/gshell-git-cred"
+        ));
+        assert!(gc_txt.contains(
+            "[credential \"https://git.corp.local\"]\n\thelper =\n\thelper = /run/gshell/gshell-git-cred"
+        ));
+
+        // store and erase are no-ops.
+        assert_eq!(
+            run_git_cred_with_addr("127.0.0.1:1", &["store".to_string()], "").expect("store"),
+            None
+        );
+        assert_eq!(
+            run_git_cred_with_addr("127.0.0.1:1", &["erase".to_string()], "").expect("erase"),
+            None
+        );
+
+        // Non-HTTPS rejected.
+        assert!(run_git_cred_with_addr(
+            "127.0.0.1:1",
+            &["get".to_string()],
+            "protocol=http\nhost=github.com\n\n"
+        )
+        .is_err());
+
+        // Mock TCP roundtrip with escaped quote in password.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let line = read_line_bounded(&mut s, 4096).expect("read");
+            assert!(line.contains("\"action\":\"get\""), "{line}");
+            assert!(line.contains("\"host\":\"github.com\""), "{line}");
+            s.write_all(
+                b"{\"ok\":true,\"username\":\"x-access-token\",\"password\":\"tok\\\"123\"}\n",
+            )
+            .expect("write");
+            s.flush().expect("flush");
+        });
+        let out = run_git_cred_with_addr(
+            &addr,
+            &["get".to_string()],
+            "protocol=https\nhost=github.com\n\n",
+        )
+        .expect("get ok")
+        .expect("stdout payload");
+        assert_eq!(
+            out,
+            "protocol=https\nhost=github.com\nusername=x-access-token\npassword=tok\"123\n\n"
+        );
+        srv.join().expect("join");
+
+        // Error response propagates message.
+        let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind2");
+        let addr2 = listener2.local_addr().expect("addr2").to_string();
+        let srv2 = thread::spawn(move || {
+            let (mut s, _) = listener2.accept().expect("accept2");
+            let _ = read_line_bounded(&mut s, 4096);
+            s.write_all(b"{\"ok\":false,\"code\":\"host_denied\",\"message\":\"denied host\"}\n")
+                .expect("write2");
+            s.flush().expect("flush2");
+        });
+        let err = run_git_cred_with_addr(
+            &addr2,
+            &["get".to_string()],
+            "protocol=https\nhost=evil.example\n\n",
+        )
+        .expect_err("expected error");
+        assert!(err.contains("denied host"), "{err}");
+        srv2.join().expect("join2");
 
         let _ = fs::remove_dir_all(&base);
     }

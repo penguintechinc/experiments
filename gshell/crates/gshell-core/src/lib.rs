@@ -8,6 +8,7 @@ pub mod agent;
 pub mod compiler;
 pub mod crypto;
 pub mod flags;
+pub mod git_cred;
 pub mod git_sign;
 pub mod host_rootfs;
 pub mod ipc;

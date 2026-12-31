@@ -853,3 +853,13 @@ orca_bot:
     - "browser.*"
     - "vm.*"
     - "mcpServers.connect"
+
+# Host-side Git Credential Proxy (live host token resolution; survives mid-session refreshes).
+# Keeps GH_TOKEN / GITHUB_TOKEN out of guest env and serves HTTPS-only allowlisted hosts.
+git_credentials:
+  enabled: true
+  allow_hosts:
+    - "github.com"
+    - "gist.github.com"
+  deny_hosts: []
+  allow_host_git_credential_fill: false
