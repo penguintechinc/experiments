@@ -181,7 +181,12 @@ export default function Panel() {
                   <Badge tone="accent">+{cw.otherSandboxes.length} worktree sandbox(es)</Badge>
                 )}
                 {cw.inactiveSandboxes > 0 && (
-                  <Badge tone="neutral">{cw.inactiveSandboxes} exited/stopped</Badge>
+                  <>
+                    <Badge tone="neutral">{cw.inactiveSandboxes} exited/stopped</Badge>
+                    <Button size="xs" variant="outline" disabled={busy} onPress={() => send('clean')}>
+                      Clean up exited/stopped
+                    </Button>
+                  </>
                 )}
               </Row>
 
