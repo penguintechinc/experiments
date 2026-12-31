@@ -1,14 +1,14 @@
 # Agentic Assistant — Claude Code Panel Mod
 
 Right-side terminal panel mod for Claude Code displaying live Agentic Assistant
-(`aa-server`) EA/TPM mode status, Kanban board tasks (`assigned_to`), active
+(`aia serve`) EA/TPM mode status, Kanban board tasks (`assigned_to`), active
 cross-pane activities, inbound context handoffs, and recent task notes.
 
 ## Configuration
 
 | Environment Variable | Default | Description |
 | --- | --- | --- |
-| `AGENTIC_ASSISTANT_URL` | `http://127.0.0.1:3847` | Base URL for `aa-server` HTTP bridge |
+| `AGENTIC_ASSISTANT_URL` | `http://127.0.0.1:3847` | Base URL for `aia serve` HTTP bridge |
 | `AA_HTTP_URL` | `http://127.0.0.1:3847` | Fallback base URL override |
 | `AGENTIC_ASSISTANT_POLL_MS` | `10000` | Background polling interval in ms (min `2000`) |
 
