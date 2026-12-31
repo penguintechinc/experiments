@@ -1,5 +1,32 @@
 # gRPC DNS Client Quick Start
 
+## Table of Contents
+
+- [Installation](#installation)
+  - [Python Client](#python-client)
+  - [Go Client](#go-client)
+- [Basic Usage](#basic-usage)
+  - [Python - Single Query](#python---single-query)
+  - [Python - Batch Query](#python---batch-query)
+  - [Go - Single Query](#go---single-query)
+  - [Go - Batch Query](#go---batch-query)
+- [Environment Configuration](#environment-configuration)
+- [Protocol Selection](#protocol-selection)
+  - [Use gRPC (Recommended)](#use-grpc-recommended)
+  - [Use REST (Fallback)](#use-rest-fallback)
+- [Output Formats](#output-formats)
+  - [Default (Human-Readable)](#default-human-readable)
+  - [JSON Output](#json-output)
+- [Performance Tips](#performance-tips)
+- [Troubleshooting](#troubleshooting)
+  - [Connection Refused](#connection-refused)
+  - [Authentication Failed](#authentication-failed)
+  - [Slow Queries](#slow-queries)
+- [Common Commands](#common-commands)
+- [Protocol Comparison](#protocol-comparison)
+- [Next Steps](#next-steps)
+- [Documentation](#documentation)
+
 ## Installation
 
 ### Python Client

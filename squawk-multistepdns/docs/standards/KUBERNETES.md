@@ -2,6 +2,22 @@
 
 Part of [Development Standards](../STANDARDS.md)
 
+## Table of Contents
+
+- [What is K8s, Really?](#what-is-k8s-really)
+- [🚀 Your First Deployment (Step-by-Step)](#-your-first-deployment-step-by-step)
+- [📦 Helm Charts Explained Simply](#-helm-charts-explained-simply)
+- [🎯 Common K8s Patterns We Use](#-common-k8s-patterns-we-use)
+  - [Deployments - Keep Your App Running](#deployments---keep-your-app-running)
+  - [Services - Expose Your App Internally](#services---expose-your-app-internally)
+  - [Ingress - Route External Traffic](#ingress---route-external-traffic)
+- [🔧 Troubleshooting K8s (Common Fixes)](#-troubleshooting-k8s-common-fixes)
+- [📊 Monitoring Your Pods](#-monitoring-your-pods)
+- [💻 Local Development (Testing Before Real K8s)](#-local-development-testing-before-real-k8s)
+- [✅ Before Deploying to Production](#-before-deploying-to-production)
+- [📚 Quick Reference](#-quick-reference)
+- [🎯 Key Principles](#-key-principles)
+
 ## What is K8s, Really?
 
 Think of Kubernetes like a smart manager for your containers. You tell it "I need 3 copies of my app running," and it makes sure exactly 3 are always up. If one crashes? K8s spins up a new one. Need to update your code? K8s rolls it out without breaking anything. That's the magic.

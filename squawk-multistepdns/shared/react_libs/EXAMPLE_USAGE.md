@@ -2,6 +2,21 @@
 
 This document shows how to refactor existing forms to use the FormBuilder component.
 
+## Table of Contents
+
+- [Example: Users.tsx Refactored](#example-userstsx-refactored)
+  - [Before (Original Implementation - Lines 138-202)](#before-original-implementation---lines-138-202)
+  - [After (Using FormBuilder - Modal Mode)](#after-using-formbuilder---modal-mode)
+- [Inline Mode Example](#inline-mode-example)
+  - [Editing User Profile](#editing-user-profile)
+- [Advanced Examples](#advanced-examples)
+  - [Custom Validation](#custom-validation)
+  - [Conditional Fields (onChange Handler)](#conditional-fields-onchange-handler)
+  - [Radio Buttons](#radio-buttons)
+  - [Checkbox](#checkbox)
+  - [Date/Time Fields](#datetime-fields)
+- [Migration Checklist](#migration-checklist)
+
 ## Example: Users.tsx Refactored
 
 ### Before (Original Implementation - Lines 138-202)

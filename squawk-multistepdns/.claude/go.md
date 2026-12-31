@@ -1,5 +1,18 @@
 # Go Language Standards
 
+## Table of Contents
+
+- [⚠️ CRITICAL RULES](#-critical-rules)
+- [Version Requirements](#version-requirements)
+- [When to Use Go](#when-to-use-go)
+- [Database Requirements](#database-requirements)
+- [High-Performance Networking](#high-performance-networking)
+  - [XDP/AF_XDP Guidance](#xdpaf_xdp-guidance)
+- [Concurrency Patterns](#concurrency-patterns)
+- [Linting Requirements](#linting-requirements)
+- [Build & Docker Standards](#build--docker-standards)
+- [Testing Requirements](#testing-requirements)
+
 ## ⚠️ CRITICAL RULES
 
 **ONLY use Go for high-traffic, performance-critical applications:**

@@ -1,5 +1,38 @@
 # Agent 3: DNS Server & Infrastructure - Deliverables
 
+## Table of Contents
+
+- [Summary](#summary)
+- [Files Created](#files-created)
+  - [DNS Server Core Application](#dns-server-core-application)
+  - [Manager Backend Infrastructure](#manager-backend-infrastructure)
+  - [Test Suites](#test-suites)
+  - [Docker Infrastructure](#docker-infrastructure)
+  - [Tools](#tools)
+  - [Documentation](#documentation)
+- [Key Features Implemented](#key-features-implemented)
+  - [DNS Server](#dns-server)
+  - [Manager Backend Structure](#manager-backend-structure)
+  - [Test Coverage](#test-coverage)
+  - [Docker Infrastructure](#docker-infrastructure-1)
+- [Technical Specifications](#technical-specifications)
+  - [DNS Server Stack](#dns-server-stack)
+  - [Manager Backend Stack](#manager-backend-stack)
+  - [Container Base](#container-base)
+- [Usage](#usage)
+  - [Start All Services](#start-all-services)
+  - [Access Services](#access-services)
+  - [Run Tests](#run-tests)
+  - [Generate Screenshots](#generate-screenshots)
+- [Integration Points](#integration-points)
+  - [For Agent 1 (Manager Backend)](#for-agent-1-manager-backend)
+  - [For Agent 2 (Manager Frontend)](#for-agent-2-manager-frontend)
+- [Compliance](#compliance)
+  - [CLAUDE.md Requirements](#claudemd-requirements)
+  - [Architecture Plan](#architecture-plan)
+- [Next Steps](#next-steps)
+- [Success Criteria](#success-criteria)
+
 ## Summary
 
 Complete implementation of DNS Server application, test scripts, and Docker infrastructure for the Squawk DNS Manager + DNS Server microservices architecture.

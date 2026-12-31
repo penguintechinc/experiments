@@ -5,6 +5,12 @@ description: Use the host-side Safe Read-Only Web Fetch MCP server (`safe_fetch`
 
 # Safe Read-Only Web Fetch (`penguintech-safe-fetch` MCP)
 
+## Table of Contents
+
+- [When to Use](#when-to-use)
+- [Enforced Limitations & Safety Barriers](#enforced-limitations--safety-barriers)
+- [Host Installation](#host-installation)
+
 ## When to Use
 
 - Use `safe_fetch` whenever you need to read documentation, release notes, or web pages on external domains outside the OpenShell sandbox's pre-approved `network_policies` (`*.penguintech.cloud`, `github.com`, package registries, model providers).

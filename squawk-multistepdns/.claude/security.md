@@ -1,5 +1,17 @@
 # Security Standards
 
+## Table of Contents
+
+- [⚠️ CRITICAL RULES](#-critical-rules)
+- [TLS/Encryption Requirements](#tlsencryption-requirements)
+- [Input Validation (Mandatory)](#input-validation-mandatory)
+- [Authentication & Authorization](#authentication--authorization)
+- [Security Scanning (Mandatory Before Commit)](#security-scanning-mandatory-before-commit)
+- [Secrets & Credentials Management](#secrets--credentials-management)
+- [OWASP Top 10 Awareness](#owasp-top-10-awareness)
+- [SSO (Enterprise-Only Feature)](#sso-enterprise-only-feature)
+- [Standard Security Checklist](#standard-security-checklist)
+
 ## ⚠️ CRITICAL RULES
 
 **NEVER:**

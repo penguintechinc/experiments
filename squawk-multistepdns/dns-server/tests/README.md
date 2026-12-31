@@ -2,6 +2,16 @@
 
 This is a streamlined test suite that focuses on **working functionality only**.
 
+## Table of Contents
+
+- [What's Tested](#whats-tested)
+- [What's NOT Tested](#whats-not-tested)
+- [Running Tests](#running-tests)
+  - [Locally](#locally)
+  - [Docker](#docker)
+- [Test Results Expected](#test-results-expected)
+- [Philosophy](#philosophy)
+
 ## What's Tested
 
 ✅ **Core DNS Functionality** (test_dns_core.py)

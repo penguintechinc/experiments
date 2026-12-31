@@ -4,6 +4,21 @@ Welcome to the Penguin Tech standards hub! 🐧 This is your go-to resource for 
 
 > 🚫 **DO NOT MODIFY** this file or any files in `docs/standards/`. These are centralized template standards that will be overwritten when updated. For app-specific documentation, use [`docs/APP_STANDARDS.md`](APP_STANDARDS.md) instead.
 
+## Table of Contents
+
+- [Getting Started](#getting-started)
+- [Standards by Category](#standards-by-category)
+- [The Core Five (Most Important)](#the-core-five-most-important)
+  - [1. Language Selection: Python or Go?](#1-language-selection-python-or-go)
+  - [2. Authentication: Flask-Security-Too](#2-authentication-flask-security-too)
+  - [3. Database: Multi-DB Support by Default](#3-database-multi-db-support-by-default)
+  - [4. API Design: Version Everything](#4-api-design-version-everything)
+  - [5. Testing: Smoke Tests Are Non-Negotiable](#5-testing-smoke-tests-are-non-negotiable)
+- [Pre-Commit Checklist](#pre-commit-checklist)
+- [Keep It Clean: File Size Limits](#keep-it-clean-file-size-limits)
+- [App-Specific Standards](#app-specific-standards)
+- [Need More Details?](#need-more-details)
+
 ## Getting Started
 
 Ready to build something great? Here's your quick-start checklist:

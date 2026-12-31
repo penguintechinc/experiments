@@ -4,6 +4,43 @@ Part of [Development Standards](../STANDARDS.md)
 
 Security isn't about being paranoid—it's about making smart choices so your users can trust you. This guide walks through common threats and how we defend against them.
 
+## Table of Contents
+
+- [Common Vulnerabilities (The Cautionary Tales)](#common-vulnerabilities-the-cautionary-tales)
+  - [The SQL Injection Attack](#the-sql-injection-attack)
+  - [Cross-Site Scripting (XSS) - The Script Injection](#cross-site-scripting-xss---the-script-injection)
+  - [CSRF (Cross-Site Request Forgery) - The Invisible Button Click](#csrf-cross-site-request-forgery---the-invisible-button-click)
+- [Secrets Management - Where Passwords Live](#secrets-management---where-passwords-live)
+- [Token & Secret Hygiene in Scripts and Shell](#token--secret-hygiene-in-scripts-and-shell)
+  - [The Shell History Leak (The Demo Disaster)](#the-shell-history-leak-the-demo-disaster)
+  - [Don't Log Secrets](#dont-log-secrets)
+  - [Quick Checklist Before a Demo or Screen Share](#quick-checklist-before-a-demo-or-screen-share)
+- [Authentication & Authorization](#authentication--authorization)
+  - [OIDC Claims & Scopes - The Universal Standard](#oidc-claims--scopes---the-universal-standard)
+  - [Three-Tier Role System (Deprecated - Use Scopes Instead)](#three-tier-role-system-deprecated---use-scopes-instead)
+  - [OAuth2-Style Scopes (Granular Permissions)](#oauth2-style-scopes-granular-permissions)
+  - [API Client Scopes](#api-client-scopes)
+  - [Tenant Isolation - A Hard Security Boundary](#tenant-isolation---a-hard-security-boundary)
+  - [Session & Token Security](#session--token-security)
+- [Kubernetes Network Security](#kubernetes-network-security)
+  - [Default Deny Inter-Namespace Traffic (All Environments)](#default-deny-inter-namespace-traffic-all-environments)
+  - [No Direct External Access — Ingress/Gateway Only (Beta & Production)](#no-direct-external-access--ingressgateway-only-beta--production)
+  - [Cilium CNI for Network Policy Enforcement](#cilium-cni-for-network-policy-enforcement)
+- [Encryption & TLS](#encryption--tls)
+- [Input Validation - Trust No One](#input-validation---trust-no-one)
+- [Security Scanning Tools](#security-scanning-tools)
+  - [Python Security](#python-security)
+  - [Node.js Security](#nodejs-security)
+  - [Go Security](#go-security)
+  - [General - Dependency Monitoring](#general---dependency-monitoring)
+- [Pre-Deploy Security Checklist](#pre-deploy-security-checklist)
+- [Found a Vulnerability?](#found-a-vulnerability)
+- [Authentication Model by Communication Type](#authentication-model-by-communication-type)
+  - [User → Service: OIDC/OAuth2 with JWT](#user--service-oidcoauth2-with-jwt)
+  - [Service → Service: SPIFFE/SPIRE (Preferred) or OIDC Machine JWTs](#service--service-spiffespire-preferred-or-oidc-machine-jwts)
+  - [Never Rules](#never-rules)
+- [Learn More](#learn-more)
+
 ## Common Vulnerabilities (The Cautionary Tales)
 
 ### The SQL Injection Attack

@@ -2,6 +2,13 @@
 
 A Claude IDE right-side panel mod (`agentic-kanban-panel`) that surfaces live `agentic-kanban` board status, active tasks, review items, and recent agent handoff notes alongside your Claude session.
 
+## Table of Contents
+
+- [Prerequisites](#prerequisites)
+- [Install](#install)
+- [Configuration](#configuration)
+- [Usage](#usage)
+
 ## Prerequisites
 
 Start the local `agentic-kanban` server (default `http://127.0.0.1:3847`):

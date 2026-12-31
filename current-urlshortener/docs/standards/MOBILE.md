@@ -6,6 +6,34 @@ Mobile apps are **not assumed by default**. Only create a mobile app when the pr
 
 > **Important**: Not every project needs a mobile app. If requirements don't mention mobile, don't build one. The standard three-container architecture (WebUI, API, Go backend) does not include a mobile client.
 
+## Table of Contents
+
+- [Quick Decision Flowchart](#quick-decision-flowchart)
+- [🦋 Flutter (Your Default Framework)](#-flutter-your-default-framework)
+  - [Why Flutter?](#why-flutter)
+  - [Technology Stack](#technology-stack)
+- [📐 Platform & Device Support](#-platform--device-support)
+  - [Target Platforms](#target-platforms)
+  - [Form Factors (ALL Required)](#form-factors-all-required)
+  - [Testing Device Matrix](#testing-device-matrix)
+- [🏗️ Project Structure](#-project-structure)
+- [🔌 API Integration](#-api-integration)
+- [🔐 Authentication & Security](#-authentication--security)
+- [🎨 Design & Theming](#-design--theming)
+  - [Layout by Form Factor](#layout-by-form-factor)
+- [🔧 Native Modules (When Flutter Isn't Enough)](#-native-modules-when-flutter-isnt-enough)
+  - [When Native Modules Are Justified](#when-native-modules-are-justified)
+  - [When Native Modules Are NOT Justified](#when-native-modules-are-not-justified)
+  - [Native Module Rules](#native-module-rules)
+  - [Platform Channel Example](#platform-channel-example)
+- [🧪 Testing](#-testing)
+  - [Required Test Coverage](#required-test-coverage)
+  - [Running Tests](#running-tests)
+- [📦 Build & Distribution](#-build--distribution)
+  - [CI Considerations](#ci-considerations)
+- [✅ Pre-Commit Checklist (Mobile)](#-pre-commit-checklist-mobile)
+- [💡 Tips & FAQ](#-tips--faq)
+
 ## Quick Decision Flowchart
 
 ```

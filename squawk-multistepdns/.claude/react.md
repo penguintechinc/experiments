@@ -1,5 +1,19 @@
 # React / Frontend Standards
 
+## Table of Contents
+
+- [⚠️ CRITICAL RULES](#-critical-rules)
+- [Technology Stack](#technology-stack)
+- [Project Structure](#project-structure)
+- [ConsoleVersion Component (MANDATORY)](#consoleversion-component-mandatory)
+- [API Client Integration](#api-client-integration)
+- [Component Patterns](#component-patterns)
+- [Design System](#design-system)
+- [Styling Standards](#styling-standards)
+- [Quality Standards](#quality-standards)
+- [Docker Configuration](#docker-configuration)
+- [Accessibility Requirements](#accessibility-requirements)
+
 ## ⚠️ CRITICAL RULES
 
 - **ReactJS MANDATORY** for all frontend applications - no exceptions

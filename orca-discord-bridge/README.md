@@ -6,6 +6,14 @@ Rust CLI and bridge connecting local Orca bots (`~/.orca/bots/`) to Discord via:
 
 Inspired by `jondmarien/orca-discord-presence` and tracked in `penguintechinc/admin#314`.
 
+## Table of Contents
+
+- [Environment Variables](#environment-variables)
+- [Discord App Permissions](#discord-app-permissions)
+- [Slash Commands & DM Routing](#slash-commands--dm-routing)
+- [Usage](#usage)
+- [Development](#development)
+
 ## Environment Variables
 
 All secrets are read strictly from environment variables (never hardcoded, never passed via CLI arguments):

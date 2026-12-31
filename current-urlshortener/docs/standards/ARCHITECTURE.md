@@ -2,6 +2,45 @@
 
 Part of [Development Standards](../STANDARDS.md)
 
+## Table of Contents
+
+- [The System at a Glance](#the-system-at-a-glance)
+- [Your Three Containers Explained Simply](#your-three-containers-explained-simply)
+  - [🐍 Flask Backend - The Brains](#-flask-backend---the-brains)
+  - [🌐 WebUI - The Frontend Shell](#-webui---the-frontend-shell)
+  - [⚡ Go Backend - The Speed Demon](#-go-backend---the-speed-demon)
+  - [🔗 Connector - The Integrations Placeholder](#-connector---the-integrations-placeholder)
+- [How Everything Talks Together](#how-everything-talks-together)
+  - [🔄 Container Communication Patterns](#-container-communication-patterns)
+  - [Protocol Selection: Keep It Simple](#protocol-selection-keep-it-simple)
+- [🚀 Getting Everything Running Locally](#-getting-everything-running-locally)
+  - [Step 1: One Command to Rule Them All](#step-1-one-command-to-rule-them-all)
+  - [Step 2: Port-Forward to Your Browser](#step-2-port-forward-to-your-browser)
+  - [Step 3: Testing the APIs Directly](#step-3-testing-the-apis-directly)
+  - [Step 4: Seeding Test Data](#step-4-seeding-test-data)
+  - [Step 5: Running Tests](#step-5-running-tests)
+- [➕ Adding a New Service](#-adding-a-new-service)
+  - [Step 1: Create the Service Folder](#step-1-create-the-service-folder)
+  - [Step 2: Add Your Code](#step-2-add-your-code)
+  - [Step 3: Create a Dockerfile](#step-3-create-a-dockerfile)
+  - [Step 4: Create Kubernetes Manifests](#step-4-create-kubernetes-manifests)
+  - [Step 5: Update CI/CD](#step-5-update-cicd)
+  - [Step 6: Register with MarchProxy](#step-6-register-with-marchproxy)
+  - [Step 7: Document It](#step-7-document-it)
+- [❓ Architecture FAQ](#-architecture-faq)
+  - [Q: Why three containers instead of one big app?](#q-why-three-containers-instead-of-one-big-app)
+  - [Q: Do I really need the Go backend?](#q-do-i-really-need-the-go-backend)
+  - [Q: What if I only want two containers (no Go backend)?](#q-what-if-i-only-want-two-containers-no-go-backend)
+  - [Q: How do I add a database?](#q-how-do-i-add-a-database)
+  - [Q: Do I have to use Kubernetes?](#q-do-i-have-to-use-kubernetes)
+  - [Q: How do I know which protocol to use between services?](#q-how-do-i-know-which-protocol-to-use-between-services)
+- [📈 Scaling: Simple Edition](#-scaling-simple-edition)
+  - [Vertical Scaling (Make One Container Bigger)](#vertical-scaling-make-one-container-bigger)
+  - [Horizontal Scaling (Add More Pods)](#horizontal-scaling-add-more-pods)
+  - [Caching Layer (Redis)](#caching-layer-redis)
+  - [Database Scaling](#database-scaling)
+- [Standards Summary](#standards-summary)
+
 ## The System at a Glance
 
 Welcome to the three-container architecture! This is where **simplicity meets power**. Instead of building one giant monolith, we split the work into three specialized containers that each do one thing really well.

@@ -1,5 +1,34 @@
 # FormBuilder Migration Summary
 
+## Table of Contents
+
+- [Overview](#overview)
+- [Files Refactored](#files-refactored)
+  - [1. Users.tsx - Modal Form](#1-userstsx---modal-form)
+  - [2. UserDetail.tsx - Inline Form](#2-userdetailtsx---inline-form)
+  - [3. Profile.tsx - Inline Form with Edit Toggle](#3-profiletsx---inline-form-with-edit-toggle)
+- [Total Impact](#total-impact)
+- [Before vs After Comparison](#before-vs-after-comparison)
+  - [Users.tsx - Create User Modal](#userstsx---create-user-modal)
+  - [UserDetail.tsx - Edit User Form](#userdetailtsx---edit-user-form)
+- [Field Configuration Examples](#field-configuration-examples)
+  - [Simple Text Input](#simple-text-input)
+  - [Email with Validation](#email-with-validation)
+  - [Password with Validation](#password-with-validation)
+  - [Select Dropdown](#select-dropdown)
+  - [Disabled Field with Helper Text](#disabled-field-with-helper-text)
+- [Benefits Achieved](#benefits-achieved)
+  - [1. Code Reduction](#1-code-reduction)
+  - [2. Consistency](#2-consistency)
+  - [3. Developer Experience](#3-developer-experience)
+  - [4. Maintainability](#4-maintainability)
+  - [5. User Experience](#5-user-experience)
+  - [6. Features Added](#6-features-added)
+- [Next Steps](#next-steps)
+  - [Potential Future Enhancements](#potential-future-enhancements)
+- [Migration Checklist for Future Forms](#migration-checklist-for-future-forms)
+- [Conclusion](#conclusion)
+
 ## Overview
 
 Successfully migrated all forms in the WebUI service to use the new `@penguin/react-libs` FormBuilder component.

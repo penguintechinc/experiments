@@ -1,5 +1,18 @@
 # WebUI Service Standards
 
+## Table of Contents
+
+- [⚠️ CRITICAL RULES](#-critical-rules)
+- [Technology Stack](#technology-stack)
+- [Separate Container Requirements](#separate-container-requirements)
+- [Role-Based UI Implementation](#role-based-ui-implementation)
+- [API Client with Auth Interceptors](#api-client-with-auth-interceptors)
+- [Design Theme & Navigation](#design-theme--navigation)
+- [Linting & Code Quality](#linting--code-quality)
+- [Responsive Design](#responsive-design)
+- [Docker Health Check](#docker-health-check)
+- [Project Structure](#project-structure)
+
 ## ⚠️ CRITICAL RULES
 
 - **ALWAYS separate WebUI from API** - React runs in Node.js container, never with Flask

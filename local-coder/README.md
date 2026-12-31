@@ -2,6 +2,15 @@
 
 Claude Code / AGY-style **auto-mode** safety gate plugin for OpenCode, supporting both **NPU / GPU Hybrid** (FastFlowLM NPU + GPU main model) and **Dual GPU / Ollama** (ShieldGemma or Gemma on a secondary/remote GPU or CPU fallback).
 
+## Table of Contents
+
+- [How It Works](#how-it-works)
+- [Deployment Options](#deployment-options)
+  - [Option 1: NPU / GPU Hybrid (Recommended for Single-GPU Systems)](#option-1-npu--gpu-hybrid-recommended-for-single-gpu-systems)
+  - [Option 2: Dual GPU / Remote Ollama](#option-2-dual-gpu--remote-ollama)
+- [Installation](#installation)
+- [Environment Overrides](#environment-overrides)
+
 ## How It Works
 
 Hooks `tool.execute.before` for all non-read-only tool calls outside the `build` agent:

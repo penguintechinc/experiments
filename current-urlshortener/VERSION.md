@@ -1,5 +1,31 @@
 # Version History
 
+## Table of Contents
+
+- [v1.0.1.1768501253 - 2026-01-15 18:20:53 UTC](#v1011768501253---2026-01-15-182053-utc)
+  - [Patch Release](#patch-release)
+- [v1.0.0.1737727200 - 2025-01-24 17:20:00 UTC](#v1001737727200---2025-01-24-172000-utc)
+  - [Initial Release](#initial-release)
+- [Version Format](#version-format)
+- [Automated Versioning](#automated-versioning)
+- [Version Integration](#version-integration)
+- [Release Process](#release-process)
+  - [Development Builds](#development-builds)
+  - [Production Releases](#production-releases)
+  - [Breaking Changes (Major)](#breaking-changes-major)
+  - [New Features (Minor)](#new-features-minor)
+  - [Bug Fixes (Patch)](#bug-fixes-patch)
+- [Version Validation](#version-validation)
+- [Rollback Support](#rollback-support)
+- [Best Practices](#best-practices)
+  - [When to Update Versions](#when-to-update-versions)
+  - [Git Workflow](#git-workflow)
+  - [CI/CD Integration](#cicd-integration)
+- [Monitoring and Alerting](#monitoring-and-alerting)
+- [Troubleshooting](#troubleshooting)
+  - [Common Issues](#common-issues)
+  - [Recovery Procedures](#recovery-procedures)
+
 ## v1.0.1.1768501253 - 2026-01-15 18:20:53 UTC
 
 ### Patch Release

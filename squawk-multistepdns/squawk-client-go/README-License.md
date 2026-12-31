@@ -2,6 +2,29 @@
 
 The Go DNS client now requires a valid Squawk DNS license to operate. This enables premium DNS features and per-user token management.
 
+## Table of Contents
+
+- [License Configuration](#license-configuration)
+  - [Environment Variables](#environment-variables)
+  - [Configuration File](#configuration-file)
+- [Getting Your License](#getting-your-license)
+- [Daily Validation](#daily-validation)
+- [Usage Examples](#usage-examples)
+  - [Basic DNS Query with License](#basic-dns-query-with-license)
+  - [DNS Forwarding Service](#dns-forwarding-service)
+  - [License Management Commands](#license-management-commands)
+- [Features Enabled by License](#features-enabled-by-license)
+- [License Types](#license-types)
+  - [License Key](#license-key)
+  - [User Tokens](#user-tokens)
+- [Troubleshooting](#troubleshooting)
+  - [License Validation Failed](#license-validation-failed)
+  - [Offline Operation](#offline-operation)
+  - [Configuration Issues](#configuration-issues)
+- [Migration from Legacy Auth](#migration-from-legacy-auth)
+- [Security Best Practices](#security-best-practices)
+- [Support](#support)
+
 ## License Configuration
 
 ### Environment Variables

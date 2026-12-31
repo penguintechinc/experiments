@@ -4,6 +4,29 @@ Part of [Development Standards](../STANDARDS.md)
 
 Security isn't about being paranoid—it's about making smart choices so your users can trust you. This guide walks through common threats and how we defend against them.
 
+## Table of Contents
+
+- [Common Vulnerabilities (The Cautionary Tales)](#common-vulnerabilities-the-cautionary-tales)
+  - [The SQL Injection Attack](#the-sql-injection-attack)
+  - [Cross-Site Scripting (XSS) - The Script Injection](#cross-site-scripting-xss---the-script-injection)
+  - [CSRF (Cross-Site Request Forgery) - The Invisible Button Click](#csrf-cross-site-request-forgery---the-invisible-button-click)
+- [Secrets Management - Where Passwords Live](#secrets-management---where-passwords-live)
+- [Authentication & Authorization](#authentication--authorization)
+  - [Three-Tier Role System](#three-tier-role-system)
+  - [OAuth2-Style Scopes (Granular Permissions)](#oauth2-style-scopes-granular-permissions)
+  - [API Client Scopes](#api-client-scopes)
+  - [Session & Token Security](#session--token-security)
+- [Encryption & TLS](#encryption--tls)
+- [Input Validation - Trust No One](#input-validation---trust-no-one)
+- [Security Scanning Tools](#security-scanning-tools)
+  - [Python Security](#python-security)
+  - [Node.js Security](#nodejs-security)
+  - [Go Security](#go-security)
+  - [General - Dependency Monitoring](#general---dependency-monitoring)
+- [Pre-Deploy Security Checklist](#pre-deploy-security-checklist)
+- [Found a Vulnerability?](#found-a-vulnerability)
+- [Learn More](#learn-more)
+
 ## Common Vulnerabilities (The Cautionary Tales)
 
 ### The SQL Injection Attack

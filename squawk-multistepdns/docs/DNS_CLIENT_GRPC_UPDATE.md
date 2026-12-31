@@ -1,5 +1,41 @@
 # Squawk DNS Client gRPC Update
 
+## Table of Contents
+
+- [Overview](#overview)
+- [Key Features Added](#key-features-added)
+  - [1. gRPC Protocol Support](#1-grpc-protocol-support)
+  - [2. Batch Query Support](#2-batch-query-support)
+  - [3. Health Check Support](#3-health-check-support)
+  - [4. Authentication Token Support](#4-authentication-token-support)
+- [Python Client Updates](#python-client-updates)
+  - [Files Modified/Created](#files-modifiedcreated)
+  - [New Dependencies](#new-dependencies)
+  - [Usage Examples](#usage-examples)
+  - [Command-Line Interface](#command-line-interface)
+- [Go Client Updates](#go-client-updates)
+  - [Files Modified/Created](#files-modifiedcreated-1)
+  - [New Dependencies](#new-dependencies-1)
+  - [Usage Examples](#usage-examples-1)
+  - [Command-Line Interface](#command-line-interface-1)
+- [Environment Variables](#environment-variables)
+- [Protocol Support Matrix](#protocol-support-matrix)
+- [Migration Guide](#migration-guide)
+  - [Updating from REST to gRPC](#updating-from-rest-to-grpc)
+- [Architecture Details](#architecture-details)
+  - [gRPC Service Definition](#grpc-service-definition)
+  - [Request/Response Structure](#requestresponse-structure)
+- [Troubleshooting](#troubleshooting)
+  - [Connection Issues](#connection-issues)
+  - [Fallback Behavior](#fallback-behavior)
+  - [Port Issues](#port-issues)
+- [Performance Considerations](#performance-considerations)
+  - [Batch Query Optimization](#batch-query-optimization)
+  - [Connection Pooling](#connection-pooling)
+- [Future Enhancements](#future-enhancements)
+- [Support](#support)
+- [Summary](#summary)
+
 ## Overview
 
 Both the Python and Go DNS clients have been updated to support the new gRPC DNS query service, providing better performance and efficiency when communicating with Squawk DNS servers in the new Manager/DNS Server architecture.

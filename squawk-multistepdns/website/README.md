@@ -2,6 +2,31 @@
 
 Official website for Squawk DNS - Secure DNS-over-HTTPS System with Enterprise Authentication.
 
+## Table of Contents
+
+- [Features](#features)
+- [Quick Start](#quick-start)
+  - [Development](#development)
+  - [Production](#production)
+- [Environment Variables](#environment-variables)
+- [Structure](#structure)
+- [Key Pages](#key-pages)
+  - [Pricing](#pricing)
+  - [Sales Contact](#sales-contact)
+  - [Documentation](#documentation)
+  - [Enterprise](#enterprise)
+- [Technologies](#technologies)
+- [Deployment](#deployment)
+  - [Docker](#docker)
+  - [PM2 (Production)](#pm2-production)
+  - [Nginx Proxy](#nginx-proxy)
+- [Features](#features-1)
+  - [Security](#security)
+  - [Performance](#performance)
+  - [SEO & Analytics](#seo--analytics)
+- [Contributing](#contributing)
+- [License](#license)
+
 ## Features
 
 - **Marketing Site**: Complete product information and features

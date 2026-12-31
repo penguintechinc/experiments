@@ -5,6 +5,38 @@ Part of [Development Standards](../STANDARDS.md)
 
 Welcome to the database standards! This guide explains how to set up, manage, and query data safely and efficiently. Think of databases as libraries—they organize your information so you can find and update it quickly.
 
+## Table of Contents
+
+- [What Databases Do We Support?](#what-databases-do-we-support)
+- [The Secret Sauce: Two Libraries (Not One!)](#the-secret-sauce-two-libraries-not-one)
+  - [The Analogy 🎭](#the-analogy-)
+  - [Why Two Libraries? (The Real Reasons)](#why-two-libraries-the-real-reasons)
+- [Step-by-Step: Set Up Your Database](#step-by-step-set-up-your-database)
+  - [Step 1: Choose Your Database](#step-1-choose-your-database)
+  - [Step 2: Define Your Schema (SQLAlchemy)](#step-2-define-your-schema-sqlalchemy)
+  - [Step 3: Query Your Data (PyDAL)](#step-3-query-your-data-pydal)
+- [💡 Pro Tips for Database Work](#-pro-tips-for-database-work)
+- [⚠️ Common Pitfalls (Don't Do These!)](#-common-pitfalls-dont-do-these)
+- [🔧 Troubleshooting Common Errors](#-troubleshooting-common-errors)
+  - [Problem: "Connection refused" or "Cannot connect to database"](#problem-connection-refused-or-cannot-connect-to-database)
+  - [Problem: "Table already exists" error](#problem-table-already-exists-error)
+  - [Problem: "Too many connections"](#problem-too-many-connections)
+  - [Problem: "Unique constraint violated" when inserting](#problem-unique-constraint-violated-when-inserting)
+- [Environment Variables (Your Database Config)](#environment-variables-your-database-config)
+- [Special Handling: MariaDB Galera Clusters](#special-handling-mariadb-galera-clusters)
+- [Go Applications (High-Performance Backend)](#go-applications-high-performance-backend)
+- [Threading & Async: Choose Your Power Level](#threading--async-choose-your-power-level)
+  - [Flask + Async Pattern (Recommended)](#flask--async-pattern-recommended)
+- [Migrations: Deploy Before New Code](#migrations-deploy-before-new-code)
+- [Per-Service Database Accounts (Mandatory)](#per-service-database-accounts-mandatory)
+  - [The Strategy](#the-strategy)
+  - [Access Levels](#access-levels)
+  - [Example: Creating Per-Service Accounts](#example-creating-per-service-accounts)
+  - [Each Container Gets Its Own Credentials](#each-container-gets-its-own-credentials)
+  - [Benefits](#benefits)
+  - [Per-Service Cache (Redis/Valkey) Accounts](#per-service-cache-redisvalkey-accounts)
+- [Summary: Database Recipe](#summary-database-recipe)
+
 ## What Databases Do We Support?
 
 Your application speaks the language of **four databases**. Pick one to start, and your code will work with the rest:

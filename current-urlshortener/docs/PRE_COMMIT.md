@@ -2,6 +2,22 @@
 
 **CRITICAL: This checklist MUST be followed before every commit.**
 
+## Table of Contents
+
+- [Automated Pre-Commit Script](#automated-pre-commit-script)
+- [Required Steps (In Order)](#required-steps-in-order)
+- [Language-Specific Commands](#language-specific-commands)
+  - [Python](#python)
+  - [Go](#go)
+  - [Node.js / JavaScript / TypeScript / ReactJS](#nodejs--javascript--typescript--reactjs)
+  - [Docker / Containers](#docker--containers)
+- [Commit Rules](#commit-rules)
+- [Security Scanning Requirements](#security-scanning-requirements)
+  - [Before Every Commit](#before-every-commit)
+  - [Vulnerability Response](#vulnerability-response)
+- [API Testing Requirements](#api-testing-requirements)
+- [Screenshot Requirements](#screenshot-requirements)
+
 ## Automated Pre-Commit Script
 
 **Run the automated pre-commit script to execute all checks:**

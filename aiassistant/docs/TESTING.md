@@ -1,5 +1,12 @@
 # Testing Standards
 
+## Table of Contents
+
+- [Test Pyramid & Gates](#test-pyramid--gates)
+- [Verification Integrity](#verification-integrity)
+- [Telemetry & Logging Validation](#telemetry--logging-validation)
+- [RLS & 5-Harness Coverage](#rls--5-harness-coverage)
+
 ## Test Pyramid & Gates
 
 | Gate | Command | Scope | Blocking Threshold |

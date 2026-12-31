@@ -4,6 +4,11 @@ Right-side terminal panel mod for Claude Code displaying live Agentic Assistant
 (`aia serve`) EA/TPM mode status, Kanban board tasks (`assigned_to`), active
 cross-pane activities, inbound context handoffs, and recent task notes.
 
+## Table of Contents
+
+- [Configuration](#configuration)
+- [Usage](#usage)
+
 ## Configuration
 
 | Environment Variable | Default | Description |

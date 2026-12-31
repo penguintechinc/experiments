@@ -2,6 +2,17 @@
 
 Part of [Development Standards](../STANDARDS.md)
 
+## Table of Contents
+
+- [Why Documentation Matters (Even Though It's Boring)](#why-documentation-matters-even-though-its-boring)
+- [📁 Where Things Go](#-where-things-go)
+- [README.md - Your App's First Impression](#readmemd---your-apps-first-impression)
+- [✍️ Writing Docs People Actually Read](#-writing-docs-people-actually-read)
+- [💬 Code Comments - Comments That Help](#-code-comments---comments-that-help)
+- [📋 Release Notes Template](#-release-notes-template)
+- [🚨 Mistakes to Avoid](#-mistakes-to-avoid)
+- [📚 CLAUDE.md Management](#-claudemd-management)
+
 ## Why Documentation Matters (Even Though It's Boring)
 
 Good docs = happy developers = fewer "why doesn't this work?!" Slack messages = everyone's sanity stays intact. Think of docs as your future self's love letter—be nice to them.

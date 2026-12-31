@@ -1,5 +1,14 @@
 # Development Guide
 
+## Table of Contents
+
+- [Prerequisites](#prerequisites)
+- [Quick Start](#quick-start)
+- [Legacy PostgreSQL / pgvector Lifecycle (Frozen)](#legacy-postgresql--pgvector-lifecycle-frozen)
+- [Running the Docker Appliance](#running-the-docker-appliance)
+- [Running the VMM Appliance](#running-the-vmm-appliance)
+- [Build Artifact & Disk Hygiene](#build-artifact--disk-hygiene)
+
 ## Prerequisites
 
 - **Rust:** `1.98.0` via `rustup` (enforced by [rust-toolchain.toml](../rust-toolchain.toml)) with `rustfmt` and `clippy`.

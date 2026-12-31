@@ -1,21 +1,22 @@
 # Architecture
 
+## Table of Contents
+
+- [Two-Plane Design](#two-plane-design)
+  - [Plane Responsibilities](#plane-responsibilities)
+- [Two-Plane Protocol](#two-plane-protocol)
+- [Database Roles & Row-Level Security (RLS)](#database-roles--row-level-security-rls)
+- [5-Harness Hook Contracts](#5-harness-hook-contracts)
+- [Deployment Templates: Docker vs VMM](#deployment-templates-docker-vs-vmm)
+
 ## Two-Plane Design
 
-```
-+-------------------------------------------+      Tonic gRPC (rustls / UDS / AF_VSOCK)      +--------------------------------------------------+
-| Client Plane (`wrapper/` -> `aia`)        | ---------------------------------------------> | Server Appliance (`aia serve` / `aia server`)    |
-| - 5-Harness Hook Adapters & Edge WSS      |   :50055 | unix.sock | vsock CID:50055         | - Tonic gRPC Server + `grpc.health.v1` + WSS     |
-| - Zero DB / Zero LLM dependencies         |                                                | - Localhost WebUI/IDE HTTP+WS Bridge (:3847)     |
-+-------------------------------------------+                                                | - OIDC / Tenant Isolation / Tokenization         |
-                                                                                             | - LLM Providers / Vector Search / GitHub Sync    |
-+-------------------------------------------+                                                +------------------------+-------------------------+
-| Orca iframe / Claude & IDE Panel Mods     | ---- HTTP/WS (127.0.0.1:3847) ----------------->                          | SQL (`aa_app`, RLS enforced)
-+-------------------------------------------+      + Tonic gRPC (:50055 / AF_VSOCK)                                   v
-                                                                                             +---------------------------------------------------------+
-+-------------------------------------------+                                                | Embedded SQLite (default, WAL + FTS5)                   |
-| Scheduler (`aa-distiller` / supercronic)  | ---- `distill --once` / `sync-all` ----------> | Legacy: PostgreSQL 17 + pgvector (frozen, OSS compat)   |
-+-------------------------------------------+                                                +---------------------------------------------------------+
+```mermaid
+flowchart LR
+  Client["Client Plane: aia CLI / 5-Harness Hooks / aia edge"] -->|"Tonic gRPC (:50055 / UDS / AF_VSOCK) + WSS (:3848)"| Server["Server Appliance (aia serve)"]
+  UI["Orca iframe / Claude & IDE Panel Mods"] -->|"HTTP/WS (127.0.0.1:3847)"| Server
+  Distill["Scheduler (aa-distiller / supercronic)"] -->|"distill --once / sync-all"| Server
+  Server -->|"SQL (aa_app, RLS)"| DB["SQLite (WAL + FTS5, default) / Legacy pgvector"]
 ```
 
 ### Plane Responsibilities

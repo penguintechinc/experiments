@@ -5,6 +5,22 @@
   <p><strong>Secure DNS-over-HTTPS system with enterprise authentication, mTLS support, and comprehensive security features.</strong></p>
 </div>
 
+## Table of Contents
+
+- [Welcome](#welcome)
+- [Quick Start](#quick-start)
+  - [Docker Deployment](#docker-deployment)
+  - [Native Installation](#native-installation)
+- [Key Features](#key-features)
+  - [🔒 Advanced Security](#-advanced-security)
+  - [⚡ High Performance](#-high-performance)
+  - [🏢 Enterprise Ready](#-enterprise-ready)
+  - [📊 Monitoring & Analytics](#-monitoring--analytics)
+- [Architecture Overview](#architecture-overview)
+- [Documentation Sections](#documentation-sections)
+- [Support & Community](#support--community)
+- [License](#license)
+
 ## Welcome
 
 Welcome to the comprehensive documentation for Squawk DNS, an enterprise-grade DNS-over-HTTPS solution designed for organizations requiring secure, authenticated DNS resolution with advanced security features.

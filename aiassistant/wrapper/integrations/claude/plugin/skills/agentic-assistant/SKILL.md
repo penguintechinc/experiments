@@ -11,6 +11,12 @@ Agentic Assistant runs three independently toggleable modes (`ea`, `tpm`, `dev`)
 - **TPM (`modes.tpm`)**: Worktree-shared Kanban boards/tasks (with 5-minute `done` age-off), agent handoffs, architectural rules, doc watches, and team lessons.
 - **DEV (`modes.dev`)**: Lightweight hybrid top-level code-structure & library dependency graph (`repository -> crate/package/service -> library`) kept fresh incrementally via SHA-256 manifest hashing on manifest edits and mutating `git`/`gh`/package-manager commands.
 
+## Table of Contents
+
+- [Code-Mode Programmatic MCP (Preferred)](#code-mode-programmatic-mcp-preferred)
+- [Cross-Repo Isolation Boundary](#cross-repo-isolation-boundary)
+- [UTCP & CLI Alternatives](#utcp--cli-alternatives)
+
 ## Code-Mode Programmatic MCP (Preferred)
 
 1. Call `aa_discover` (optional `category`: `memory` | `kanban` | `handoffs` | `graph` | `rules` | `system`) to inspect available actions and schemas.

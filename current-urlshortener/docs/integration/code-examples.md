@@ -2,6 +2,32 @@
 
 Production-ready code examples for common integration patterns in the Project Template.
 
+## Table of Contents
+
+- [Overview](#overview)
+- [Configuration](#configuration)
+- [1. Flask + Flask-Security-Too + Hybrid Database](#1-flask--flask-security-too--hybrid-database)
+  - [Key Features](#key-features)
+  - [Implementation](#implementation)
+- [2. Hybrid Database Architecture](#2-hybrid-database-architecture)
+  - [Key Features](#key-features-1)
+  - [Implementation](#implementation-1)
+- [3. ReactJS Frontend Integration](#3-reactjs-frontend-integration)
+  - [Key Features](#key-features-2)
+  - [Implementation](#implementation-2)
+- [4. License-Gated Features](#4-license-gated-features)
+  - [Key Features](#key-features-3)
+  - [Implementation](#implementation-3)
+- [5. Monitoring Integration](#5-monitoring-integration)
+  - [Key Features](#key-features-4)
+  - [Implementation](#implementation-4)
+- [Best Practices](#best-practices)
+  - [Security](#security)
+  - [Performance](#performance)
+  - [Error Handling](#error-handling)
+  - [Database Management](#database-management)
+- [Related Documentation](#related-documentation)
+
 ## Overview
 
 The template supports multiple integration patterns:

@@ -2,6 +2,13 @@
 
 Self-contained setup for running AI coding agents (**Claude Code**, **Codex**, and **Antigravity / `agy`**) inside hardware-isolated **NVIDIA OpenShell KVM microVMs** (`openshell-driver-vm` via `/dev/kvm` on Linux or `Hypervisor.framework` on Apple Silicon macOS), paired with a host-side **Safe Read-Only Web Fetch & SearXNG MCP server** (`mcp/safe-fetch`).
 
+## Table of Contents
+
+- [Quick Start](#quick-start)
+- [What's Included](#whats-included)
+- [Security & Isolation Model](#security--isolation-model)
+- [Known Limitations](#known-limitations)
+
 ## Quick Start
 
 ```bash

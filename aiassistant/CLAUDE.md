@@ -2,6 +2,14 @@
 
 **Precedence:** `~/.claude/rules/*.md` overrides this file on any conflict. Application-specific details live in [docs/APP_STANDARDS.md](docs/APP_STANDARDS.md).
 
+## Table of Contents
+
+- [Two-Plane Architecture](#two-plane-architecture)
+- [Explicit `client.md` / `backend-rust.md` Transport Override](#explicit-clientmd--backend-rustmd-transport-override)
+- [Host Runtime & Database Migrations](#host-runtime--database-migrations)
+- [Mandatory Implementation Constraints](#mandatory-implementation-constraints)
+- [Quick Commands](#quick-commands)
+
 ## Two-Plane Architecture
 
 | Plane | Path | Binary | Responsibility |

@@ -1,5 +1,14 @@
 # Cloudflare Pages Configuration
 
+## Table of Contents
+
+- [Correct Build Settings](#correct-build-settings)
+  - [Build Configuration](#build-configuration)
+  - [Alternative: Deploy from repository root](#alternative-deploy-from-repository-root)
+- [Troubleshooting](#troubleshooting)
+- [Files Generated](#files-generated)
+- [Current Status](#current-status)
+
 ## Correct Build Settings
 
 In your Cloudflare Pages dashboard, configure:

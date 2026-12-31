@@ -1,5 +1,20 @@
 # Go Backend Service Standards
 
+## Table of Contents
+
+- [⚠️ CRITICAL RULES](#-critical-rules)
+- [Language & Version Requirements](#language--version-requirements)
+- [Use Cases](#use-cases)
+- [Database Support](#database-support)
+- [Inter-Container Communication](#inter-container-communication)
+- [High-Performance Networking](#high-performance-networking)
+- [Code Quality & Linting](#code-quality--linting)
+- [Performance Patterns](#performance-patterns)
+- [Monitoring & Metrics](#monitoring--metrics)
+- [Deployment Requirements](#deployment-requirements)
+- [Security Requirements](#security-requirements)
+- [Testing Requirements](#testing-requirements)
+
 ## ⚠️ CRITICAL RULES
 
 **ONLY use Go backend for applications with these EXACT criteria:**

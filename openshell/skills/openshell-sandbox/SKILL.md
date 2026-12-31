@@ -7,6 +7,26 @@ description: Use when setting up, debugging, extending, or maintaining NVIDIA Op
 
 Single source of truth lives in `penguintechinc/experiments/openshell/` and is consumed by `penguintechinc/admin` via a sparse-checkout git submodule (`submodules/experiments`) wired into `make setup`.
 
+## Table of Contents
+
+- [Architecture](#architecture)
+- [Hard-Won Gotchas (Do Not Regress)](#hard-won-gotchas-do-not-regress)
+  - [1. VM `$HOME` is `/sandbox` (not `/home/ubuntu`)](#1-vm-home-is-sandbox-not-homeubuntu)
+  - [2. Hard 3-Bind-Mount Limit in `openshell-driver-vm`](#2-hard-3-bind-mount-limit-in-openshell-driver-vm)
+  - [3. Git Worktrees (e.g. Orca Workspaces)](#3-git-worktrees-eg-orca-workspaces)
+  - [4. Host Bind Mount Write Permissions (`sandbox_uid` / `sandbox_gid`)](#4-host-bind-mount-write-permissions-sandbox_uid--sandbox_gid)
+  - [5. Sandbox Launch JWT Signing PKI](#5-sandbox-launch-jwt-signing-pki)
+  - [6. `gateway.toml` Nesting](#6-gatewaytoml-nesting)
+  - [7. `agent-policy.yaml` (OpenShell Policy Schema v1)](#7-agent-policyyaml-openshell-policy-schema-v1)
+  - [8. Scoped VM-Local `dbus` + `gnome-keyring` (OAuth Persistence Without Host Keyring Exposure)](#8-scoped-vm-local-dbus--gnome-keyring-oauth-persistence-without-host-keyring-exposure)
+  - [9. `agy` CLI Headless Settings (`~/.gemini/antigravity-cli/settings.json`)](#9-agy-cli-headless-settings-geminiantigravity-clisettingsjson)
+  - [10. `gh`, `git`, `kubectl`/`helm`, and `doctl` Auth & Kubeconfig](#10-gh-git-kubectlhelm-and-doctl-auth--kubeconfig)
+  - [11. Orca IDE SQLite Integration (`setup-orca.sh`)](#11-orca-ide-sqlite-integration-setup-orcash)
+  - [12. Building & Exporting the Rootfs Image (`make openshell-image`)](#12-building--exporting-the-rootfs-image-make-openshell-image)
+  - [13. Remote Rootless BuildKit (`make openshell-buildkit`)](#13-remote-rootless-buildkit-make-openshell-buildkit)
+- [Troubleshooting Quick Reference](#troubleshooting-quick-reference)
+- [Verification Commands](#verification-commands)
+
 ## Architecture
 
 | Component | Path / Service | Purpose |

@@ -4,6 +4,25 @@ Part of [Development Standards](../STANDARDS.md)
 
 Your code shipped to production needs confidence. Testing is how we build it. Here's your friendly guide to writing tests that actually work—and catching bugs before users do.
 
+## Table of Contents
+
+- [The Testing Pyramid](#the-testing-pyramid)
+  - [Phase 1: Pre-Commit (Local Development)](#phase-1-pre-commit-local-development)
+  - [Phase 2: CI/CD Pipeline (GitHub Actions)](#phase-2-cicd-pipeline-github-actions)
+  - [Phase 3: Deployment & Live Testing (Kubernetes)](#phase-3-deployment--live-testing-kubernetes)
+  - [Quick Reference: Three-Phase Strategy](#quick-reference-three-phase-strategy)
+- [Testing Requirements](#testing-requirements)
+  - [Smoke Tests (MANDATORY): Your Safety Net](#smoke-tests-mandatory-your-safety-net)
+- [Unit Tests: The Foundation](#unit-tests-the-foundation)
+- [Integration Tests: Making Sure Things Talk](#integration-tests-making-sure-things-talk)
+- [End-to-End Tests: The User Journey](#end-to-end-tests-the-user-journey)
+- [Mock Data: Test Without Breaking Things](#mock-data-test-without-breaking-things)
+- [Performance Testing: Speed Matters](#performance-testing-speed-matters)
+- [Running Tests in Order](#running-tests-in-order)
+- [Debugging Failed Tests](#debugging-failed-tests)
+- [Coverage Goals: What's "Good Enough"?](#coverage-goals-whats-good-enough)
+- [Cross-Architecture Testing](#cross-architecture-testing)
+
 ## The Testing Pyramid
 
 Think of testing like a pyramid. Test plenty at the bottom (cheap, fast), fewer in the middle (more complex), and only critical paths at the top (expensive, slow).

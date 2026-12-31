@@ -6,6 +6,18 @@ Welcome to the frontend! This is where React magic happens. We build fast, beaut
 
 **Foundation**: ALL frontend applications MUST use ReactJS with Vite, TypeScript, and modern practices.
 
+## Table of Contents
+
+- [🏗️ Project Structure](#-project-structure)
+- [🎨 Your First Component](#-your-first-component)
+- [🔌 Connecting to the Backend](#-connecting-to-the-backend)
+- [💾 State Management](#-state-management)
+- [🎨 Styling Guide](#-styling-guide)
+- [📦 Common Patterns](#-common-patterns)
+- [🐛 Debugging Tips](#-debugging-tips)
+- [📚 Essentials](#-essentials)
+- [📦 Shared React Libraries (MANDATORY)](#-shared-react-libraries-mandatory)
+
 ## 🏗️ Project Structure
 
 ```

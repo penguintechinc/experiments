@@ -7,6 +7,13 @@ description: Use when setting up, debugging, extending, or operating gshell (the
 
 Source lives in `penguintechinc/experiments/gshell/` (named **gshell** as a nod to OpenShell + gVisor) as a fast, VM-less replacement for NVIDIA OpenShell KVM microVMs.
 
+## Table of Contents
+
+- [Architecture](#architecture)
+- [Key Design Advantages Over OpenShell MicroVMs](#key-design-advantages-over-openshell-microvms)
+- [Hard-Won Conventions (Do Not Regress)](#hard-won-conventions-do-not-regress)
+- [Verification Commands](#verification-commands)
+
 ## Architecture
 
 | Component | Path / Binary | Purpose |

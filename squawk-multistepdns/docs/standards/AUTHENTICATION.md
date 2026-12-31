@@ -2,6 +2,38 @@
 
 Part of [Development Standards](../STANDARDS.md)
 
+## Table of Contents
+
+- [How Authentication Works (Simple Version)](#how-authentication-works-simple-version)
+- [The Three Main Roles (Simple Explanations)](#the-three-main-roles-simple-explanations)
+- [Getting Started (Step-by-Step Setup)](#getting-started-step-by-step-setup)
+  - [Step 1: Install Flask-Security-Too](#step-1-install-flask-security-too)
+  - [Step 2: Configure Flask](#step-2-configure-flask)
+  - [Step 3: Set Up Your Database Tables](#step-3-set-up-your-database-tables)
+  - [Step 4: Create PyDAL Datastore](#step-4-create-pydal-datastore)
+  - [Step 5: Initialize Security](#step-5-initialize-security)
+  - [Step 6: Create Default Admin on Startup](#step-6-create-default-admin-on-startup)
+- [Protected Routes (How to Use Them)](#protected-routes-how-to-use-them)
+- [Password Reset Flow (Simple Diagram)](#password-reset-flow-simple-diagram)
+- [🚨 Common Auth Issues (Troubleshooting)](#-common-auth-issues-troubleshooting)
+  - [❌ "Login not working"](#-login-not-working)
+  - [❌ "Forgot password not sending emails"](#-forgot-password-not-sending-emails)
+  - [❌ "Token expired/invalid"](#-token-expiredinvalid)
+  - [❌ "Can't change role/permissions"](#-cant-change-rolepermissions)
+  - [❌ "CORS errors when logging in"](#-cors-errors-when-logging-in)
+- [JWT Explained Simply](#jwt-explained-simply)
+- [🏢 Enterprise Single Sign-On (SSO)](#-enterprise-single-sign-on-sso)
+  - [Configuration](#configuration)
+  - [Environment Variables](#environment-variables)
+- [Testing Tips](#testing-tips)
+  - [✅ Test User Registration](#-test-user-registration)
+  - [✅ Test Login](#-test-login)
+  - [✅ Test Protected Endpoint](#-test-protected-endpoint)
+  - [✅ Test Admin Route](#-test-admin-route)
+  - [✅ Test Forgot Password](#-test-forgot-password)
+  - [✅ Test Change Password](#-test-change-password)
+- [Required Environment Variables](#required-environment-variables)
+
 ## How Authentication Works (Simple Version)
 
 Think of authentication like a bouncer at a club. When someone shows up:

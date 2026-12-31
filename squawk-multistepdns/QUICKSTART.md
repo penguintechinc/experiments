@@ -1,5 +1,47 @@
 # Squawk DNS Manager + DNS Server - Quick Start
 
+## Table of Contents
+
+- [What You Have](#what-you-have)
+- [Directory Overview](#directory-overview)
+- [Quick Start (5 Steps)](#quick-start-5-steps)
+  - [1. Generate Join Keys](#1-generate-join-keys)
+  - [2. Create .env File](#2-create-env-file)
+  - [3. Build Services](#3-build-services)
+  - [4. Start Services](#4-start-services)
+  - [5. Verify](#5-verify)
+- [Service URLs](#service-urls)
+- [DNS Query Examples](#dns-query-examples)
+  - [Query DNS Server Directly](#query-dns-server-directly)
+  - [Check Metrics](#check-metrics)
+  - [Check Status](#check-status)
+- [Running Tests](#running-tests)
+  - [Manager API Tests](#manager-api-tests)
+  - [DNS Server Tests](#dns-server-tests)
+- [Architecture](#architecture)
+- [DNS Server Features](#dns-server-features)
+  - [Implemented ✅](#implemented-)
+  - [Resilience Modes](#resilience-modes)
+- [Manager Backend (To Be Implemented)](#manager-backend-to-be-implemented)
+- [Manager Frontend (To Be Implemented)](#manager-frontend-to-be-implemented)
+- [Troubleshooting](#troubleshooting)
+  - [DNS Server Won't Start](#dns-server-wont-start)
+  - [Manager Backend Not Starting](#manager-backend-not-starting)
+  - [Database Connection Issues](#database-connection-issues)
+  - [Cache Issues](#cache-issues)
+- [Development Workflow](#development-workflow)
+  - [Make Changes to DNS Server](#make-changes-to-dns-server)
+  - [View Logs](#view-logs)
+  - [Stop Services](#stop-services)
+  - [Clean Up](#clean-up)
+- [Next Steps](#next-steps)
+  - [For Agent 1 (Manager Backend)](#for-agent-1-manager-backend)
+  - [For Agent 2 (Manager Frontend)](#for-agent-2-manager-frontend)
+  - [For Integration Testing](#for-integration-testing)
+- [Documentation](#documentation)
+- [Support](#support)
+- [Success Checklist](#success-checklist)
+
 ## What You Have
 
 A complete implementation of:

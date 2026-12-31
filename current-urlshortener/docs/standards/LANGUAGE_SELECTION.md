@@ -4,6 +4,25 @@ Part of [Development Standards](../STANDARDS.md)
 
 Pick the right tool for the job. Spoiler: Python solves 95% of problems faster and better. Go is your secret weapon for the remaining 5%.
 
+## Table of Contents
+
+- [Quick Decision Flowchart](#quick-decision-flowchart)
+- [🐍 Python 3.13 (Your Default Weapon)](#-python-313-your-default-weapon)
+  - [When to Use Python](#when-to-use-python)
+  - [Real Scenarios](#real-scenarios)
+  - [Advantages of Python](#advantages-of-python)
+  - [Gotchas (Honest Truth)](#gotchas-honest-truth)
+- [🦫 Go 1.24.x (The Performance Beast)](#-go-124x-the-performance-beast)
+  - [When Go Actually Matters](#when-go-actually-matters)
+  - [Real Scenarios](#real-scenarios-1)
+  - [Advantages of Go](#advantages-of-go)
+  - [Honest Trade-Offs](#honest-trade-offs)
+  - [Go Services: XDP, AF_XDP, and NUMA Support (Mandatory)](#go-services-xdp-af_xdp-and-numa-support-mandatory)
+- [Traffic Decision Matrix](#traffic-decision-matrix)
+- [🔄 When to Switch (The Warning Signs)](#-when-to-switch-the-warning-signs)
+- [❓ FAQ & Tips](#-faq--tips)
+- [Version Requirements](#version-requirements)
+
 ## Quick Decision Flowchart
 
 ```

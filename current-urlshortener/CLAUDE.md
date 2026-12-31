@@ -4,6 +4,16 @@
 
 **Precedence**: `~/.claude/rules/*.md` wins over this file on conflict.
 
+## Table of Contents
+
+- [🚫 DO NOT MODIFY THIS FILE OR `.claude/` STANDARDS](#-do-not-modify-this-file-or-claude-standards)
+- [Global vs Local Rules and Skills](#global-vs-local-rules-and-skills)
+- [MCP Servers](#mcp-servers)
+- [Setup Script](#setup-script)
+  - [Status Line](#status-line)
+  - [mem0 (Local Persistent Memory)](#mem0-local-persistent-memory)
+  - [Gemini (Research & Media Generation)](#gemini-research--media-generation)
+
 ## 🚫 DO NOT MODIFY THIS FILE OR `.claude/` STANDARDS
 
 **These are centralized template files that will be overwritten when standards are updated.** (`docs/STANDARDS.md` and `docs/standards/` are NOT distributed here — `admin` is their sole source of truth.)

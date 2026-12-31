@@ -5,6 +5,16 @@ Cross-platform gVisor launcher that runs **Windows 11 native apps** (`.cmd`, `.e
 > [!NOTE]
 > Arbitrary Windows PE (`.exe`/`.com`) binaries under Wine/box64 inside gVisor are **experimental** (`--experimental-wine` or `GWSHELL_EXPERIMENTAL_WINE=1`). Managed coding agents (`claude`, `codex`, `agy`, `opencode`, `hermes`), `.cmd`/`.js`/`.py` bundles, and WSL-native binaries work by default.
 
+## Table of Contents
+
+- [Quick Start](#quick-start)
+  - [Windows 11 (PowerShell)](#windows-11-powershell)
+  - [Inside WSL2/WSL3](#inside-wsl2wsl3)
+  - [Verification](#verification)
+- [Key Highlights](#key-highlights)
+- [Documentation](#documentation)
+- [License](#license)
+
 ## Quick Start
 
 ### Windows 11 (PowerShell)

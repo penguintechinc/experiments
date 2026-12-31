@@ -1,5 +1,16 @@
 # Kubernetes Deployment Standards
 
+## Table of Contents
+
+- [Critical Rules](#critical-rules)
+- [Directory Structure](#directory-structure)
+- [Helm v3 Commands](#helm-v3-commands)
+- [Kustomize Commands](#kustomize-commands)
+- [Required in All Deployments](#required-in-all-deployments)
+- [Kubectl Context Naming](#kubectl-context-naming)
+- [Environments](#environments)
+- [Related](#related)
+
 ## Critical Rules
 
 1. **Support BOTH methods** - Every project needs Helm v3 AND Kustomize
