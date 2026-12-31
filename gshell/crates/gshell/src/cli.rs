@@ -206,6 +206,17 @@ pub enum SessionCommand {
         /// Emit machine-readable JSON output.
         json: bool,
     },
+    /// Restart persistent session container(s) so the next command boots with updated binaries/features.
+    Restart {
+        /// Target session name (required unless `all` or `outdated` is true).
+        name: Option<String>,
+        /// Restart every running persistent session.
+        all: bool,
+        /// Restart only running persistent sessions with an outdated `gshell-guest` build.
+        outdated: bool,
+        /// Emit machine-readable JSON output.
+        json: bool,
+    },
     /// Remove stale/stopped persistent session bundles and records.
     Clean {
         /// Emit machine-readable JSON output.
@@ -370,6 +381,8 @@ pub enum CliCommand {
     Harness(HarnessCommand),
     /// Manage reusable long-lived persistent sandbox sessions (`--persist`).
     Session(SessionCommand),
+    /// Reload live policies and inspect/restart/stop outdated running sandboxes.
+    Upgrade(UpgradeOptions),
     /// Internal trampoline executed inside `systemd-run --user --scope`.
     InternalExecRunsc {
         /// Optional serialized `LandlockPlan` JSON path enforced before `execv`.
@@ -417,6 +430,8 @@ pub struct RunOptions {
     pub rootfs_mode: Option<String>,
     /// Optional reusable persistent session key (`--persist <name>`, Linux `runsc` only).
     pub persist: Option<String>,
+    /// Enable the host-side Orca bot RPC and MCP bridge (bot sessions only).
+    pub orca_bot: bool,
     /// Run the egress proxy in-process without connecting to `gshelld`.
     pub standalone: bool,
     /// Emit compiled runtime plan JSON and exit without spawning the sandbox.
@@ -542,6 +557,27 @@ pub enum RootfsCommand {
     },
 }
 
+/// Options for `gshell upgrade`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpgradeOptions {
+    /// Target only sandboxes running an older `gshell-guest` build or version (default).
+    pub outdated: bool,
+    /// Target all running sandboxes regardless of fingerprint.
+    pub all: bool,
+    /// Target a single sandbox ID explicitly (allows stopping even Orca-managed ones).
+    pub sandbox: Option<String>,
+    /// Target a single persistent session by name.
+    pub session: Option<String>,
+    /// Restart targeted persistent sessions so their next command boots fresh.
+    pub restart_sessions: bool,
+    /// Stop targeted standalone (non-Orca, non-persistent) sandboxes and print resume commands.
+    pub stop_standalone: bool,
+    /// Report planned actions without reloading or stopping anything.
+    pub dry_run: bool,
+    /// Emit machine-readable JSON output.
+    pub json: bool,
+}
+
 /// Sub-actions under `gshell daemon`.
 ///
 /// Manages lifecycle operations on the local `gshelld` instance.
@@ -553,6 +589,8 @@ pub enum DaemonAction {
     Stop,
     /// Query `DaemonRequest::Ping` and display daemon status.
     Status,
+    /// Send `DaemonRequest::Reload` to hot-swap daemon config and live sandbox policies.
+    Reload,
 }
 
 /// Resolves the default `agent-policy.yaml` path via env and XDG fallbacks.
@@ -805,8 +843,8 @@ pub fn args_request_debug(args: &[String]) -> bool {
             | "--git-parent-repo" | "--env" | "--env-from" => {
                 idx += 2;
             }
-            "--no-overlays" | "--mirror-workdir" | "--standalone" | "--dry-run" | "-h"
-            | "--help" => {
+            "--no-overlays" | "--mirror-workdir" | "--orca-bot" | "--standalone" | "--dry-run"
+            | "-h" | "--help" => {
                 idx += 1;
             }
             flag if flag.starts_with('-') => {
@@ -856,6 +894,7 @@ where
         "tools" => parse_tools(rest),
         "rootfs" => parse_rootfs(rest),
         "daemon" => parse_daemon(rest),
+        "upgrade" => parse_upgrade(rest),
         "sandbox" => parse_sandbox(rest),
         "mcp" => parse_mcp(rest),
         "plugin" => parse_plugin(rest),
@@ -937,6 +976,7 @@ fn parse_run(args: &[String]) -> Result<CliCommand, String> {
     let mut rootfs_explicit = false;
     let mut rootfs_mode: Option<String> = None;
     let mut persist: Option<String> = None;
+    let mut orca_bot = false;
     let mut standalone = false;
     let mut dry_run = false;
     let mut debug = false;
@@ -1072,6 +1112,9 @@ fn parse_run(args: &[String]) -> Result<CliCommand, String> {
                     })?;
                 extra_env.insert(key.to_string(), val);
             }
+            "--orca-bot" => {
+                orca_bot = true;
+            }
             "--standalone" => {
                 standalone = true;
             }
@@ -1135,6 +1178,7 @@ fn parse_run(args: &[String]) -> Result<CliCommand, String> {
         rootfs_explicit,
         rootfs_mode,
         persist,
+        orca_bot,
         standalone,
         dry_run,
         debug,
@@ -1547,19 +1591,83 @@ fn parse_sandbox(args: &[String]) -> Result<CliCommand, String> {
     })
 }
 
-/// Parses `gshell daemon start|stop|status`.
+/// Parses `gshell daemon start|stop|status|reload`.
 ///
 /// Rejects missing or extra arguments with usage guidance.
 fn parse_daemon(args: &[String]) -> Result<CliCommand, String> {
     if args.len() != 1 {
-        return Err("Usage: gshell daemon <start|stop|status>".to_string());
+        return Err("Usage: gshell daemon <start|stop|status|reload>".to_string());
     }
     match args[0].as_str() {
         "start" => Ok(CliCommand::Daemon(DaemonAction::Start)),
         "stop" => Ok(CliCommand::Daemon(DaemonAction::Stop)),
         "status" => Ok(CliCommand::Daemon(DaemonAction::Status)),
+        "reload" => Ok(CliCommand::Daemon(DaemonAction::Reload)),
         other => Err(format!("unknown `gshell daemon` action: {other}")),
     }
+}
+
+/// Parses `gshell upgrade [--outdated|--all] [--sandbox <id>] [--session <name>] [--restart-sessions] [--stop-standalone] [--dry-run] [--json]`.
+fn parse_upgrade(args: &[String]) -> Result<CliCommand, String> {
+    let mut opts = UpgradeOptions::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--outdated" => {
+                opts.outdated = true;
+                i += 1;
+            }
+            "--all" => {
+                opts.all = true;
+                i += 1;
+            }
+            "--sandbox" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("`--sandbox` requires a sandbox ID".to_string());
+                };
+                if val.trim().is_empty() {
+                    return Err("`--sandbox` must not be empty".to_string());
+                }
+                opts.sandbox = Some(val.trim().to_string());
+                i += 2;
+            }
+            "--session" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("`--session` requires a session name".to_string());
+                };
+                let norm = val.trim().to_ascii_lowercase();
+                if !is_valid_session_name(&norm) {
+                    return Err(format!("invalid session name '{val}'"));
+                }
+                opts.session = Some(norm);
+                i += 2;
+            }
+            "--restart-sessions" => {
+                opts.restart_sessions = true;
+                i += 1;
+            }
+            "--stop-standalone" => {
+                opts.stop_standalone = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                opts.dry_run = true;
+                i += 1;
+            }
+            "--json" => {
+                opts.json = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown flag for `gshell upgrade`: {other}")),
+        }
+    }
+    if opts.outdated && opts.all {
+        return Err("`--outdated` and `--all` are mutually exclusive".to_string());
+    }
+    if !opts.all && opts.sandbox.is_none() && opts.session.is_none() {
+        opts.outdated = true;
+    }
+    Ok(CliCommand::Upgrade(opts))
 }
 
 /// Parses `gshell mcp list|enable|disable|isolate|sync ...`.
@@ -2385,12 +2493,11 @@ fn parse_internal_exec_runsc(args: &[String]) -> Result<CliCommand, String> {
     })
 }
 
-/// Parses `gshell session <ls|list|stop|clean> [options]`.
+/// Parses `gshell session <ls|list|stop|restart|clean> [options]`.
 fn parse_session(args: &[String]) -> Result<CliCommand, String> {
-    let sub = args
-        .first()
-        .map(String::as_str)
-        .ok_or_else(|| "Usage: gshell session <ls|list|stop|clean> [options]".to_string())?;
+    let sub = args.first().map(String::as_str).ok_or_else(|| {
+        "Usage: gshell session <ls|list|stop|restart|clean> [options]".to_string()
+    })?;
     let rest = &args[1..];
     match sub {
         "ls" | "list" => {
@@ -2438,6 +2545,48 @@ fn parse_session(args: &[String]) -> Result<CliCommand, String> {
                 json,
             }))
         }
+        "restart" => {
+            let mut name: Option<String> = None;
+            let mut all = false;
+            let mut outdated = false;
+            let mut json = false;
+            for a in rest {
+                match a.as_str() {
+                    "--all" => all = true,
+                    "--outdated" => outdated = true,
+                    "--json" => json = true,
+                    f if f.starts_with('-') => {
+                        return Err(format!("unknown flag for `gshell session restart`: {f}"))
+                    }
+                    val => {
+                        let norm = val.trim().to_ascii_lowercase();
+                        if !is_valid_session_name(&norm) {
+                            return Err(format!("invalid session name '{val}'"));
+                        }
+                        if name.is_some() {
+                            return Err(
+                                "`gshell session restart` accepts at most one session name"
+                                    .to_string(),
+                            );
+                        }
+                        name = Some(norm);
+                    }
+                }
+            }
+            let modes = u8::from(name.is_some()) + u8::from(all) + u8::from(outdated);
+            if modes != 1 {
+                return Err(
+                    "Usage: gshell session restart <name> | --all | --outdated [--json]"
+                        .to_string(),
+                );
+            }
+            Ok(CliCommand::Session(SessionCommand::Restart {
+                name,
+                all,
+                outdated,
+                json,
+            }))
+        }
         "clean" => {
             let mut json = false;
             for a in rest {
@@ -2451,7 +2600,7 @@ fn parse_session(args: &[String]) -> Result<CliCommand, String> {
             Ok(CliCommand::Session(SessionCommand::Clean { json }))
         }
         other => Err(format!(
-            "unknown `gshell session` subcommand '{other}' (expected ls, list, stop, or clean)"
+            "unknown `gshell session` subcommand '{other}' (expected ls, list, stop, restart, or clean)"
         )),
     }
 }
@@ -2571,7 +2720,7 @@ pub fn usage_text() -> String {
         "  gshell [--debug] run [--policy <path>] [--overlay <path>...] [--no-overlays] [--workdir <dir>] [--agent <claude|codex|agy|opencode>]",
         "             [--agents-dir <dir>] [--agent-dot <host:guest>]",
         "             [--mount <host:guest[:ro|:rw]>...] [--env KEY=VALUE] [--env-from KEY] [--name <name>] [--rootfs <dir>]",
-        "             [--rootfs-mode <auto|host|image>] [--persist <name>] [--mirror-workdir] [--git-parent-repo <rw|ro|none>] [--standalone] [--dry-run] [--debug] [--] [<cmd> [args...]]",
+        "             [--rootfs-mode <auto|host|image>] [--persist <name>] [--mirror-workdir] [--git-parent-repo <rw|ro|none>] [--orca-bot] [--standalone] [--dry-run] [--debug] [--] [<cmd> [args...]]",
         "  gshell ps [--json]",
         "  gshell stop <sandbox_id>",
         "  gshell session <ls|list|stop <name>|--all|clean> [--json]",

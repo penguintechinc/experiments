@@ -589,10 +589,74 @@ if [ "\$#" -gt 0 ]; then
       --) break ;;
       --add-dir|-add-dir) _expect_dir_mode="rw" ;;
       --add-dir=*|-add-dir=*) _add_dir_mount "\${_arg#*=}" rw ;;
-      --plugin-dir) _expect_dir_mode="ro" ;;
-      --plugin-dir=*) _add_dir_mount "\${_arg#*=}" ro ;;
+      --plugin-dir|--mcp-config|--settings|--system-prompt-file|--append-system-prompt-file) _expect_dir_mode="ro" ;;
+      --plugin-dir=*|--mcp-config=*|--settings=*|--system-prompt-file=*|--append-system-prompt-file=*) _add_dir_mount "\${_arg#*=}" ro ;;
     esac
   done
+fi
+
+_is_orca_bot=0
+if [ -n "\${ORCA_BOT_TOOLS_TOKEN:-}" ]; then
+  _is_orca_bot=1
+else
+  _check_bot_session_file() {
+    local _base="\$1" _sid="\$2" _sf=""
+    [ -n "\$_base" ] && [ -n "\$_sid" ] || return 1
+    case "\$_sid" in
+      */*|*\\*|*..*) return 1 ;;
+    esac
+    _sf="\${_base}/orca-sessions/\${_sid}.json"
+    [ -f "\$_sf" ] || return 1
+    grep -Eq '"orcaBot"[[:space:]]*:[[:space:]]*("1"|true)' "\$_sf" 2>/dev/null
+  }
+  _hermes_base="\${HERMES_HOME:-\${HOME:+\${HOME}/.hermes}}"
+  _agy_base="\${ANTIGRAVITY_APP_DATA_DIR:-\${HOME:+\${HOME}/.gemini/antigravity-cli}}"
+  if _check_bot_session_file "\$_hermes_base" "\${HERMES_SESSION_ID:-}" \
+    || _check_bot_session_file "\$_hermes_base" "\${HERMES_SESSION_CHAT_ID:-}" \
+    || _check_bot_session_file "\$_agy_base" "\${ANTIGRAVITY_CONVERSATION_ID:-}"; then
+    _is_orca_bot=1
+  fi
+fi
+if [ "\$_is_orca_bot" = "1" ]; then
+  _extra_args+=(--orca-bot)
+  for _bot_var in \
+    ORCA_AGENT_SESSION_ID \
+    ORCA_STRUCTURED_SESSION \
+    ORCA_SHARED_TOOL_PROCESS_PROVIDER \
+    ORCA_ACP_DIRECT_MCP_AGENT \
+    ORCA_RUNTIME_SOURCE_ID \
+    ORCA_RUNTIME_SOURCE_INCARNATION \
+    ORCA_RUNTIME_SOURCE_PROFILE_PATH \
+    CLAUDE_CODE_PLUGIN_DIRS \
+    ORCA_CLAUDE_INJECTED_CONFIG_DIR \
+    ORCA_CLAUDE_CONFIG_DIR \
+    ORCA_CODEX_HOME \
+    ORCA_OPENCODE_CONFIG_DIR; do
+    if [ -n "\${!_bot_var:-}" ]; then
+      _extra_args+=(--env-from "\$_bot_var")
+    fi
+  done
+  if [ -n "\${ORCA_SHARED_TOOL_PROCESS_PROVIDER:-}" ] && [ -n "\${ORCA_AGENT_SESSION_TOOL_TOKEN:-}" ]; then
+    _extra_args+=(--env-from ORCA_AGENT_SESSION_TOOL_TOKEN)
+  fi
+  for _bot_dir_var in \
+    ORCA_CLAUDE_INJECTED_CONFIG_DIR \
+    ORCA_CLAUDE_CONFIG_DIR \
+    ORCA_CODEX_HOME \
+    ORCA_OPENCODE_CONFIG_DIR; do
+    _add_dir_mount "\${!_bot_dir_var:-}" ro
+  done
+  if [ -n "\${CLAUDE_CODE_PLUGIN_DIRS:-}" ]; then
+    _old_ifs="\$IFS"
+    IFS=':'
+    for _pdir in \$CLAUDE_CODE_PLUGIN_DIRS; do
+      _add_dir_mount "\$_pdir" ro
+    done
+    IFS="\$_old_ifs"
+  fi
+  if [ -d "\${_orca_cfg}/skills" ]; then
+    _add_dir_mount "\${_orca_cfg}/skills" ro
+  fi
 fi
 
 if command -v git >/dev/null 2>&1; then

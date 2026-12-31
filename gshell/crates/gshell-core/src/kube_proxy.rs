@@ -256,6 +256,49 @@ pub fn render_sandbox_kubeconfig_seed(
     Ok(Some((yaml, allowed.len())))
 }
 
+/// Renders a credential-free kubeconfig seed, or an empty valid Config when 0 contexts match.
+pub fn render_sandbox_kubeconfig_seed_or_empty(
+    paths: &[PathBuf],
+    policy: &KubernetesPolicy,
+) -> Result<(String, usize), String> {
+    if let Some((yaml, count)) = render_sandbox_kubeconfig_seed(paths, policy)? {
+        Ok((yaml, count))
+    } else {
+        Ok((
+            "apiVersion: v1\nkind: Config\nclusters: []\ncontexts: []\nusers: []\n".to_string(),
+            0,
+        ))
+    }
+}
+
+/// Atomically writes `0444` `<seed_dir>/kubeconfig.seed` inside a user-scoped `0700` dir.
+pub fn write_kube_seed_atomic(seed_dir: &Path, seed_yaml: &str) -> Result<PathBuf, String> {
+    ensure_user_scoped_dir(seed_dir)?;
+    let seed_path = seed_dir.join("kubeconfig.seed");
+    let tmp_path = seed_dir.join(format!(".kubeconfig.seed.tmp.{}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o444)
+        .open(&tmp_path)
+        .map_err(|e| format!("failed creating {}: {e}", tmp_path.display()))?;
+    file.write_all(seed_yaml.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("failed writing {}: {e}", tmp_path.display()))?;
+    drop(file);
+    let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o444));
+    fs::rename(&tmp_path, &seed_path).map_err(|e| {
+        format!(
+            "failed renaming {} to {}: {e}",
+            tmp_path.display(),
+            seed_path.display()
+        )
+    })?;
+    let _ = fs::set_permissions(&seed_path, fs::Permissions::from_mode(0o444));
+    Ok(seed_path)
+}
+
 /// Resolves the host `gshell-kube-proxy` helper binary path when installed.
 pub fn find_host_kube_proxy() -> Option<PathBuf> {
     if let Some(explicit) = env::var_os("GSHELL_KUBE_PROXY_BIN").filter(|v| !v.is_empty()) {
@@ -294,6 +337,8 @@ pub struct KubeProxyConfig {
     pub policy: KubernetesPolicy,
     /// Host-only `0700` directory holding `worker.sock` and `policy.json` (NEVER mounted in sandbox).
     pub internal_dir: PathBuf,
+    /// Optional separate read-only directory holding credential-free `kubeconfig.seed` for live sync.
+    pub seed_dir: Option<PathBuf>,
     /// Path to the host `gshell-kube-proxy` executable.
     pub kube_proxy_binary: PathBuf,
     /// Host kubeconfig files supplied to the worker via `--kubeconfig`.
@@ -500,6 +545,8 @@ pub struct KubeProxyHandle {
     uds_path: Option<PathBuf>,
     tcp_addr: Option<SocketAddr>,
     internal_dir: PathBuf,
+    seed_dir: Option<PathBuf>,
+    kubeconfig_paths: Vec<PathBuf>,
     stop: Arc<AtomicBool>,
     worker: Arc<Mutex<WorkerState>>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -516,9 +563,18 @@ impl KubeProxyHandle {
         self.tcp_addr
     }
 
-    /// Atomically hot-swaps `<internal_dir>/policy.json` without restarting the worker or sandbox.
+    /// Atomically hot-swaps `<internal_dir>/policy.json` and live `kubeconfig.seed`.
     pub fn update_policy(&self, next: KubernetesPolicy) -> Result<(), String> {
         write_policy_json_atomic(&self.internal_dir, &next)?;
+        if let Some(ref sd) = self.seed_dir {
+            let paths = if self.kubeconfig_paths.is_empty() {
+                resolve_host_kubeconfig_paths()
+            } else {
+                self.kubeconfig_paths.clone()
+            };
+            let (seed_yaml, _count) = render_sandbox_kubeconfig_seed_or_empty(&paths, &next)?;
+            write_kube_seed_atomic(sd, &seed_yaml)?;
+        }
         Ok(())
     }
 
@@ -545,6 +601,9 @@ impl KubeProxyHandle {
             let _ = fs::remove_file(uds);
         }
         let _ = fs::remove_dir_all(&self.internal_dir);
+        if let Some(ref sd) = self.seed_dir {
+            let _ = fs::remove_dir_all(sd);
+        }
     }
 }
 
@@ -691,9 +750,39 @@ pub fn start_uds_kube_proxy_bridge(
             canon_parent.display()
         ));
     }
+    let canon_seed_dir = if let Some(ref sd) = cfg.seed_dir {
+        ensure_user_scoped_dir(sd)?;
+        let csd = fs::canonicalize(sd).unwrap_or_else(|_| sd.clone());
+        if csd.starts_with(&canon_internal) || canon_internal.starts_with(&csd) {
+            return Err(format!(
+                "kube-proxy seed_dir {} must be strictly separate from internal_dir {}",
+                csd.display(),
+                canon_internal.display()
+            ));
+        }
+        if csd.starts_with(&canon_parent) {
+            return Err(format!(
+                "kube-proxy seed_dir {} must not reside inside socket dir {}",
+                csd.display(),
+                canon_parent.display()
+            ));
+        }
+        let init_paths = if cfg.kubeconfig_paths.is_empty() {
+            resolve_host_kubeconfig_paths()
+        } else {
+            cfg.kubeconfig_paths.clone()
+        };
+        let (seed_yaml, _count) =
+            render_sandbox_kubeconfig_seed_or_empty(&init_paths, &cfg.policy)?;
+        write_kube_seed_atomic(&csd, &seed_yaml)?;
+        Some(csd)
+    } else {
+        None
+    };
 
     let policy_path = write_policy_json_atomic(&canon_internal, &cfg.policy)?;
     let worker_uds = canon_internal.join("worker.sock");
+    let kc_paths_saved = cfg.kubeconfig_paths.clone();
     let worker = Arc::new(Mutex::new(WorkerState {
         child: None,
         worker_uds,
@@ -765,6 +854,8 @@ pub fn start_uds_kube_proxy_bridge(
         uds_path: Some(uds_path.to_path_buf()),
         tcp_addr: None,
         internal_dir: canon_internal,
+        seed_dir: canon_seed_dir,
+        kubeconfig_paths: kc_paths_saved,
         stop,
         worker,
         thread: Mutex::new(Some(thr)),
@@ -780,8 +871,31 @@ pub fn start_tcp_kube_proxy_bridge(
     ensure_user_scoped_dir(&cfg.internal_dir)?;
     let canon_internal =
         fs::canonicalize(&cfg.internal_dir).unwrap_or_else(|_| cfg.internal_dir.clone());
+    let canon_seed_dir = if let Some(ref sd) = cfg.seed_dir {
+        ensure_user_scoped_dir(sd)?;
+        let csd = fs::canonicalize(sd).unwrap_or_else(|_| sd.clone());
+        if csd.starts_with(&canon_internal) || canon_internal.starts_with(&csd) {
+            return Err(format!(
+                "kube-proxy seed_dir {} must be strictly separate from internal_dir {}",
+                csd.display(),
+                canon_internal.display()
+            ));
+        }
+        let init_paths = if cfg.kubeconfig_paths.is_empty() {
+            resolve_host_kubeconfig_paths()
+        } else {
+            cfg.kubeconfig_paths.clone()
+        };
+        let (seed_yaml, _count) =
+            render_sandbox_kubeconfig_seed_or_empty(&init_paths, &cfg.policy)?;
+        write_kube_seed_atomic(&csd, &seed_yaml)?;
+        Some(csd)
+    } else {
+        None
+    };
     let policy_path = write_policy_json_atomic(&canon_internal, &cfg.policy)?;
     let worker_uds = canon_internal.join("worker.sock");
+    let kc_paths_saved = cfg.kubeconfig_paths.clone();
     let worker = Arc::new(Mutex::new(WorkerState {
         child: None,
         worker_uds,
@@ -838,6 +952,8 @@ pub fn start_tcp_kube_proxy_bridge(
         uds_path: None,
         tcp_addr: Some(local_addr),
         internal_dir: canon_internal,
+        seed_dir: canon_seed_dir,
+        kubeconfig_paths: kc_paths_saved,
         stop,
         worker,
         thread: Mutex::new(Some(thr)),
@@ -926,6 +1042,7 @@ contexts:
                 hmac_secret: "00".repeat(32),
                 policy,
                 internal_dir: internal_bad,
+                seed_dir: None,
                 kube_proxy_binary: PathBuf::from("/bin/true"),
                 kubeconfig_paths: vec![kc],
                 max_concurrent: 4,
@@ -976,13 +1093,14 @@ contexts:
         let root = env::temp_dir().join(format!("gk-{}", &tok[..12]));
         let socks = root.join("socks");
         let internal = root.join("int");
+        let seed_dir = root.join("seed");
         fs::create_dir_all(&socks).expect("mkdir socks");
         fs::set_permissions(&socks, fs::Permissions::from_mode(0o700)).expect("chmod");
         let kc = root.join("kubeconfig.yaml");
         fs::write(
             &kc,
             format!(
-                "apiVersion: v1\nkind: Config\ncurrent-context: dal2alpha\nclusters:\n  - name: c1\n    cluster:\n      server: http://127.0.0.1:{port}\nusers:\n  - name: u1\n    user:\n      token: secret-xyz\ncontexts:\n  - name: dal2alpha\n    context:\n      cluster: c1\n      user: u1\n"
+                "apiVersion: v1\nkind: Config\ncurrent-context: dal2alpha\nclusters:\n  - name: c1\n    cluster:\n      server: http://127.0.0.1:{port}\n  - name: c2\n    cluster:\n      server: http://127.0.0.1:{port}\nusers:\n  - name: u1\n    user:\n      token: secret-xyz\ncontexts:\n  - name: dal2alpha\n    context:\n      cluster: c1\n      user: u1\n  - name: do-ric1-beta\n    context:\n      cluster: c2\n      user: u1\n"
             ),
         )
         .expect("write kc");
@@ -996,6 +1114,9 @@ contexts:
         policy
             .contexts
             .insert("dal2alpha".to_string(), KubeAccessMode::ReadOnly);
+        policy
+            .contexts
+            .insert("do-*".to_string(), KubeAccessMode::Deny);
         let secret = "ab".repeat(32);
         let audit = Arc::new(Mutex::new(Vec::new()));
         let handle = start_uds_kube_proxy_bridge(
@@ -1005,6 +1126,7 @@ contexts:
                 hmac_secret: secret.clone(),
                 policy: policy.clone(),
                 internal_dir: internal.clone(),
+                seed_dir: Some(seed_dir.clone()),
                 kube_proxy_binary: script,
                 kubeconfig_paths: vec![kc],
                 max_concurrent: 8,
@@ -1012,6 +1134,10 @@ contexts:
             Some(Arc::clone(&audit)),
         )
         .expect("start kube proxy");
+
+        let init_seed = fs::read_to_string(seed_dir.join("kubeconfig.seed")).expect("read seed");
+        assert!(init_seed.contains("dal2alpha"), "{init_seed}");
+        assert!(!init_seed.contains("do-ric1-beta"), "{init_seed}");
 
         let call = |uds: &Path, req: &[u8]| -> String {
             let s = UnixStream::connect(uds).expect("connect");
@@ -1031,11 +1157,18 @@ contexts:
         );
         assert!(r1.contains("200 OK"), "{r1}");
 
-        // Live reload to Deny blocks subsequent request without restarting worker.
+        // Live reload adds exact do-ric1-beta and removes dal2alpha without restarting worker.
         policy
             .contexts
             .insert("dal2alpha".to_string(), KubeAccessMode::Deny);
-        handle.update_policy(policy).expect("update policy");
+        policy
+            .contexts
+            .insert("do-ric1-beta".to_string(), KubeAccessMode::ReadWrite);
+        handle.update_policy(policy.clone()).expect("update policy");
+        let reloaded_seed =
+            fs::read_to_string(seed_dir.join("kubeconfig.seed")).expect("read reloaded seed");
+        assert!(!reloaded_seed.contains("dal2alpha"), "{reloaded_seed}");
+        assert!(reloaded_seed.contains("do-ric1-beta"), "{reloaded_seed}");
         // Ensure mtime advances on coarse filesystems.
         thread::sleep(Duration::from_millis(20));
         let r2 = call(
@@ -1043,13 +1176,29 @@ contexts:
             b"GET /ctx/dal2alpha/api/v1/pods HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
         );
         assert!(r2.contains("403 Forbidden"), "{r2}");
+        let r3 = call(
+            handle.uds_path().expect("uds"),
+            b"GET /ctx/do-ric1-beta/api/v1/pods HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        assert!(r3.contains("200 OK"), "{r3}");
+
+        // Denying do-ric1-beta again removes it from the live seed.
+        policy
+            .contexts
+            .insert("do-ric1-beta".to_string(), KubeAccessMode::Deny);
+        handle.update_policy(policy).expect("deny do-ric1-beta");
+        let empty_seed =
+            fs::read_to_string(seed_dir.join("kubeconfig.seed")).expect("read empty seed");
+        assert!(!empty_seed.contains("do-ric1-beta"), "{empty_seed}");
+        assert!(empty_seed.contains("contexts: []"), "{empty_seed}");
 
         handle.shutdown();
+        assert!(!seed_dir.exists(), "shutdown must remove seed_dir");
         stop_srv.store(true, Ordering::SeqCst);
         let _ = srv_thr.join();
         let _ = fs::remove_dir_all(&root);
         let events = audit.lock().expect("audit lock");
-        assert!(events.len() >= 2, "{events:?}");
+        assert!(events.len() >= 3, "{events:?}");
         assert!(events.iter().all(|e| !e.reason.contains("secret-xyz")));
     }
 }

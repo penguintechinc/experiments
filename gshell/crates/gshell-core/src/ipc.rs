@@ -5,6 +5,7 @@
 //! control requests and responses.
 
 use crate::agent::AgentKind;
+use crate::orca_bot_proxy::OrcaBotSessionContext;
 use crate::peer_cred::{
     current_euid, read_secret_file_0600, verify_uds_peer_same_user,
     verify_user_scoped_socket_parent,
@@ -214,6 +215,15 @@ pub struct SandboxRecord {
     /// Orca correlation labels; `None` when the sandbox was not launched by Orca.
     #[serde(default)]
     pub orca: Option<OrcaLabels>,
+    /// `gshell` package version that launched this sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gshell_version: Option<String>,
+    /// Truncated SHA-256 hex fingerprint of the `gshell-guest` binary used at launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_fingerprint: Option<String>,
+    /// Sorted feature identifiers active for this sandbox instance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
 }
 
 /// Tagged IPC request sent by `gshell` CLI or tests to `gshelld`.
@@ -253,6 +263,18 @@ pub enum DaemonRequest {
         /// Orca correlation labels; display hints only, never used for authorization.
         #[serde(default)]
         orca: Option<OrcaLabels>,
+        /// `gshell` package version launching this sandbox.
+        #[serde(default)]
+        gshell_version: Option<String>,
+        /// Truncated SHA-256 hex fingerprint of the `gshell-guest` binary.
+        #[serde(default)]
+        guest_fingerprint: Option<String>,
+        /// Sorted feature identifiers enabled for this sandbox.
+        #[serde(default)]
+        features: Vec<String>,
+        /// Host-only Orca bot session context (bot sessions ONLY; never persisted to `SandboxRecord`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orca_bot: Option<OrcaBotSessionContext>,
     },
     /// Records the live sandbox process PID after launch.
     UpdateSandboxPid {
@@ -350,6 +372,24 @@ pub enum DaemonResponse {
         /// Host Kubernetes API proxy TCP address (macOS).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kube_proxy_tcp: Option<String>,
+        /// Host read-only directory containing live-synced credential-free `kubeconfig.seed`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kube_seed_dir: Option<String>,
+        /// Host Orca bot RPC proxy UDS path (Linux, bot sessions only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orca_bot_rpc_uds: Option<String>,
+        /// Host Orca bot RPC proxy TCP address (macOS, bot sessions only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orca_bot_rpc_tcp: Option<String>,
+        /// Host Orca bot MCP bridge UDS path (Linux, bot sessions only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orca_bot_mcp_uds: Option<String>,
+        /// Host Orca bot MCP bridge TCP address (macOS, bot sessions only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orca_bot_mcp_tcp: Option<String>,
+        /// Initial Orca `runtimeId` advertised inside the bot sandbox.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orca_bot_runtime_id: Option<String>,
     },
     /// Reply to [`DaemonRequest::ListSandboxes`].
     SandboxList {
@@ -538,6 +578,12 @@ mod tests {
                 git_sign_tcp: None,
                 kube_proxy_uds: None,
                 kube_proxy_tcp: None,
+                kube_seed_dir: None,
+                orca_bot_rpc_uds: None,
+                orca_bot_rpc_tcp: None,
+                orca_bot_mcp_uds: None,
+                orca_bot_mcp_tcp: None,
+                orca_bot_runtime_id: None,
             }
         );
         srv.join().expect("join");
@@ -607,6 +653,10 @@ mod tests {
             no_overlays: false,
             extra_binary_aliases: aliases,
             orca: None,
+            gshell_version: Some("0.1.0".to_string()),
+            guest_fingerprint: Some("0123456789abcdef".to_string()),
+            features: vec!["guest_shim".to_string()],
+            orca_bot: None,
         };
         let raw = serde_json::to_string(&req).expect("serialize");
         assert!(raw.contains("\"type\":\"register_sandbox\""));
@@ -737,6 +787,10 @@ mod tests {
             no_overlays: false,
             extra_binary_aliases: BTreeMap::new(),
             orca: Some(labels.clone()),
+            gshell_version: None,
+            guest_fingerprint: None,
+            features: Vec::new(),
+            orca_bot: None,
         };
         let raw = serde_json::to_string(&req).expect("serialize req");
         let back: DaemonRequest = serde_json::from_str(&raw).expect("deserialize req");
@@ -762,6 +816,9 @@ mod tests {
             status: "running".to_string(),
             agent: None,
             orca: Some(labels),
+            gshell_version: Some("0.1.0".to_string()),
+            guest_fingerprint: Some("abcdef0123456789".to_string()),
+            features: vec!["kube_live_seed".to_string()],
         };
         let raw_rec = serde_json::to_string(&rec).expect("serialize rec");
         let back_rec: SandboxRecord = serde_json::from_str(&raw_rec).expect("deserialize rec");

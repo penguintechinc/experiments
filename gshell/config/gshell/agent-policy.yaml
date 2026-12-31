@@ -801,3 +801,55 @@ kubernetes:
     "*gamma*": read_only
     "*prod*": read_only
     "do-*": read_only
+
+# Host-side Orca Bot Bridge (bot sessions ONLY; never active for standard sessions).
+# Keeps host orca-runtime.json (authToken) and ORCA_BOT_TOOLS_TOKEN strictly on the host.
+orca_bot:
+  enabled: true
+  allow_bot_mcps: true
+  allow_methods:
+    - "status.get"
+    - "agentSession.toolCaller"
+    - "bots.*"
+    - "connector.*"
+    - "slack.*"
+    - "google.status"
+    - "google.readDownload"
+    - "google.bot.set"
+    - "gmail.*"
+    - "calendar.*"
+    - "contacts.*"
+    - "drive.*"
+    - "docs.*"
+    - "sheets.*"
+    - "linear.*"
+    - "jira.*"
+    - "discord.*"
+    - "telegram.*"
+    - "lark.*"
+    - "webhooks.call"
+    - "webhooks.calls"
+    - "webhooks.card"
+    - "webhooks.check"
+    - "webhooks.list"
+    - "skills.discover"
+    - "skills.share"
+    - "artifacts.*"
+    - "mcpServers.list"
+  deny_methods:
+    - "terminal.*"
+    - "computer.*"
+    - "plugin.*"
+    - "account.*"
+    - "worktree.*"
+    - "repo.*"
+    - "project.*"
+    - "host.*"
+    - "environment.*"
+    - "agent.*"
+    - "orchestration.*"
+    - "settings.*"
+    - "emulator.*"
+    - "browser.*"
+    - "vm.*"
+    - "mcpServers.connect"

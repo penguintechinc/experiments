@@ -121,21 +121,41 @@ export function createController(orca, deps = {}) {
           name: workspaces.find((w) => w.id === link?.workspaceId)?.name ?? r.name ?? r.folder,
           status: r.status,
           createdAt: r.createdAt,
+          gshellVersion: r.gshellVersion,
+          outdated: r.outdated,
+          outdatedReason: r.outdatedReason,
+          features: r.features,
           linked,
           reason: link?.reason ?? null,
           canRestart: linked && Boolean(link.sessionId) && isWrapperOverride(overrides, link.agent, platform),
           canStartFresh: linked
         }
       })
+      const outdatedIds = rows
+        .filter((r) => r.status === 'running' && r.outdated)
+        .map((r) => r.id)
+      const resumableOutdatedIds = rows
+        .filter((r) => r.status === 'running' && r.outdated && r.canRestart)
+        .map((r) => r.id)
       return {
         ...base,
         sandboxes: rows,
         runningIds: records.filter((r) => r.status === 'running').map((r) => r.id),
+        outdatedIds,
+        resumableOutdatedIds,
         nativeChatRunning: records.filter((r) => isNativeChat(r) && r.status === 'running').length,
         error: null
       }
     } catch (error) {
-      return { ...base, sandboxes: [], runningIds: [], nativeChatRunning: 0, error: error.message }
+      return {
+        ...base,
+        sandboxes: [],
+        runningIds: [],
+        outdatedIds: [],
+        resumableOutdatedIds: [],
+        nativeChatRunning: 0,
+        error: error.message
+      }
     }
   }
 
@@ -256,6 +276,11 @@ export function createController(orca, deps = {}) {
         await gshell.clean()
       }),
     'service.start': () => operate('Start service', () => service.start()),
+    'service.reload': () =>
+      operate('Reload policy', async () => {
+        const msg = String((await gshell.daemonReload()) ?? '').trim()
+        return { message: msg || 'Policy reloaded live' }
+      }),
     'service.stop': ({ expected }) =>
       operate('Stop service', async () => {
         const { running } = await confirmedSnapshot(expected)
@@ -283,6 +308,53 @@ export function createController(orca, deps = {}) {
         await service.restart()
         const result = await resumeSaved()
         return { ok: result.ok, message: [result.message, ...skipped].join('\n') }
+      }),
+    'sandboxes.upgrade': ({ expected }) =>
+      operate('Upgrade outdated sandboxes', async () => {
+        const snap = await snapshot()
+        const outdated = snap.records.filter(
+          (r) => r.status === 'running' && !isNativeChat(r) && r.outdated
+        )
+        const same =
+          Array.isArray(expected) &&
+          expected.length === outdated.length &&
+          outdated.every((r) => expected.includes(r.id))
+        if (!same) throw new Error('The outdated sandboxes changed; review the list and confirm again')
+        const overrides = await readOverrides().catch(() => null)
+        const resumable = []
+        const skipped = []
+        for (const r of outdated) {
+          const link = snap.sessions.get(r.id)
+          if (link?.linked && link.sessionId && isWrapperOverride(overrides, link.agent, platform)) {
+            const { agent, workspaceId, sessionId } = link
+            resumable.push({ sandboxId: r.id, agent, workspaceId, sessionId })
+          } else {
+            skipped.push(`${r.id}: left running (not resumable in Orca)`)
+          }
+        }
+        if (resumable.length === 0) {
+          return { ok: true, message: skipped.join('\n') || 'No resumable outdated sandboxes to upgrade' }
+        }
+        const older = (await orca.storage.get(PENDING)) ?? []
+        const ids = new Set(resumable.map((r) => r.sessionId))
+        let pending = [...older.filter((o) => !ids.has(o.sessionId)), ...resumable]
+        await orca.storage.set(PENDING, pending)
+        const lines = []
+        let failed = 0
+        for (const item of resumable) {
+          try {
+            await restarter.stopAndWait(item.sandboxId)
+            const resumed = await restarter.resume(item)
+            lines.push(`${item.sandboxId}: upgraded to ${resumed.sandboxId}`)
+            pending = pending.filter((p) => p.sandboxId !== item.sandboxId)
+            await orca.storage.set(PENDING, pending)
+          } catch (error) {
+            if (error.unsafe) throw error
+            failed++
+            lines.push(`${item.sandboxId}: NOT resumed (session ${item.sessionId}): ${error.message}`)
+          }
+        }
+        return { ok: failed === 0, message: [...lines, ...skipped].join('\n') }
       }),
     'resume.remaining': () =>
       operate('Resume remaining', async () => {
@@ -340,6 +412,16 @@ export default function activate(orca) {
     await controller.updateStatusBar()
     orca.panels.post('state.changed', {})
     return 'Refreshed'
+  })
+  orca.commands.register('gvisor-sandboxes.reload-policy', async () => {
+    controller.actions['service.reload']({})
+    await controller.idle()
+    return (await controller.state()).lastResult?.message
+  })
+  orca.commands.register('gvisor-sandboxes.upgrade-sandboxes', async () => {
+    const st = await controller.state()
+    if (st.outdatedIds.length === 0) return 'All running sandboxes are up to date.'
+    return `${st.outdatedIds.length} outdated sandbox(es) running. Open the gVisor Sandboxes panel to review and upgrade.`
   })
   for (const name of ['start', 'stop', 'restart']) {
     orca.commands.register(`gvisor-sandboxes.service-${name}`, () => controller.serviceCommand(name))

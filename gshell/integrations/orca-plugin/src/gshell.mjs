@@ -15,6 +15,10 @@ function toRecord(raw) {
     status: text(raw.status) ?? 'unknown',
     folder: text(raw.workdir) ? posix.basename(raw.workdir.replaceAll('\\', '/')) : null,
     createdAt: Number.isFinite(raw.created_at_secs) ? raw.created_at_secs : null,
+    gshellVersion: text(raw.gshell_version),
+    outdated: Boolean(raw.outdated),
+    outdatedReason: text(raw.outdated_reason),
+    features: Array.isArray(raw.features) ? raw.features.filter((f) => typeof f === 'string') : [],
     orca: labels && {
       paneKey: text(labels.pane_key),
       workspaceId: text(labels.workspace_id),
@@ -47,6 +51,7 @@ export function createGshell({ run, bin }) {
     // --all removes every record that is not running with a live process.
     clean: async () => void (await call(['clean', '--all', '--json'])),
     daemonStop: async () => void (await call(['daemon', 'stop'])),
+    daemonReload: async () => call(['daemon', 'reload']),
     async daemonStatus() {
       let out
       try {

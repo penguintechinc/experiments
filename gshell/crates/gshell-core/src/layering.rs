@@ -998,6 +998,52 @@ pub fn merge_policy_values(mut base: Value, mut overlay: Value) -> Result<Value,
         }
     }
 
+    if let Some(orca_val) = ov_obj.remove("orca_bot") {
+        let mut orca_owned = orca_val;
+        let orca_ov = as_object_mut(&mut orca_owned, "policy overlay orca_bot")?;
+        let replace_all = orca_ov
+            .remove("replace")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if replace_all {
+            let mut next_orca = orca_ov.clone();
+            for list_key in [
+                "allow_methods",
+                "deny_methods",
+                "allow_mcp_ids",
+                "deny_mcp_ids",
+            ] {
+                if let Some(val) = next_orca.remove(list_key) {
+                    let mut tmp = Map::new();
+                    merge_unique_strings(&mut tmp, list_key, Some(val), &[], "policy.orca_bot")?;
+                    if let Some(deduped) = tmp.remove(list_key) {
+                        next_orca.insert(list_key.to_string(), deduped);
+                    }
+                }
+            }
+            base_obj.insert("orca_bot".to_string(), Value::Object(next_orca));
+        } else {
+            let orca_entry = base_obj
+                .entry("orca_bot".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            let dst_orca = as_object_mut(orca_entry, "policy.orca_bot")?;
+            for list_key in [
+                "allow_methods",
+                "deny_methods",
+                "allow_mcp_ids",
+                "deny_mcp_ids",
+            ] {
+                let add_list = orca_ov.remove(list_key);
+                if add_list.is_some() {
+                    merge_unique_strings(dst_orca, list_key, add_list, &[], "policy.orca_bot")?;
+                }
+            }
+            for (k, v) in orca_ov.iter() {
+                dst_orca.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
     for (k, v) in ov_obj.iter() {
         base_obj.insert(k.clone(), v.clone());
     }
@@ -1382,6 +1428,73 @@ kubernetes:
             replaced["kubernetes"]["contexts"],
             serde_json::json!({ "only-alpha": "read_write" })
         );
+    }
+
+    #[test]
+    fn test_merge_policy_orca_bot_dedup_and_replace() {
+        let base = parse_yaml(
+            r#"
+version: 1
+orca_bot:
+  enabled: true
+  allow_bot_mcps: true
+  allow_methods:
+    - "status.get"
+    - "bots.*"
+  deny_methods:
+    - "terminal.*"
+"#,
+        )
+        .expect("parse base");
+        let ov = parse_yaml(
+            r#"
+orca_bot:
+  allow_methods:
+    - "bots.*"
+    - "slack.*"
+  deny_methods:
+    - "computer.*"
+  allow_mcp_ids:
+    - "slack-*"
+    - "slack-*"
+"#,
+        )
+        .expect("parse overlay");
+        let merged = merge_policy_values(base.clone(), ov).expect("merge orca_bot");
+        assert_eq!(merged["orca_bot"]["enabled"], true);
+        assert_eq!(merged["orca_bot"]["allow_bot_mcps"], true);
+        assert_eq!(
+            merged["orca_bot"]["allow_methods"],
+            serde_json::json!(["status.get", "bots.*", "slack.*"])
+        );
+        assert_eq!(
+            merged["orca_bot"]["deny_methods"],
+            serde_json::json!(["terminal.*", "computer.*"])
+        );
+        assert_eq!(
+            merged["orca_bot"]["allow_mcp_ids"],
+            serde_json::json!(["slack-*"])
+        );
+
+        let ov_replace = parse_yaml(
+            r#"
+orca_bot:
+  replace: true
+  enabled: true
+  allow_bot_mcps: false
+  allow_methods:
+    - "status.get"
+    - "status.get"
+"#,
+        )
+        .expect("parse replace");
+        let replaced = merge_policy_values(base, ov_replace).expect("replace orca_bot");
+        assert_eq!(replaced["orca_bot"]["allow_bot_mcps"], false);
+        assert_eq!(
+            replaced["orca_bot"]["allow_methods"],
+            serde_json::json!(["status.get"])
+        );
+        assert!(replaced["orca_bot"].get("deny_methods").is_none());
     }
 
     #[test]

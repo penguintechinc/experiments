@@ -211,9 +211,9 @@ else
   fail "gwshell-wsl-entry.sh --gshell-subcommand failed: $sub_out"
 fi
 
-# 8. gwshell-wsl-entry.sh --gshell-subcommand forwards kube/ps/stop/clean/daemon/session for the Orca plugin and persistent sessions.
+# 8. gwshell-wsl-entry.sh --gshell-subcommand forwards kube/ps/stop/clean/daemon/session/upgrade for the Orca plugin and persistent sessions.
 sub_ok=1
-for sc in kube ps stop clean daemon session; do
+for sc in kube ps stop clean daemon session upgrade; do
   sc_out="$(PATH="$TMP/bin:$PATH" bash "$ROOT/scripts/gwshell-wsl-entry.sh" --gshell-subcommand "$sc" -- --json 2>&1)" || sub_ok=0
   printf '%s\n' "$sc_out" | grep -qxF "ARGS:$sc --json" || { echo "mismatch for $sc: $sc_out" >&2; sub_ok=0; }
 done

@@ -84,6 +84,15 @@ pub fn reap_sandboxes(
     let mut cleaned = 0usize;
     for id in to_clean {
         if let Some(mut entry) = sandboxes.remove(&id) {
+            if let Some(mcp) = entry.orca_bot_mcp.take() {
+                mcp.shutdown();
+            }
+            if let Some(rpc) = entry.orca_bot_rpc.take() {
+                rpc.shutdown();
+            }
+            if let Some(kp) = entry.kube_proxy.take() {
+                kp.shutdown();
+            }
             if let Some(gs) = entry.git_sign.take() {
                 gs.shutdown();
             }

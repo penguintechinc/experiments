@@ -150,6 +150,12 @@ impl LandlockPlan {
         if let Some(ref kp_uds) = input.kube_proxy_uds_host {
             insert_rule(&mut map, kp_uds.clone(), false);
         }
+        if let Some(ref rpc_uds) = input.orca_bot_rpc_uds_host {
+            insert_rule(&mut map, rpc_uds.clone(), false);
+        }
+        if let Some(ref mcp_uds) = input.orca_bot_mcp_uds_host {
+            insert_rule(&mut map, mcp_uds.clone(), false);
+        }
         if let Some(bus) = systemd_bus_path {
             insert_rule(&mut map, bus.to_path_buf(), false);
         }
@@ -643,6 +649,12 @@ mod tests {
             macos_git_sign_addr: None,
             kube_proxy_uds_host: Some(base.join("kube.sock")),
             macos_kube_proxy_addr: None,
+            orca_bot_rpc_uds_host: Some(base.join("orca-bot-rpc.sock")),
+            macos_orca_bot_rpc_addr: None,
+            orca_bot_mcp_uds_host: Some(base.join("orca-bot-mcp.sock")),
+            macos_orca_bot_mcp_addr: None,
+            orca_bot_runtime_id: None,
+            orca_bot_real_cli: None,
             guest_proxy_port: 3128,
             hmac_secret: "secret".to_string(),
             extra_deny_paths: Vec::new(),

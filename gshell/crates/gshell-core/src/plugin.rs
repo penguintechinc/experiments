@@ -1280,6 +1280,52 @@ fn check_raw_policy_no_downgrade(val: &Value, ctx: &str) -> Result<(), String> {
             }
         }
     }
+    if let Some(orca_bot) = obj.get("orca_bot").and_then(Value::as_object) {
+        if let Some(allow_val) = orca_bot.get("allow_methods") {
+            let allow_arr = allow_val
+                .as_array()
+                .ok_or_else(|| format!("{ctx}.orca_bot.allow_methods must be a list of strings"))?;
+            const FORBIDDEN_ORCA_PREFIXES: &[&str] = &[
+                "terminal.",
+                "computer.",
+                "plugin.",
+                "account.",
+                "worktree.",
+                "vm.",
+                "terminal*",
+                "computer*",
+                "plugin*",
+                "account*",
+                "worktree*",
+                "vm*",
+            ];
+            const FORBIDDEN_ORCA_PROBES: &[&str] = &[
+                "terminal.create",
+                "computer.click",
+                "plugin.install",
+                "account.add",
+                "worktree.create",
+                "vm.start",
+                "mcpServers.connect",
+            ];
+            for (idx, item) in allow_arr.iter().enumerate() {
+                let pat = item.as_str().ok_or_else(|| {
+                    format!("{ctx}.orca_bot.allow_methods[{idx}] must be a string")
+                })?;
+                if pat == "*"
+                    || pat == "mcpServers.connect"
+                    || FORBIDDEN_ORCA_PREFIXES.iter().any(|p| pat.starts_with(p))
+                    || FORBIDDEN_ORCA_PROBES
+                        .iter()
+                        .any(|probe| crate::policy::orca_glob_match(pat, probe))
+                {
+                    return Err(format!(
+                        "{ctx}: orca_bot.allow_methods entry '{pat}' is forbidden in plugins (cannot allow '*' or host-escape RPCs)"
+                    ));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3087,5 +3133,41 @@ mcp_servers:
         assert_eq!(from_arch[0].name, "base-cfg");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_plugin_policy_rejects_forbidden_orca_bot_allow_methods() {
+        for bad in [
+            "*",
+            "terminal.*",
+            "computer.click",
+            "plugin.*",
+            "account.add",
+            "worktree.*",
+            "vm.start",
+            "mcpServers.connect",
+            "mcpServers.*",
+        ] {
+            let raw = serde_json::json!({
+                "orca_bot": {
+                    "enabled": true,
+                    "allow_methods": [bad]
+                }
+            });
+            let err = check_raw_policy_no_downgrade(&raw, "test-plugin")
+                .expect_err(&format!("expected '{bad}' to be rejected"));
+            assert!(
+                err.contains("forbidden in plugins"),
+                "unexpected error for '{bad}': {err}"
+            );
+        }
+
+        let safe = serde_json::json!({
+            "orca_bot": {
+                "enabled": true,
+                "allow_methods": ["slack.*", "bots.connectors", "mcpServers.list"]
+            }
+        });
+        assert!(check_raw_policy_no_downgrade(&safe, "test-plugin").is_ok());
     }
 }

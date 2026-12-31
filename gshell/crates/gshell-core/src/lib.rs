@@ -17,6 +17,7 @@ pub mod layering;
 pub mod mcp_bridge;
 pub mod mcp_isolation;
 pub mod oci_pull;
+pub mod orca_bot_proxy;
 pub mod peer_cred;
 pub mod plugin;
 pub mod policy;

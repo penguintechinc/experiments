@@ -130,3 +130,28 @@ test('windows and macos wrapper names, db paths, and override checks', () => {
     assert.ok(!isWrapperOverride({ claude: bad }, 'claude', 'win32'), bad)
   }
 })
+
+test('parsePs retains outdated metadata while stripping secrets, and new commands exist', () => {
+  const parsed = parsePs(
+    JSON.stringify([
+      sandbox(1, {
+        gshell_version: '0.1.0',
+        outdated: true,
+        outdated_reason: 'gshell-guest changed',
+        features: ['kube_live_seed', 'guest_shim']
+      })
+    ])
+  )
+  assert.equal(parsed[0].gshellVersion, '0.1.0')
+  assert.equal(parsed[0].outdated, true)
+  assert.equal(parsed[0].outdatedReason, 'gshell-guest changed')
+  assert.deepEqual(parsed[0].features, ['kube_live_seed', 'guest_shim'])
+  const raw = JSON.stringify(parsed)
+  for (const leak of ['hmac', 'abcd', 'sock', 'egress', '9999', 'policy', '/home/u']) {
+    assert.ok(!raw.includes(leak), leak)
+  }
+  const manifest = JSON.parse(readFileSync(new URL('../orca-plugin.json', import.meta.url)))
+  const cmdIds = manifest.contributes.commands.map((c) => c.id)
+  assert.ok(cmdIds.includes('gvisor-sandboxes.reload-policy'))
+  assert.ok(cmdIds.includes('gvisor-sandboxes.upgrade-sandboxes'))
+})

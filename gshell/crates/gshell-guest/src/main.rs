@@ -16,6 +16,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,8 @@ const SIG_IGN_HANDLER: usize = 1;
 const GUEST_CLAUDE_JSON_SEED: &str = "/run/gshell/claude.json.seed";
 const GUEST_GITCONFIG_SEED: &str = "/run/gshell/gitconfig.seed";
 const GUEST_KUBECONFIG_SEED: &str = "/run/gshell/kubeconfig.seed";
+const GUEST_KUBECONFIG_LIVE_SEED: &str = "/run/gshell/kube-seed/kubeconfig.seed";
+const GUEST_KUBECONFIG_LIVE_DIR: &str = "/run/gshell/kube-seed";
 const GUEST_KUBE_PORT_PLACEHOLDER: &str = "__GSHELL_KUBE_PORT__";
 const GUEST_GIT_SIGN_TRAMPOLINE: &str = "/run/gshell/gshell-git-sign";
 const GUEST_SESSION_ENV_PATH: &str = "/run/gshell/session-env";
@@ -142,6 +145,11 @@ enum GuestMode {
         /// Raw arguments passed by git (`gpg.program` / `gpg.ssh.program`).
         args: Vec<String>,
     },
+    /// Host-side Orca bot MCP execution client (`--orca-bot-mcp [args...]`).
+    OrcaBotMcp {
+        /// Raw arguments passed by the guest Orca trampoline (`mcp connect|exec ...`).
+        args: Vec<String>,
+    },
     /// PID-1 keepalive mode for reusable persistent sandboxes (`--persist-init`).
     PersistInit,
     /// Per-invocation child launcher run via `runsc exec` (`--exec-child`).
@@ -175,6 +183,11 @@ where
     let raw: Vec<String> = args.into_iter().collect();
     if raw.first().map(String::as_str) == Some("--git-sign") {
         return Ok(GuestMode::GitSign {
+            args: raw[1..].to_vec(),
+        });
+    }
+    if raw.first().map(String::as_str) == Some("--orca-bot-mcp") {
+        return Ok(GuestMode::OrcaBotMcp {
             args: raw[1..].to_vec(),
         });
     }
@@ -456,7 +469,281 @@ fn kube_upstream_from_env() -> Result<Option<UpstreamTarget>, String> {
     )
 }
 
-/// Writes `<home_dir>/.kube/config` (`0600`) from the credential-free seed file.
+/// Resolves the optional host Orca bot RPC proxy upstream from `GSHELL_ORCA_BOT_RPC_UPSTREAM_*`.
+fn orca_bot_rpc_upstream_from_env() -> Result<Option<UpstreamTarget>, String> {
+    mcp_upstream_from_values(
+        env::var("GSHELL_ORCA_BOT_RPC_UPSTREAM_UDS").ok().as_deref(),
+        env::var("GSHELL_ORCA_BOT_RPC_UPSTREAM_TCP").ok().as_deref(),
+    )
+}
+
+/// Resolves the optional host Orca bot MCP bridge upstream from `GSHELL_ORCA_BOT_MCP_UPSTREAM_*`.
+fn orca_bot_mcp_upstream_from_env() -> Result<Option<UpstreamTarget>, String> {
+    mcp_upstream_from_values(
+        env::var("GSHELL_ORCA_BOT_MCP_UPSTREAM_UDS").ok().as_deref(),
+        env::var("GSHELL_ORCA_BOT_MCP_UPSTREAM_TCP").ok().as_deref(),
+    )
+}
+
+/// Escapes a string as a POSIX single-quoted literal.
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Escapes a string for embedding inside a JSON double-quoted string literal.
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Prepends `bin_dir` to a `PATH`-formatted string without introducing duplicate leading segments.
+fn prepend_path(existing: Option<std::ffi::OsString>, bin_dir: &Path) -> String {
+    let bin_str = bin_dir.to_string_lossy();
+    match existing.and_then(|v| v.into_string().ok()) {
+        Some(cur) if !cur.is_empty() => {
+            if cur.split(':').next() == Some(bin_str.as_ref()) {
+                cur
+            } else {
+                format!("{bin_str}:{cur}")
+            }
+        }
+        _ => bin_str.into_owned(),
+    }
+}
+
+/// Computes a collision-free per-sandbox Orca bot directory under temp storage,
+/// keeping `<dir>/sock/orca.sock` comfortably under Unix `sun_path` limits.
+fn orca_bot_root_dir(sandbox_id: &str) -> PathBuf {
+    let short: String = sandbox_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(12)
+        .collect();
+    let suffix = if short.is_empty() {
+        format!("{}", unsafe { getpid() })
+    } else {
+        short
+    };
+    let candidate = env::temp_dir().join(format!("gshell-orca-bot-{suffix}"));
+    if candidate
+        .join("sock")
+        .join("orca.sock")
+        .to_string_lossy()
+        .len()
+        <= 95
+    {
+        candidate
+    } else {
+        PathBuf::from(format!("/tmp/gb-{suffix}"))
+    }
+}
+
+/// Writes `0600` synthetic `<userdata_dir>/orca-runtime.json` pointing at the guest proxy socket.
+fn write_orca_bot_runtime_json(
+    userdata_dir: &Path,
+    runtime_id: &str,
+    sock_path: &Path,
+) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::create_dir_all(userdata_dir)
+        .map_err(|e| format!("failed creating {}: {e}", userdata_dir.display()))?;
+    fs::set_permissions(userdata_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("failed chmod 0700 {}: {e}", userdata_dir.display()))?;
+    let path = userdata_dir.join("orca-runtime.json");
+    let body = format!(
+        "{{\"runtimeId\":\"{}\",\"pid\":1,\"authToken\":\"gshell-orca-bot-proxy\",\"transports\":[{{\"kind\":\"unix\",\"endpoint\":\"{}\"}}]}}\n",
+        json_escape(runtime_id),
+        json_escape(&sock_path.to_string_lossy()),
+    );
+    fs::write(&path, body.as_bytes())
+        .map_err(|e| format!("failed writing {}: {e}", path.display()))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("failed chmod 0600 {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Writes the `0755` guest `orca` trampoline script redirecting `mcp connect|exec` to host bridge.
+fn write_orca_bot_trampoline(
+    bin_dir: &Path,
+    userdata_dir: &Path,
+    guest_bin: &Path,
+) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::create_dir_all(bin_dir)
+        .map_err(|e| format!("failed creating {}: {e}", bin_dir.display()))?;
+    fs::set_permissions(bin_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("failed chmod 0700 {}: {e}", bin_dir.display()))?;
+    let trampoline = bin_dir.join("orca");
+    let guest_q = sh_single_quote(&guest_bin.to_string_lossy());
+    let tramp_q = sh_single_quote(&trampoline.to_string_lossy());
+    let udp_q = sh_single_quote(&userdata_dir.to_string_lossy());
+    let script = format!(
+        "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"mcp\" ] && {{ [ \"${{2:-}}\" = \"connect\" ] || [ \"${{2:-}}\" = \"exec\" ]; }}; then\n  exec {guest_q} --orca-bot-mcp \"$@\"\nfi\nexport ORCA_CLI_HANDOFF={tramp_q}\nexport ORCA_USER_DATA_PATH={udp_q}\nif [ -n \"${{ORCA_RUNTIME_SOURCE_PROFILE_PATH:-}}\" ]; then\n  export ORCA_RUNTIME_SOURCE_PROFILE_PATH={udp_q}\nfi\nexec \"${{GSHELL_ORCA_REAL_CLI:-/opt/Orca/resources/bin/orca-ide}}\" \"$@\"\n"
+    );
+    fs::write(&trampoline, script.as_bytes())
+        .map_err(|e| format!("failed writing {}: {e}", trampoline.display()))?;
+    fs::set_permissions(&trampoline, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("failed chmod 0755 {}: {e}", trampoline.display()))?;
+    Ok(trampoline)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct OrcaBotMcpArgs {
+    mode: String,
+    id: String,
+    agent: String,
+    workspace: Option<String>,
+    outside_workspace: bool,
+}
+
+fn parse_orca_bot_mcp_args(raw: &[String]) -> Result<OrcaBotMcpArgs, String> {
+    let mut i = 0usize;
+    let mut mode = "connect".to_string();
+    if raw.get(i).map(String::as_str) == Some("mcp") {
+        i += 1;
+        if let Some(sub) = raw.get(i).map(String::as_str) {
+            if sub == "connect" || sub == "exec" {
+                mode = sub.to_string();
+                i += 1;
+            }
+        }
+    } else if let Some(sub) = raw.get(i).map(String::as_str) {
+        if sub == "connect" || sub == "exec" {
+            mode = sub.to_string();
+            i += 1;
+        }
+    }
+
+    let mut id: Option<String> = None;
+    let mut agent: Option<String> = None;
+    let mut workspace: Option<String> = None;
+    let mut outside_workspace = false;
+
+    while i < raw.len() {
+        let tok = raw[i].as_str();
+        if tok == "--outside-workspace" {
+            outside_workspace = true;
+        } else if tok == "--id" {
+            i += 1;
+            id = Some(
+                raw.get(i)
+                    .cloned()
+                    .ok_or_else(|| "--id requires a value".to_string())?,
+            );
+        } else if let Some(v) = tok.strip_prefix("--id=") {
+            id = Some(v.to_string());
+        } else if tok == "--agent" {
+            i += 1;
+            agent = Some(
+                raw.get(i)
+                    .cloned()
+                    .ok_or_else(|| "--agent requires a value".to_string())?,
+            );
+        } else if let Some(v) = tok.strip_prefix("--agent=") {
+            agent = Some(v.to_string());
+        } else if tok == "--workspace" {
+            i += 1;
+            workspace = Some(
+                raw.get(i)
+                    .cloned()
+                    .ok_or_else(|| "--workspace requires a value".to_string())?,
+            );
+        } else if let Some(v) = tok.strip_prefix("--workspace=") {
+            workspace = Some(v.to_string());
+        } else if tok.starts_with('-') {
+            return Err(format!("unknown flag for orca mcp {mode}: {tok}"));
+        } else if id.is_none() {
+            id = Some(tok.to_string());
+        } else {
+            return Err(format!("unexpected positional argument: {tok}"));
+        }
+        i += 1;
+    }
+
+    let id = id
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing MCP server id".to_string())?;
+    let agent = agent
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing --agent value".to_string())?;
+    Ok(OrcaBotMcpArgs {
+        mode,
+        id,
+        agent,
+        workspace,
+        outside_workspace,
+    })
+}
+
+fn run_orca_bot_mcp_with_addr(addr: &str, args: &[String]) -> Result<i32, String> {
+    let parsed = parse_orca_bot_mcp_args(args)?;
+    let mut stream = TcpStream::connect(addr)
+        .map_err(|e| format!("failed connecting to orca-bot MCP bridge {addr}: {e}"))?;
+    let _ = stream.set_nodelay(true);
+    let ws_field = match &parsed.workspace {
+        Some(w) => format!(",\"workspace\":\"{}\"", json_escape(w)),
+        None => String::new(),
+    };
+    let req = format!(
+        "{{\"mode\":\"{}\",\"id\":\"{}\",\"agent\":\"{}\"{},\"outside_workspace\":{}}}\n",
+        json_escape(&parsed.mode),
+        json_escape(&parsed.id),
+        json_escape(&parsed.agent),
+        ws_field,
+        if parsed.outside_workspace {
+            "true"
+        } else {
+            "false"
+        }
+    );
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("failed sending orca-bot MCP header: {e}"))?;
+
+    let status = read_line_bounded(&mut stream, 4096)?;
+    if status != "OK" {
+        return Err(format!("orca-bot MCP bridge rejected request: {status}"));
+    }
+
+    let mut wr = stream
+        .try_clone()
+        .map_err(|e| format!("failed cloning orca-bot MCP socket: {e}"))?;
+    let stdin_thread = thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        let _ = io::copy(&mut stdin, &mut wr);
+        let _ = wr.shutdown(Shutdown::Write);
+    });
+    let mut stdout = io::stdout().lock();
+    let _ = io::copy(&mut stream, &mut stdout);
+    let _ = stdout.flush();
+    drop(stdout);
+    let _ = stdin_thread.join();
+    Ok(0)
+}
+
+fn run_orca_bot_mcp(args: &[String]) -> Result<i32, String> {
+    let addr = env::var("GSHELL_ORCA_BOT_MCP_LOCAL_ADDR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "GSHELL_ORCA_BOT_MCP_LOCAL_ADDR is not set".to_string())?;
+    run_orca_bot_mcp_with_addr(&addr, args)
+}
+
+/// Atomically writes `<home_dir>/.kube/config` (`0600`) from the credential-free seed file.
 fn seed_guest_kubeconfig(
     home_dir: &Path,
     kubeconfig_seed: &Path,
@@ -493,10 +780,23 @@ fn seed_guest_kubeconfig(
     }
     let _ = fs::set_permissions(&kube_dir, fs::Permissions::from_mode(0o700));
     let dst = kube_dir.join("config");
-    if let Err(err) = fs::write(&dst, rendered.as_bytes()) {
+    let tmp = kube_dir.join(format!(".config.tmp.{}", unsafe { getpid() }));
+    if let Err(err) = fs::write(&tmp, rendered.as_bytes()) {
         if debug {
             eprintln!(
                 "gshell-guest: warning: failed to write {}: {err}",
+                tmp.display()
+            );
+        }
+        return None;
+    }
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    if let Err(err) = fs::rename(&tmp, &dst) {
+        let _ = fs::remove_file(&tmp);
+        if debug {
+            eprintln!(
+                "gshell-guest: warning: failed to rename {} to {}: {err}",
+                tmp.display(),
                 dst.display()
             );
         }
@@ -504,6 +804,53 @@ fn seed_guest_kubeconfig(
     }
     let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
     Some(dst.to_string_lossy().into_owned())
+}
+
+/// Polls the read-only live kubeconfig seed directory and refreshes `<home>/.kube/config`.
+struct KubeSeedWatcher {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl KubeSeedWatcher {
+    fn spawn(home_dir: PathBuf, seed_path: PathBuf, local_port: u16, debug: bool) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop);
+        let stamp_of = |p: &Path| -> Option<(Option<std::time::SystemTime>, u64)> {
+            fs::metadata(p).ok().map(|m| (m.modified().ok(), m.len()))
+        };
+        let mut last_stamp = stamp_of(&seed_path);
+        let handle = thread::spawn(move || {
+            while !stop_t.load(Ordering::SeqCst) {
+                for _ in 0..20 {
+                    if stop_t.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                let next_stamp = stamp_of(&seed_path);
+                if next_stamp.is_some()
+                    && next_stamp != last_stamp
+                    && seed_guest_kubeconfig(&home_dir, &seed_path, local_port, debug).is_some()
+                {
+                    last_stamp = next_stamp;
+                }
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for KubeSeedWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 /// Reads an ASCII newline-terminated header line bounded to `max_bytes`.
@@ -1322,6 +1669,10 @@ const FORBIDDEN_SESSION_ENV_KEYS: &[&str] = &[
     "GSHELL_GIT_SIGN_UPSTREAM_TCP",
     "GSHELL_KUBE_UPSTREAM_UDS",
     "GSHELL_KUBE_UPSTREAM_TCP",
+    "GSHELL_ORCA_BOT_RPC_UPSTREAM_UDS",
+    "GSHELL_ORCA_BOT_RPC_UPSTREAM_TCP",
+    "GSHELL_ORCA_BOT_MCP_UPSTREAM_UDS",
+    "GSHELL_ORCA_BOT_MCP_UPSTREAM_TCP",
     "GSHELL_LOCAL_FORWARDS",
 ];
 
@@ -1388,6 +1739,14 @@ fn read_session_env(path: &Path) -> Result<Vec<(String, String)>, String> {
     Ok(pairs)
 }
 
+struct OrcaBotChildEnv<'a> {
+    cli_command: Option<&'a str>,
+    user_data_path: Option<&'a str>,
+    bin_dir: Option<&'a str>,
+    mcp_local_addr: Option<&'a str>,
+    real_cli: Option<&'a str>,
+}
+
 /// Live local bridges kept running for the lifetime of PID-1 `Init` or `PersistInit`.
 struct GuestRuntime {
     proxy_url: String,
@@ -1395,6 +1754,11 @@ struct GuestRuntime {
     mcp_gw_local_addr: Option<String>,
     git_sign_local_addr: Option<String>,
     kubeconfig_path: Option<String>,
+    orca_bot_cli: Option<String>,
+    orca_bot_user_data_path: Option<String>,
+    orca_bot_bin_dir: Option<String>,
+    orca_bot_mcp_local_addr: Option<String>,
+    orca_bot_real_cli: Option<String>,
     sandbox_id: String,
     guest_home: String,
     dot_env: Option<String>,
@@ -1405,6 +1769,9 @@ struct GuestRuntime {
     _mcp_gw: Option<bridge::BridgeHandle>,
     _git_sign: Option<bridge::BridgeHandle>,
     _kube: Option<bridge::BridgeHandle>,
+    _kube_watcher: Option<KubeSeedWatcher>,
+    _orca_bot_rpc: Option<bridge::UdsBridgeHandle>,
+    _orca_bot_mcp: Option<bridge::BridgeHandle>,
     _local_forwards: Vec<bridge::BridgeHandle>,
 }
 
@@ -1417,6 +1784,8 @@ fn start_bridges_and_seed() -> Result<GuestRuntime, String> {
     let mcp_gw_upstream = mcp_gateway_upstream_from_env()?;
     let git_sign_upstream = git_sign_upstream_from_env()?;
     let kube_upstream = kube_upstream_from_env()?;
+    let orca_bot_rpc_upstream = orca_bot_rpc_upstream_from_env()?;
+    let orca_bot_mcp_upstream = orca_bot_mcp_upstream_from_env()?;
     let allow_userns = allow_userns_from_env()?;
     let debug = debug_from_env();
     let proxy_port: u16 = match env::var("GSHELL_PROXY_PORT") {
@@ -1488,6 +1857,60 @@ fn start_bridges_and_seed() -> Result<GuestRuntime, String> {
         None
     };
 
+    let (
+        orca_bot_rpc_handle,
+        orca_bot_mcp_handle,
+        orca_bot_cli,
+        orca_bot_user_data_path,
+        orca_bot_bin_dir,
+        orca_bot_real_cli,
+    ) = if let Some(rpc_up) = orca_bot_rpc_upstream {
+        let bot_root = orca_bot_root_dir(&sandbox_id);
+        let sock_dir = bot_root.join("sock");
+        let userdata_dir = bot_root.join("userdata");
+        let bin_dir = bot_root.join("bin");
+        let sock_path = sock_dir.join("orca.sock");
+        let rpc_handle = bridge::spawn_uds_bridge(
+            sock_path.clone(),
+            rpc_up,
+            hmac_secret.clone(),
+            secure_channel::PURPOSE_ORCA_BOT_RPC,
+            debug,
+        )?;
+        let mcp_handle = if let Some(mcp_up) = orca_bot_mcp_upstream {
+            Some(bridge::spawn_mcp_bridge(McpLocalBridgeConfig {
+                listen_addr: "127.0.0.1:0".to_string(),
+                upstream: mcp_up,
+                hmac_secret: hmac_secret.clone(),
+                purpose: secure_channel::PURPOSE_ORCA_BOT_MCP,
+                debug,
+            })?)
+        } else {
+            None
+        };
+        let rt_id = env::var("GSHELL_ORCA_BOT_RUNTIME_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "gshell-orca-bot".to_string());
+        write_orca_bot_runtime_json(&userdata_dir, &rt_id, &sock_path)?;
+        let guest_bin =
+            env::current_exe().unwrap_or_else(|_| PathBuf::from("/run/gshell/gshell-guest"));
+        let tramp = write_orca_bot_trampoline(&bin_dir, &userdata_dir, &guest_bin)?;
+        let real_cli = env::var("GSHELL_ORCA_REAL_CLI")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        (
+            Some(rpc_handle),
+            mcp_handle,
+            Some(tramp.to_string_lossy().into_owned()),
+            Some(userdata_dir.to_string_lossy().into_owned()),
+            Some(bin_dir.to_string_lossy().into_owned()),
+            real_cli,
+        )
+    } else {
+        (None, None, None, None, None, None)
+    };
+
     let mut local_forwards = Vec::new();
     if let Ok(raw_forwards) = env::var("GSHELL_LOCAL_FORWARDS") {
         for fwd_port in parse_local_forward_ports(&raw_forwards, proxy_port) {
@@ -1528,14 +1951,28 @@ fn start_bridges_and_seed() -> Result<GuestRuntime, String> {
         git_sign_format.as_deref(),
         debug,
     );
-    let kubeconfig_path = kube_bridge_handle.as_ref().and_then(|h| {
-        seed_guest_kubeconfig(
-            Path::new(&guest_home),
-            Path::new(GUEST_KUBECONFIG_SEED),
-            h.local_addr().port(),
-            debug,
-        )
-    });
+    let (kubeconfig_path, kube_watcher) = if let Some(ref h) = kube_bridge_handle {
+        let port = h.local_addr().port();
+        let home_pb = PathBuf::from(&guest_home);
+        let live_seed = Path::new(GUEST_KUBECONFIG_LIVE_SEED);
+        let live_dir = Path::new(GUEST_KUBECONFIG_LIVE_DIR);
+        let legacy_seed = Path::new(GUEST_KUBECONFIG_SEED);
+        if live_dir.is_dir() {
+            let seeded = seed_guest_kubeconfig(&home_pb, live_seed, port, debug);
+            let watcher =
+                KubeSeedWatcher::spawn(home_pb.clone(), live_seed.to_path_buf(), port, debug);
+            let kc_path = seeded
+                .or_else(|| Some(home_pb.join(".kube/config").to_string_lossy().into_owned()));
+            (kc_path, Some(watcher))
+        } else {
+            (
+                seed_guest_kubeconfig(&home_pb, legacy_seed, port, debug),
+                None,
+            )
+        }
+    } else {
+        (None, None)
+    };
 
     if let Some(ref dot_raw) = dot_env {
         let trimmed = dot_raw.trim();
@@ -1559,6 +1996,9 @@ fn start_bridges_and_seed() -> Result<GuestRuntime, String> {
     let git_sign_local_addr = git_sign_bridge_handle
         .as_ref()
         .map(|h| h.local_addr().to_string());
+    let orca_bot_mcp_local_addr = orca_bot_mcp_handle
+        .as_ref()
+        .map(|h| h.local_addr().to_string());
     let enable_keyring = env::var("GSHELL_ENABLE_KEYRING").as_deref() == Ok("1");
 
     Ok(GuestRuntime {
@@ -1567,6 +2007,11 @@ fn start_bridges_and_seed() -> Result<GuestRuntime, String> {
         mcp_gw_local_addr,
         git_sign_local_addr,
         kubeconfig_path,
+        orca_bot_cli,
+        orca_bot_user_data_path,
+        orca_bot_bin_dir,
+        orca_bot_mcp_local_addr,
+        orca_bot_real_cli,
         sandbox_id,
         guest_home,
         dot_env,
@@ -1577,6 +2022,9 @@ fn start_bridges_and_seed() -> Result<GuestRuntime, String> {
         _mcp_gw: mcp_gw_bridge_handle,
         _git_sign: git_sign_bridge_handle,
         _kube: kube_bridge_handle,
+        _kube_watcher: kube_watcher,
+        _orca_bot_rpc: orca_bot_rpc_handle,
+        _orca_bot_mcp: orca_bot_mcp_handle,
         _local_forwards: local_forwards,
     })
 }
@@ -1598,6 +2046,7 @@ fn spawn_and_wait_guest_child(
     dot_env: Option<&str>,
     allow_userns: bool,
     enable_keyring: bool,
+    orca_bot: OrcaBotChildEnv<'_>,
 ) -> Result<i32, String> {
     if let Some(wd) = workdir {
         env::set_current_dir(&wd)
@@ -1637,6 +2086,27 @@ fn spawn_and_wait_guest_child(
     if let Some(kc) = kubeconfig_path {
         command.env("KUBECONFIG", kc);
         command.env("KUBECACHEDIR", "/tmp/kube-cache");
+    }
+    if let Some(cli) = orca_bot.cli_command {
+        command.env("ORCA_CLI_COMMAND", cli);
+    }
+    if let Some(udp) = orca_bot.user_data_path {
+        command.env("ORCA_USER_DATA_PATH", udp);
+        if env::var_os("ORCA_RUNTIME_SOURCE_PROFILE_PATH").is_some_and(|v| !v.is_empty()) {
+            command.env("ORCA_RUNTIME_SOURCE_PROFILE_PATH", udp);
+        }
+    }
+    if let Some(addr) = orca_bot.mcp_local_addr {
+        command.env("GSHELL_ORCA_BOT_MCP_LOCAL_ADDR", addr);
+    }
+    if let Some(rc) = orca_bot.real_cli {
+        command.env("GSHELL_ORCA_REAL_CLI", rc);
+    }
+    if let Some(bin_dir) = orca_bot.bin_dir {
+        command.env(
+            "PATH",
+            prepend_path(env::var_os("PATH"), Path::new(bin_dir)),
+        );
     }
     command.env("HTTP_PROXY", proxy_url);
     command.env("HTTPS_PROXY", proxy_url);
@@ -1739,6 +2209,7 @@ fn run() -> Result<i32, String> {
         }
         GuestMode::McpStdio { addr, server } => run_mcp_stdio(addr, server),
         GuestMode::GitSign { args } => run_git_sign(&args),
+        GuestMode::OrcaBotMcp { args } => run_orca_bot_mcp(&args),
         GuestMode::PersistInit => {
             use std::os::unix::fs::PermissionsExt;
 
@@ -1778,6 +2249,21 @@ fn run() -> Result<i32, String> {
             if let Some(ref kc) = rt.kubeconfig_path {
                 pairs.push(("KUBECONFIG", kc.clone()));
                 pairs.push(("KUBECACHEDIR", "/tmp/kube-cache".to_string()));
+            }
+            if let Some(ref cli) = rt.orca_bot_cli {
+                pairs.push(("ORCA_CLI_COMMAND", cli.clone()));
+            }
+            if let Some(ref udp) = rt.orca_bot_user_data_path {
+                pairs.push(("ORCA_USER_DATA_PATH", udp.clone()));
+            }
+            if let Some(ref bd) = rt.orca_bot_bin_dir {
+                pairs.push(("GSHELL_ORCA_BOT_BIN_DIR", bd.clone()));
+            }
+            if let Some(ref addr) = rt.orca_bot_mcp_local_addr {
+                pairs.push(("GSHELL_ORCA_BOT_MCP_LOCAL_ADDR", addr.clone()));
+            }
+            if let Some(ref rc) = rt.orca_bot_real_cli {
+                pairs.push(("GSHELL_ORCA_REAL_CLI", rc.clone()));
             }
             write_session_env(Path::new(GUEST_SESSION_ENV_PATH), &pairs)?;
             fs::write(GUEST_PERSIST_READY_PATH, b"ready\n")
@@ -1837,6 +2323,13 @@ fn run() -> Result<i32, String> {
                 lookup("GSHELL_SANDBOX_DOT"),
                 allow_userns,
                 enable_keyring,
+                OrcaBotChildEnv {
+                    cli_command: lookup("ORCA_CLI_COMMAND"),
+                    user_data_path: lookup("ORCA_USER_DATA_PATH"),
+                    bin_dir: lookup("GSHELL_ORCA_BOT_BIN_DIR"),
+                    mcp_local_addr: lookup("GSHELL_ORCA_BOT_MCP_LOCAL_ADDR"),
+                    real_cli: lookup("GSHELL_ORCA_REAL_CLI"),
+                },
             )
         }
         GuestMode::Init { workdir, cmd, args } => {
@@ -1857,6 +2350,13 @@ fn run() -> Result<i32, String> {
                 rt.dot_env.as_deref(),
                 rt.allow_userns,
                 rt.enable_keyring,
+                OrcaBotChildEnv {
+                    cli_command: rt.orca_bot_cli.as_deref(),
+                    user_data_path: rt.orca_bot_user_data_path.as_deref(),
+                    bin_dir: rt.orca_bot_bin_dir.as_deref(),
+                    mcp_local_addr: rt.orca_bot_mcp_local_addr.as_deref(),
+                    real_cli: rt.orca_bot_real_cli.as_deref(),
+                },
             )
         }
     }
@@ -2535,6 +3035,144 @@ mod tests {
                 & 0o777,
             0o700
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_kube_seed_watcher_refreshes_config_on_atomic_rename() {
+        let base = env::temp_dir().join(format!("gshell-guest-kube-watch-{}", unsafe { getpid() }));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let seed_dir = base.join("seed");
+        fs::create_dir_all(&home).expect("mkdir home");
+        fs::create_dir_all(&seed_dir).expect("mkdir seed");
+        let seed = seed_dir.join("kubeconfig.seed");
+        fs::write(
+            &seed,
+            "apiVersion: v1\nkind: Config\ncontexts:\n  - name: dal2alpha\n    context:\n      server: \"http://127.0.0.1:__GSHELL_KUBE_PORT__/ctx/dal2alpha\"\n",
+        )
+        .expect("write initial seed");
+        let dst = PathBuf::from(seed_guest_kubeconfig(&home, &seed, 43210, false).expect("init"));
+        let watcher = KubeSeedWatcher::spawn(home.clone(), seed.clone(), 43210, false);
+
+        thread::sleep(Duration::from_millis(50));
+        let tmp = seed_dir.join(".kubeconfig.seed.tmp");
+        fs::write(
+            &tmp,
+            "apiVersion: v1\nkind: Config\ncontexts:\n  - name: do-ric1-beta\n    context:\n      server: \"http://127.0.0.1:__GSHELL_KUBE_PORT__/ctx/do-ric1-beta\"\n",
+        )
+        .expect("write updated seed");
+        fs::rename(&tmp, &seed).expect("atomic rename");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut updated = String::new();
+        while Instant::now() < deadline {
+            updated = fs::read_to_string(&dst).unwrap_or_default();
+            if updated.contains("do-ric1-beta") && updated.contains("43210") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        drop(watcher);
+        assert!(
+            updated.contains("do-ric1-beta") && updated.contains("43210"),
+            "{updated}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_orca_bot_runtime_json_trampoline_and_mcp_roundtrip() {
+        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = PathBuf::from(format!("/tmp/gb-guest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let sock = base.join("sock").join("orca.sock");
+        let udp = base.join("userdata");
+        let bin = base.join("bin");
+
+        let rt_path = write_orca_bot_runtime_json(&udp, "rt-abc", &sock).expect("write rt");
+        let rt_mode = fs::metadata(&rt_path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(rt_mode, 0o600);
+        let rt_txt = fs::read_to_string(&rt_path).expect("read rt");
+        assert!(rt_txt.contains("\"runtimeId\":\"rt-abc\""), "{rt_txt}");
+        assert!(rt_txt.contains("gshell-orca-bot-proxy"), "{rt_txt}");
+        assert!(
+            rt_txt.contains(&sock.to_string_lossy().into_owned()),
+            "{rt_txt}"
+        );
+
+        let tramp = write_orca_bot_trampoline(&bin, &udp, Path::new("/run/gshell/gshell-guest"))
+            .expect("write tramp");
+        let tramp_mode = fs::metadata(&tramp).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(tramp_mode, 0o755);
+        let tramp_txt = fs::read_to_string(&tramp).expect("read tramp");
+        assert!(tramp_txt.contains("--orca-bot-mcp"), "{tramp_txt}");
+        assert!(tramp_txt.contains("ORCA_CLI_HANDOFF="), "{tramp_txt}");
+        assert!(
+            tramp_txt.contains("ORCA_RUNTIME_SOURCE_PROFILE_PATH"),
+            "{tramp_txt}"
+        );
+
+        let parsed_pos = parse_orca_bot_mcp_args(&[
+            "mcp".to_string(),
+            "connect".to_string(),
+            "slack-1".to_string(),
+            "--agent".to_string(),
+            "claude".to_string(),
+            "--outside-workspace".to_string(),
+        ])
+        .expect("parse positional");
+        assert_eq!(
+            parsed_pos,
+            OrcaBotMcpArgs {
+                mode: "connect".to_string(),
+                id: "slack-1".to_string(),
+                agent: "claude".to_string(),
+                workspace: None,
+                outside_workspace: true,
+            }
+        );
+
+        let parsed_exec = parse_orca_bot_mcp_args(&[
+            "mcp".to_string(),
+            "exec".to_string(),
+            "--id=linear-2".to_string(),
+            "--agent=codex".to_string(),
+            "--workspace=ws-4".to_string(),
+        ])
+        .expect("parse exec flags");
+        assert_eq!(parsed_exec.mode, "exec");
+        assert_eq!(parsed_exec.id, "linear-2");
+        assert_eq!(parsed_exec.agent, "codex");
+        assert_eq!(parsed_exec.workspace.as_deref(), Some("ws-4"));
+
+        // Verify mock TCP roundtrip rejects ERR cleanly and accepts OK.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local_addr").to_string();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let line = read_line_bounded(&mut s, 4096).expect("read");
+            assert!(line.contains("\"mode\":\"connect\""), "{line}");
+            assert!(line.contains("\"id\":\"slack-1\""), "{line}");
+            s.write_all(b"ERR denied\n").expect("write");
+            s.flush().expect("flush");
+        });
+        let err = run_orca_bot_mcp_with_addr(
+            &addr,
+            &[
+                "mcp".to_string(),
+                "connect".to_string(),
+                "slack-1".to_string(),
+                "--agent".to_string(),
+                "claude".to_string(),
+            ],
+        )
+        .expect_err("expected ERR rejection");
+        assert!(err.contains("ERR denied"), "{err}");
+        srv.join().expect("join");
+
         let _ = fs::remove_dir_all(&base);
     }
 }
