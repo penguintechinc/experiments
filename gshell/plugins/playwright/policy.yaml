@@ -36,6 +36,8 @@ mcp_servers:
     args:
     - -y
     - "@playwright/mcp"
+    - --browser
+    - chromium
     - --headless
     - --no-sandbox
     env_pass_through:
