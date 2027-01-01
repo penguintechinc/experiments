@@ -30,7 +30,7 @@ wrapper_scripts:
   content: |
     #!/bin/sh
     set -eu
-    browser="${1:-chromium}"
+    browser="${1:-chromium-headless-shell}"
     if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
       browsers_dir="$PLAYWRIGHT_BROWSERS_PATH"
     elif [ -w /opt/ms-playwright ] || { [ ! -e /opt/ms-playwright ] && [ -w /opt ]; }; then
