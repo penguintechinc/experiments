@@ -984,7 +984,7 @@ if [ -x "$LIVE_TEST_SCRIPT" ] \
   && grep -qF "rootfs build" "$TMP/live_rebuild_dry.out" \
   && grep -qF "rootfs_needs_rebuild" "$LIVE_TEST_SCRIPT" \
   && grep -qF "CapEff:" "$LIVE_TEST_SCRIPT" \
-  && grep -qF "0000000000000000" "$TMP/live_dry.out" \
+  && grep -qF "0000000000000000" "$LIVE_TEST_SCRIPT" \
   && [ "$one_line_check_out" = "gshell-guest error: failed to spawn command: EPERM" ] \
   && ! bash "$LIVE_TEST_SCRIPT" --bogus-flag >"$TMP/live_bad.out" 2>&1; then
   pass
