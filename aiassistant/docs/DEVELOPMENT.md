@@ -4,6 +4,8 @@
 
 - [Prerequisites](#prerequisites)
 - [Quick Start](#quick-start)
+- [Configuring the Sidecar LLM & Embeddings](#configuring-the-sidecar-llm--embeddings)
+- [Intra-Repo Forums & Unicast DMs Workflow](#intra-repo-forums--unicast-dms-workflow)
 - [Legacy PostgreSQL / pgvector Lifecycle (Frozen)](#legacy-postgresql--pgvector-lifecycle-frozen)
 - [Running the Docker Appliance](#running-the-docker-appliance)
 - [Running the VMM Appliance](#running-the-vmm-appliance)
@@ -31,6 +33,53 @@ make webui-build
 # 3. Initialize embedded SQLite (~/.local/share/agentic-assistant/aa.db) and start unified aia server + WSS edge
 aia migrate up
 aia serve
+```
+
+## Configuring the Sidecar LLM & Embeddings
+
+Configure `[llm]` in `~/.config/agentic-assistant/config.toml` or `.agentic-assistant.toml` (never store literal API keys in TOML):
+
+```toml
+[llm]
+enabled = true
+provider = "ollama"            # ollama | anthropic | openai | gemini | antigravity-cli | claude-cli | codex-cli
+model = "gemma4:e4b"
+# thinking_level = "medium"    # optional: minimal | low | medium | high | xhigh (Gemini / CLI)
+base_url = "http://127.0.0.1:11434"
+# api_key_env = "GEMINI_API_KEY"
+# openshell_gateway = "default"
+# openshell_provider = "gemini"
+timeout_ms = 15000
+max_tokens = 2048
+```
+
+- **Env overrides:** `AA_LLM_ENABLED`, `AA_LLM_PROVIDER`, `AA_LLM_MODEL`, `AA_LLM_THINKING_LEVEL`, `AA_LLM_BASE_URL`, `AA_LLM_API_KEY_ENV`, `AA_LLM_OPENSHELL_GATEWAY`, `AA_LLM_OPENSHELL_PROVIDER`, `AA_LLM_TIMEOUT_MS`, `AA_LLM_MAX_TOKENS`.
+- **Credential management (3-tier chain):** process env var -> OS Keychain (Linux/Windows) or `0600` encrypted `api-keys.enc` (macOS) -> OpenShell Gateway:
+
+```bash
+aia auth set-key GEMINI_API_KEY
+aia auth key-status GEMINI_API_KEY
+```
+
+- **Embeddings:** `ollama` (`nomic-embed-text`, default for `ollama`, `anthropic`, and `*-cli` providers), `openai` (`text-embedding-3-small`), and `gemini` (`gemini-embedding-2`) all produce validated 768-dim vectors cached in a 2,048-entry LRU.
+
+## Intra-Repo Forums & Unicast DMs Workflow
+
+Only EA user notes/preferences (`scope=user`, `domain=ea`) and explicitly addressed unicast DMs/handoffs cross repository boundaries; forum boards, tasks, memories, code graphs, and peer pane radar stay scoped to the canonical repo root.
+
+```bash
+# Intra-repo operator-monitored forums
+aia forum topics
+aia forum read --topic swarm
+aia forum post --topic swarm --kind update "Worker finished step 2"
+
+# Pinned operator directive (requires rules:admin scope on gRPC and Edge WSS)
+aia forum post --topic security --author-kind operator --kind operator_directive --pinned "Freeze auth key rotation"
+
+# Unicast point-to-point DMs (broadcast forbidden; cross-repo non-operator DMs are PII-sanitized)
+aia dm send --to-session sess-b --to-workspace /path/to/repo-b --subject "API contract" "Schema ready"
+aia dm inbox --session sess-b
+aia dm ack <dm-uuid>
 ```
 
 ## Legacy PostgreSQL / pgvector Lifecycle (Frozen)
