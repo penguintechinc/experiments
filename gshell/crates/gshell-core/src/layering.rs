@@ -1092,6 +1092,90 @@ pub fn merge_policy_values(mut base: Value, mut overlay: Value) -> Result<Value,
         }
     }
 
+    if let Some(pw_val) = ov_obj.remove("playwright") {
+        let mut pw_owned = pw_val;
+        let pw_ov = as_object_mut(&mut pw_owned, "policy overlay playwright")?;
+        let replace_all = pw_ov
+            .remove("replace")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let dedup_ports = |dst: &mut Map<String, Value>, add_val: Option<Value>| -> Result<(), String> {
+            let Some(val) = add_val else {
+                return Ok(());
+            };
+            let arr = val
+                .as_array()
+                .ok_or_else(|| "policy.playwright.allow_ports must be a list".to_string())?;
+            let mut merged: Vec<u64> = dst
+                .get("allow_ports")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_u64).collect())
+                .unwrap_or_default();
+            for item in arr {
+                let p = item.as_u64().ok_or_else(|| {
+                    "policy.playwright.allow_ports entries must be integers".to_string()
+                })?;
+                if !merged.contains(&p) {
+                    merged.push(p);
+                }
+            }
+            dst.insert(
+                "allow_ports".to_string(),
+                Value::Array(merged.into_iter().map(Value::from).collect()),
+            );
+            Ok(())
+        };
+        if replace_all {
+            let mut next_pw = pw_ov.clone();
+            for list_key in ["allow_cidrs", "allow_fqdns", "deny_cidrs"] {
+                if let Some(val) = next_pw.remove(list_key) {
+                    let mut tmp = Map::new();
+                    merge_unique_strings(
+                        &mut tmp,
+                        list_key,
+                        Some(val),
+                        &[],
+                        "policy.playwright",
+                    )?;
+                    if let Some(deduped) = tmp.remove(list_key) {
+                        next_pw.insert(list_key.to_string(), deduped);
+                    }
+                }
+            }
+            if let Some(ports_val) = next_pw.remove("allow_ports") {
+                dedup_ports(&mut next_pw, Some(ports_val))?;
+            }
+            if let Some(bins_val) = next_pw.remove("binaries") {
+                let mut tmp = Map::new();
+                merge_binary_rules(&mut tmp, Some(bins_val), "policy.playwright")?;
+                if let Some(deduped) = tmp.remove("binaries") {
+                    next_pw.insert("binaries".to_string(), deduped);
+                }
+            }
+            base_obj.insert("playwright".to_string(), Value::Object(next_pw));
+        } else {
+            let pw_entry = base_obj
+                .entry("playwright".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            let dst_pw = as_object_mut(pw_entry, "policy.playwright")?;
+            for list_key in ["allow_cidrs", "allow_fqdns", "deny_cidrs"] {
+                let add_list = pw_ov.remove(list_key);
+                if add_list.is_some() {
+                    merge_unique_strings(dst_pw, list_key, add_list, &[], "policy.playwright")?;
+                }
+            }
+            let add_ports = pw_ov.remove("allow_ports");
+            dedup_ports(dst_pw, add_ports)?;
+            let add_bins = pw_ov.remove("binaries");
+            if add_bins.is_some() {
+                merge_binary_rules(dst_pw, add_bins, "policy.playwright")?;
+            }
+            for (k, v) in pw_ov.iter() {
+                dst_pw.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
     for (k, v) in ov_obj.iter() {
         base_obj.insert(k.clone(), v.clone());
     }
@@ -1670,5 +1754,77 @@ git_credentials:
             serde_json::json!(["github.com"])
         );
         assert!(replaced["git_credentials"].get("deny_hosts").is_none());
+    }
+
+    #[test]
+    fn test_merge_policy_playwright_dedup_and_replace() {
+        let base = parse_yaml(
+            r#"
+version: 1
+playwright:
+  enabled: true
+  allow_cidrs:
+    - "127.0.0.0/8"
+  allow_fqdns:
+    - "localhost"
+  allow_ports:
+    - 80
+    - 443
+  deny_cidrs:
+    - "169.254.0.0/16"
+"#,
+        )
+        .expect("parse base");
+        let ov = parse_yaml(
+            r#"
+playwright:
+  allow_cidrs:
+    - "127.0.0.0/8"
+    - "::1/128"
+  allow_fqdns:
+    - "*.app.local"
+  allow_ports:
+    - 443
+    - 3000
+  deny_cidrs:
+    - "10.0.0.0/8"
+"#,
+        )
+        .expect("parse overlay");
+        let merged = merge_policy_values(base.clone(), ov).expect("merge playwright");
+        assert_eq!(
+            merged["playwright"]["allow_cidrs"],
+            serde_json::json!(["127.0.0.0/8", "::1/128"])
+        );
+        assert_eq!(
+            merged["playwright"]["allow_fqdns"],
+            serde_json::json!(["localhost", "*.app.local"])
+        );
+        assert_eq!(
+            merged["playwright"]["allow_ports"],
+            serde_json::json!([80, 443, 3000])
+        );
+        assert_eq!(
+            merged["playwright"]["deny_cidrs"],
+            serde_json::json!(["169.254.0.0/16", "10.0.0.0/8"])
+        );
+
+        let ov_replace = parse_yaml(
+            r#"
+playwright:
+  replace: true
+  enabled: true
+  allow_fqdns:
+    - "localhost"
+    - "localhost"
+"#,
+        )
+        .expect("parse replace");
+        let replaced = merge_policy_values(base, ov_replace).expect("replace playwright");
+        assert_eq!(
+            replaced["playwright"]["allow_fqdns"],
+            serde_json::json!(["localhost"])
+        );
+        assert!(replaced["playwright"].get("deny_cidrs").is_none());
     }
 }

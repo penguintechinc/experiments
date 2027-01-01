@@ -7,6 +7,7 @@ use crate::agent::AgentKind;
 use crate::yaml::{parse_yaml, to_yaml};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 
 /// Top-level OpenShell v1 policy manifest configuring sandbox isolation and egress.
@@ -51,6 +52,9 @@ pub struct PolicyManifest {
     /// Host-side HTTPS git credential proxy policy.
     #[serde(default)]
     pub git_credentials: GitCredentialPolicy,
+    /// Dedicated egress policy scoping Playwright/Chromium browser destinations (CIDRs, FQDNs, ports).
+    #[serde(default)]
+    pub playwright: PlaywrightPolicy,
 }
 
 impl Default for PolicyManifest {
@@ -71,6 +75,7 @@ impl Default for PolicyManifest {
             kubernetes: KubernetesPolicy::default(),
             orca_bot: OrcaBotPolicy::default(),
             git_credentials: GitCredentialPolicy::default(),
+            playwright: PlaywrightPolicy::default(),
         }
     }
 }
@@ -316,6 +321,36 @@ pub struct GitCredentialPolicy {
     /// When `true`, allows host `git credential fill` for non-GitHub allowlisted HTTPS hosts.
     #[serde(default)]
     pub allow_host_git_credential_fill: bool,
+}
+
+/// Dedicated egress policy scoping Playwright/Chromium browser destinations.
+///
+/// When `enabled` is `true`, browser binaries (Chromium, headless shell, Firefox,
+/// WebKit, `/ms-playwright/` executables, and any explicit `binaries` entries) are
+/// evaluated exclusively against this section — `deny_cidrs` always wins, `allow_ports`
+/// gates destination ports (defaulting to `80`/`443` when empty), and destinations
+/// must match `allow_cidrs` or `allow_fqdns` without falling through to general
+/// `network_policies`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlaywrightPolicy {
+    /// Enables dedicated Playwright/Chromium egress confinement when `true`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Permitted destination IP CIDRs or IP literals (e.g. `"127.0.0.0/8"`, `"::1/128"`).
+    #[serde(default)]
+    pub allow_cidrs: Vec<String>,
+    /// Permitted destination FQDNs or `*.domain.tld` wildcards (e.g. `"localhost"`).
+    #[serde(default)]
+    pub allow_fqdns: Vec<String>,
+    /// Permitted destination TCP ports (defaults to `[80, 443]` when empty).
+    #[serde(default)]
+    pub allow_ports: Vec<u16>,
+    /// Denied destination IP CIDRs, IP literals, or FQDNs (checked before allowlists).
+    #[serde(default)]
+    pub deny_cidrs: Vec<String>,
+    /// Optional explicit browser executable paths (in addition to standard browser basenames).
+    #[serde(default)]
+    pub binaries: Vec<BinaryRule>,
 }
 
 /// Validates a host pattern under `git_credentials.allow_hosts` / `deny_hosts`.
@@ -1305,7 +1340,127 @@ pub(crate) fn parse_upstream_url(raw: &str) -> Result<(String, String, u16, Stri
     Ok((scheme, host, port, base_path))
 }
 
-/// Validates an endpoint host pattern including `*.domain.tld` wildcard rules.
+/// Validates an IP literal or IPv4/IPv6 CIDR notation (`ip/prefix`).
+fn validate_cidr_or_ip(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw {
+        return Err("CIDR/IP must be non-empty without surrounding whitespace".to_string());
+    }
+    if let Some((ip_s, pfx_s)) = raw.split_once('/') {
+        let ip: IpAddr = ip_s
+            .parse()
+            .map_err(|_| format!("invalid IP address '{ip_s}' in CIDR '{raw}'"))?;
+        let pfx: u8 = pfx_s
+            .parse()
+            .map_err(|_| format!("invalid prefix length '{pfx_s}' in CIDR '{raw}'"))?;
+        let max_pfx = match ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        if pfx > max_pfx {
+            return Err(format!(
+                "CIDR '{raw}' prefix /{pfx} exceeds max /{max_pfx}"
+            ));
+        }
+        return Ok(());
+    }
+    raw.parse::<IpAddr>()
+        .map(|_| ())
+        .map_err(|_| format!("invalid IP literal '{raw}' (expected IP or IP/prefix CIDR)"))
+}
+
+/// Checks whether `target` IP string falls inside `pattern` (CIDR `ip/prefix` or IP literal).
+fn cidr_matches(pattern: &str, norm_target: &str) -> bool {
+    let Ok(target_ip) = norm_target.parse::<IpAddr>() else {
+        return false;
+    };
+    if let Some((ip_s, pfx_s)) = pattern.trim().split_once('/') {
+        let (Ok(net_ip), Ok(pfx)) = (ip_s.parse::<IpAddr>(), pfx_s.parse::<u8>()) else {
+            return false;
+        };
+        return match (net_ip, target_ip) {
+            (IpAddr::V4(net), IpAddr::V4(tgt)) if pfx <= 32 => {
+                let mask = if pfx == 0 {
+                    0u32
+                } else {
+                    !0u32 << (32 - pfx)
+                };
+                (u32::from(net) & mask) == (u32::from(tgt) & mask)
+            }
+            (IpAddr::V6(net), IpAddr::V6(tgt)) if pfx <= 128 => {
+                let mask = if pfx == 0 {
+                    0u128
+                } else {
+                    !0u128 << (128 - pfx)
+                };
+                (u128::from(net) & mask) == (u128::from(tgt) & mask)
+            }
+            _ => false,
+        };
+    }
+    pattern
+        .trim()
+        .parse::<IpAddr>()
+        .map(|ip| ip == target_ip)
+        .unwrap_or(false)
+}
+
+/// Returns `true` when `norm_host` is a loopback, private, link-local, or host-gateway address.
+fn is_private_or_loopback_target(norm_host: &str) -> bool {
+    if is_host_gateway_alias(norm_host)
+        || norm_host == "localhost"
+        || norm_host.ends_with(".localhost")
+    {
+        return true;
+    }
+    match norm_host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+        }
+        Ok(IpAddr::V6(v6)) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+                || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Returns `true` when `binary_path` identifies a Playwright-driven browser binary.
+fn is_playwright_binary(binary_path: Option<&str>, extra: &[BinaryRule]) -> bool {
+    let Some(raw) = binary_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if raw == "UNATTRIBUTED" {
+        return false;
+    }
+    if !extra.is_empty() && binary_matches(extra, Some(raw), true) {
+        return true;
+    }
+    let norm = canonicalize_usr_merge(raw);
+    if norm.contains("/ms-playwright/") {
+        return true;
+    }
+    let base = Path::new(&norm)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "chrome"
+            | "chrome-headless-shell"
+            | "chromium"
+            | "chromium-browser"
+            | "msedge"
+            | "firefox"
+            | "webkitwebprocess"
+            | "webkitnetworkprocess"
+    )
+}
+
+/// Validates an endpoint host pattern including `*.domain.tld` wildcard and CIDR rules.
 fn validate_host_pattern(host: &str) -> Result<(), String> {
     let trimmed = host.trim();
     if trimmed.is_empty() || trimmed != host {
@@ -1313,6 +1468,9 @@ fn validate_host_pattern(host: &str) -> Result<(), String> {
     }
     if host.chars().any(char::is_whitespace) {
         return Err(format!("host '{host}' must not contain whitespace"));
+    }
+    if host.contains('/') {
+        return validate_cidr_or_ip(host);
     }
     if host.contains('*') {
         let Some(rest) = host.strip_prefix("*.") else {
@@ -1350,6 +1508,9 @@ fn is_host_gateway_alias(norm_host: &str) -> bool {
 /// Checks whether a normalized target hostname matches a policy endpoint host pattern.
 fn host_matches(pattern: &str, norm_target: &str) -> bool {
     let norm_pattern = normalize_host(pattern);
+    if norm_pattern.contains('/') {
+        return cidr_matches(&norm_pattern, norm_target);
+    }
     if is_host_gateway_alias(&norm_pattern) && is_host_gateway_alias(norm_target) {
         return true;
     }
@@ -1975,6 +2136,39 @@ impl PolicyManifest {
             }
         }
 
+        for (idx, pat) in self.playwright.allow_cidrs.iter().enumerate() {
+            if let Err(msg) = validate_cidr_or_ip(pat) {
+                errors.push(format!("playwright.allow_cidrs[{idx}]: {msg}"));
+            }
+        }
+        for (idx, pat) in self.playwright.deny_cidrs.iter().enumerate() {
+            if let Err(msg) = validate_host_pattern(pat) {
+                errors.push(format!("playwright.deny_cidrs[{idx}]: {msg}"));
+            }
+        }
+        for (idx, pat) in self.playwright.allow_fqdns.iter().enumerate() {
+            if pat.contains('/') {
+                errors.push(format!(
+                    "playwright.allow_fqdns[{idx}] '{pat}' must be an FQDN or '*.domain.tld', not a CIDR (use playwright.allow_cidrs)"
+                ));
+            } else if let Err(msg) = validate_host_pattern(pat) {
+                errors.push(format!("playwright.allow_fqdns[{idx}]: {msg}"));
+            }
+        }
+        for (idx, &port) in self.playwright.allow_ports.iter().enumerate() {
+            if port == 0 {
+                errors.push(format!("playwright.allow_ports[{idx}] must be 1..=65535"));
+            }
+        }
+        for (idx, bin) in self.playwright.binaries.iter().enumerate() {
+            if !is_normalized_absolute_path(&bin.path) {
+                errors.push(format!(
+                    "playwright.binaries[{idx}] path '{}' must be a normalized absolute path without '..'",
+                    bin.path
+                ));
+            }
+        }
+
         for (field, list) in [
             ("orca_bot.allow_methods", &self.orca_bot.allow_methods),
             ("orca_bot.deny_methods", &self.orca_bot.deny_methods),
@@ -2204,6 +2398,59 @@ impl PolicyManifest {
                 matched_rule: None,
                 allow_private: false,
                 reason: "invalid_target".to_string(),
+            };
+        }
+
+        if self.playwright.enabled && is_playwright_binary(binary_path, &self.playwright.binaries) {
+            if self
+                .playwright
+                .deny_cidrs
+                .iter()
+                .any(|pat| host_matches(pat, &norm_host))
+            {
+                return EgressCheckResult {
+                    allowed: false,
+                    matched_rule: Some("playwright".to_string()),
+                    allow_private: false,
+                    reason: "playwright_denied".to_string(),
+                };
+            }
+            let port_allowed = if self.playwright.allow_ports.is_empty() {
+                port == 80 || port == 443
+            } else {
+                self.playwright.allow_ports.contains(&port)
+            };
+            if !port_allowed {
+                return EgressCheckResult {
+                    allowed: false,
+                    matched_rule: None,
+                    allow_private: false,
+                    reason: "playwright_port_not_allowed".to_string(),
+                };
+            }
+            let cidr_ok = self
+                .playwright
+                .allow_cidrs
+                .iter()
+                .any(|pat| cidr_matches(pat, &norm_host));
+            let fqdn_ok = self
+                .playwright
+                .allow_fqdns
+                .iter()
+                .any(|pat| host_matches(pat, &norm_host));
+            if cidr_ok || fqdn_ok {
+                return EgressCheckResult {
+                    allowed: true,
+                    matched_rule: Some("playwright".to_string()),
+                    allow_private: is_private_or_loopback_target(&norm_host),
+                    reason: "allowed".to_string(),
+                };
+            }
+            return EgressCheckResult {
+                allowed: false,
+                matched_rule: None,
+                allow_private: false,
+                reason: "playwright_no_matching_rule".to_string(),
             };
         }
 
@@ -3675,5 +3922,73 @@ kubernetes:
         assert!(is_valid_git_cred_host_pattern("*.corp.example"));
         assert!(git_cred_host_matches("*.corp.example", "git.corp.example"));
         assert!(!git_cred_host_matches("*.corp.example", "corp.example"));
+    }
+
+    #[test]
+    fn test_playwright_policy_cidrs_fqdns_and_browser_isolation() {
+        let yaml = r#"
+version: 1
+network_policies:
+  github:
+    name: github
+    endpoints:
+      - host: api.github.com
+        port: 443
+playwright:
+  enabled: true
+  allow_cidrs:
+    - "127.0.0.0/8"
+    - "::1/128"
+    - "203.0.113.0/24"
+  allow_fqdns:
+    - "localhost"
+    - "host.gshell.internal"
+    - "*.app.local"
+  allow_ports:
+    - 80
+    - 443
+    - 3000
+    - 5173
+  deny_cidrs:
+    - "169.254.0.0/16"
+    - "10.0.0.0/8"
+    - "192.168.0.0/16"
+"#;
+        let manifest = PolicyManifest::from_yaml_str(yaml).expect("parse playwright policy");
+        manifest.validate().expect("validate playwright policy");
+
+        let browser = Some("/opt/ms-playwright/chromium_headless_shell-1140/chrome-headless-shell-linux64/chrome-headless-shell");
+        let chromium_wrapper = Some("/usr/local/bin/chromium");
+        let curl = Some("/usr/bin/curl");
+
+        // Loopback CIDR & FQDN allowed with allow_private=true.
+        let lo = manifest.check_egress("127.0.0.1", 3000, browser, true);
+        assert!(lo.allowed && lo.allow_private && lo.matched_rule.as_deref() == Some("playwright"));
+        let lo6 = manifest.check_egress("::1", 5173, chromium_wrapper, true);
+        assert!(lo6.allowed && lo6.allow_private);
+        let fqdn = manifest.check_egress("web.app.local", 443, browser, true);
+        assert!(fqdn.allowed && !fqdn.allow_private);
+        let pub_ip = manifest.check_egress("203.0.113.42", 80, browser, true);
+        assert!(pub_ip.allowed && !pub_ip.allow_private);
+
+        // Deny CIDRs (IMDS / RFC1918) always blocked.
+        let imds = manifest.check_egress("169.254.169.254", 80, browser, true);
+        assert!(!imds.allowed && imds.reason == "playwright_denied");
+        let lan = manifest.check_egress("10.1.2.3", 3000, browser, true);
+        assert!(!lan.allowed && lan.reason == "playwright_denied");
+
+        // Disallowed port blocked.
+        let bad_port = manifest.check_egress("127.0.0.1", 22, browser, true);
+        assert!(!bad_port.allowed && bad_port.reason == "playwright_port_not_allowed");
+
+        // Browser cannot inherit general network_policies (e.g. api.github.com).
+        let gh_from_browser = manifest.check_egress("api.github.com", 443, browser, true);
+        assert!(!gh_from_browser.allowed && gh_from_browser.reason == "playwright_no_matching_rule");
+
+        // Non-browser binary still uses normal network_policies and does NOT get playwright allow_cidrs.
+        let gh_from_curl = manifest.check_egress("api.github.com", 443, curl, true);
+        assert!(gh_from_curl.allowed);
+        let pw_from_curl = manifest.check_egress("203.0.113.42", 80, curl, true);
+        assert!(!pw_from_curl.allowed);
     }
 }
