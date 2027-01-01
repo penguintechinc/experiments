@@ -984,7 +984,7 @@ if [ -x "$LIVE_TEST_SCRIPT" ] \
   && grep -qF "rootfs build" "$TMP/live_rebuild_dry.out" \
   && grep -qF "rootfs_needs_rebuild" "$LIVE_TEST_SCRIPT" \
   && grep -qF "CapEff:" "$LIVE_TEST_SCRIPT" \
-  && grep -qF "0000000000000000" "$LIVE_TEST_SCRIPT" \
+  && grep -qF "0000000000000000" "$TMP/live_dry.out" \
   && [ "$one_line_check_out" = "gshell-guest error: failed to spawn command: EPERM" ] \
   && ! bash "$LIVE_TEST_SCRIPT" --bogus-flag >"$TMP/live_bad.out" 2>&1; then
   pass
@@ -1690,21 +1690,21 @@ if [ -n "$GSHELL_TEST_BIN" ]; then
   mkdir -p "$MKT_CFG" "$MKT_BIN" "$MKT_DIST" "$MKT_HOME"
   printf 'version: 1\n' > "$MKT_CFG/agent-policy.yaml"
   mapfile -t ALL_PLUGINS < <(find "$REPO_ROOT/plugins" -mindepth 1 -maxdepth 1 -type d | sort)
-  [ "${#ALL_PLUGINS[@]}" -eq 24 ] || fail "expected 24 bundled plugins, found ${#ALL_PLUGINS[@]}"
+  [ "${#ALL_PLUGINS[@]}" -eq 25 ] || fail "expected 25 bundled plugins, found ${#ALL_PLUGINS[@]}"
   if env -i HOME="$MKT_HOME" PATH="$TOOLS_BIN:/usr/bin:/bin" GSHELL_CONFIG_DIR="$MKT_CFG" \
       GSHELL_BUILTIN_MARKETPLACE_DIR="$REPO_ROOT" \
       "$GSHELL_TEST_BIN" plugin validate "${ALL_PLUGINS[@]}" --json >"$TMP/plug_val.json" 2>&1 \
     && python3 - "$TMP/plug_val.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
-assert d["examined"] == 24, d
+assert d["examined"] == 25, d
 assert d["failures"] == 0, d
 PY
   then
     pass
   else
     cat "$TMP/plug_val.json" >&2
-    fail "gshell plugin validate failed across 24 bundled plugins"
+    fail "gshell plugin validate failed across 25 bundled plugins"
   fi
 
   if env -i HOME="$MKT_HOME" PATH="$TOOLS_BIN:/usr/bin:/bin" GSHELL_CONFIG_DIR="$MKT_CFG" \
@@ -1716,8 +1716,8 @@ from pathlib import Path
 d = json.load(open(sys.argv[1]))
 dist = Path(sys.argv[2])
 assert d["requested_targets"] == ["linux/amd64", "linux/arm64", "windows/amd64", "windows/arm64", "macos/arm64"], d
-# 22 cross-platform (5 each = 110) + windows-host (4) + macos-homebrew (1) = 115 artifacts, 5 skipped
-assert len(d["artifacts"]) == 115, len(d["artifacts"])
+# 23 cross-platform (5 each = 115) + windows-host (4) + macos-homebrew (1) = 120 artifacts, 5 skipped
+assert len(d["artifacts"]) == 120, len(d["artifacts"])
 assert d["skipped_unsupported"] == 5, d["skipped_unsupported"]
 assert (dist / "SHA256SUMS.txt").is_file()
 assert (dist / "build-manifest.json").is_file()
