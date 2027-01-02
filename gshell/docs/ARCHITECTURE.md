@@ -1,5 +1,8 @@
 # gshell Architecture, Configuration & CLI Reference
 
+> [!NOTE]
+> **Roadmap:** `gshell` is being merged into **`penguind`** as its **`ai-sandbox`** module in the near future.
+
 ## Table of Contents
 
 - [System Overview](#system-overview)

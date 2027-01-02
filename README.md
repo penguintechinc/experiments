@@ -14,7 +14,7 @@ Self-contained prototypes and sandboxes from Penguin Tech Inc. Active projects l
 |---|---|---|
 | **`aiassistant/`** | Cross-harness AI Executive Assistant, Kanban/TPM, and code-graph sidecar with Code-Mode MCP, Edge WSS, and native 5-harness plugins. | [README](aiassistant/README.md) · [docs/](aiassistant/docs/) |
 | **`current-urlshortener/`** | Multi-tenant URL shortener and link management platform with analytics and Kubernetes deployment. | [README](current-urlshortener/README.md) · [docs/](current-urlshortener/docs/) |
-| **`gshell/`** | VM-less gVisor (`runsc` / `sentrydarwin`) agent sandbox: `<80ms` startup, `0 MB` idle RAM, HMAC/TLS-SNI egress proxy, MCP gateway, kube/git proxies, and Orca plugin. | [README](gshell/README.md) · [docs/](gshell/docs/) |
+| **`gshell/`** | VM-less gVisor (`runsc` / `sentrydarwin`) agent sandbox: `<80ms` startup, `0 MB` idle RAM, HMAC/TLS-SNI egress proxy, MCP gateway, kube/git proxies, and Orca plugin. *(Being merged into `penguind` as the `ai-sandbox` module in the near future.)* | [README](gshell/README.md) · [docs/](gshell/docs/) |
 | **`gvisor-windows-sandbox/`** | Windows 11 (`amd64`/`arm64`) + WSL2/WSL3 launcher (`gwshell`) running native `.cmd`/`.exe` and Linux agents inside `gshell` with Credential Manager secret bridging. | [README](gvisor-windows-sandbox/README.md) · [docs/](gvisor-windows-sandbox/docs/) |
 
 ## Archived / No Longer Maintained
