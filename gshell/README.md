@@ -1,5 +1,8 @@
 # gshell — gVisor Agent Sandbox
 
+> [!NOTE]
+> **Roadmap:** This experiment is being merged into **`penguind`** as its **`ai-sandbox`** module in the near future.
+
 **gshell** is a VM-less, userspace-kernel sandbox for AI coding agents (**Claude Code**, **Codex**, **Antigravity / `agy`**, **OpenCode**, and **Hermes**) using `runsc` (`systrap` + Gofer) on Linux and `sentrydarwin` (`hvf` + Seatbelt) on Apple Silicon macOS, paired with an HMAC/TLS-SNI/SSRF egress proxy (`gshelld`) and host-side MCP/kube/git proxies.
 
 ## Table of Contents
@@ -46,7 +49,7 @@ Launch sandboxes from any shell with `gclaude`, `gcodex`, `gagy`, or `gopencode`
 - **Zero-Secret Guest Execution:** `.kube`, GPG/SSH signing keys, GitHub HTTPS tokens, OAuth2 tokens, and Orca bot tokens stay on the host behind encrypted `GSHELL_ENC_V1` proxies (`gshell kube`, `git_sign`, `git_cred`, `mcp_servers:`, `orca_bot:`).
 - **Live Hot-Reload & Upgrades:** `gshell daemon reload` hot-swaps policies, MCPs, and `/run/gshell/kube-seed` kubeconfigs across running sandboxes with zero downtime; `gshell upgrade` and `gshell clean` manage outdated or exited sandboxes.
 - **Worktree-Aware Isolation:** Auto-mounts enclosing git repos, worktree common `.git`, and parent repos (`--git-parent-repo <rw|ro|none>`) with read-only `.git/hooks` and secret-file masks.
-- **Cross-Platform Plugin Marketplace:** `gshell plugin` & `gshell harness` ship 24 bundled plugins across `linux/{amd64,arm64}`, `windows/{amd64,arm64}`, and `macos/arm64`, with optional `host` vs `os` (Landlock/Seatbelt) MCP isolation (`gshell mcp isolate`) and inline tool allow/deny gating.
+- **Cross-Platform Plugin Marketplace:** `gshell plugin` & `gshell harness` ship 25 bundled plugins (including `playwright` for headless Chromium testing) across `linux/{amd64,arm64}`, `windows/{amd64,arm64}`, and `macos/arm64`, with optional `host` vs `os` (Landlock/Seatbelt) MCP isolation (`gshell mcp isolate`) and inline tool allow/deny gating.
 - **Hermes & Optional Add-ons:** `make hermes` runs persistent Hermes sessions (`gshell session ls|stop|clean`); opt-in `make firecrawl` and `make safe-docker` extend `safe-fetch` with JS rendering and rootless `runsc` containers.
 
 ## Documentation

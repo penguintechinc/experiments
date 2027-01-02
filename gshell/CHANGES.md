@@ -2,6 +2,7 @@
 
 ## Table of Contents
 
+- [Unreleased — Playwright Plugin, Browser Egress Policy & Daemon Update Fixes](#unreleased--playwright-plugin-browser-egress-policy--daemon-update-fixes)
 - [Unreleased — Host-Side Git Credential Proxy, Worktree Parent Mount & Orca Bot Bridge](#unreleased--host-side-git-credential-proxy-worktree-parent-mount--orca-bot-bridge)
 - [Unreleased — Kube Proxy, Google Workspace MCP, Persistent Hermes & Plugin Marketplace](#unreleased--kube-proxy-google-workspace-mcp-persistent-hermes--plugin-marketplace)
 - [Unreleased — Rustup Host-Proxied Mode](#unreleased--rustup-host-proxied-mode)
@@ -9,6 +10,12 @@
 - [Unreleased — Optional Safe Docker (Linux, Local Only)](#unreleased--optional-safe-docker-linux-local-only)
 - [Unreleased — Optional Firecrawl Rendering](#unreleased--optional-firecrawl-rendering)
 - [v0.1.0 — Initial gVisor Sandbox & Safe-Fetch MCP Implementation](#v010--initial-gvisor-sandbox--safe-fetch-mcp-implementation)
+
+## Unreleased — Playwright Plugin, Browser Egress Policy & Daemon Update Fixes
+
+- **Bundled `playwright` plugin (`plugins/playwright/`, 25 total bundled plugins)**: adds Playwright (`pip` + `npm`), `@playwright/mcp` (`--browser chromium --headless --no-sandbox` under `os` isolation restricted to loopback dev ports `3000, 4173, 5173, 8000, 8080, 8888`), Ubuntu 24.04 Chromium runtime `apt` dependencies, `/usr/local/bin/playwright-install-browser` (defaulting to `chromium-headless-shell`), `/usr/local/bin/chromium` (passing `--no-sandbox` inside `GSHELL_SANDBOX=1`), an optional read-only mount of `~/.cache/ms-playwright` → `/opt/ms-playwright`, and installer CDN rules (`cdn.playwright.dev`, `playwright*.azureedge.net`, `storage.googleapis.com`, `playwright.download.prss.microsoft.com`).
+- **Dedicated `playwright:` browser egress policy (`policy.rs`, `layering.rs`)**: adds `PlaywrightPolicy` (`enabled`, `allow_cidrs`, `allow_fqdns`, `allow_ports`, `deny_cidrs`, `binaries`) plus IPv4/IPv6 CIDR matching across `network_policies` and `playwright:`. Browser binaries (`chrome`, `chrome-headless-shell`, `chromium`, `firefox`, `WebKit*`, `/ms-playwright/*`) are evaluated exclusively against `playwright:` (`deny_cidrs` always wins) without falling through to general `network_policies`.
+- **Inode-preserving binary installs (`scripts/setup-gshell.sh`)**: `atomic_install()` skips replacing unchanged binaries via `cmp -s` so running `gshelld` does not become `(deleted)`, and `setup_service_linux()` restarts `penguintech-gshelld.service` whenever `gshell doctor` reports `WARN: running gshelld`.
 
 ## Unreleased — Host-Side Git Credential Proxy, Worktree Parent Mount & Orca Bot Bridge
 

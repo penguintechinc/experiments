@@ -7,6 +7,7 @@
   - [Google-Hosted Workspace MCP Servers (`google-workspace-mcp`)](#google-hosted-workspace-mcp-servers-google-workspace-mcp)
 - [Host-Side Kubernetes API Proxy (`gshell kube`)](#host-side-kubernetes-api-proxy-gshell-kube)
 - [Cross-Platform Plugin Marketplace (`gshell plugin` & `gshell harness`)](#cross-platform-plugin-marketplace-gshell-plugin--gshell-harness)
+  - [Playwright Browser Testing Plugin (`playwright`)](#playwright-browser-testing-plugin-playwright)
 - [Hermes Agent Integration (`make hermes`)](#hermes-agent-integration-make-hermes)
 - [Upgrading & Reloading Live Sandboxes](#upgrading--reloading-live-sandboxes)
 - [Host-Side Orca Bot Bridge (Bot Sessions Only)](#host-side-orca-bot-bridge-bot-sessions-only)
@@ -85,16 +86,24 @@ gshell plugin install kubernetes-nonprod-only
 
 ## Cross-Platform Plugin Marketplace (`gshell plugin` & `gshell harness`)
 
-`gshell` ships `.gshell-plugin/marketplace.json` + 24 bundled plugins under `plugins/` covering MCP servers, sandbox config fragments, profiles, meta-suites, and declarative agent harnesses (`claude`, `codex`, `agy`, `opencode`, `aider`, `goose`, `hermes`) targeting **`linux/amd64`, `linux/arm64`, `windows/amd64`, `windows/arm64`, and `macos/arm64`**.
+`gshell` ships `.gshell-plugin/marketplace.json` + 25 bundled plugins under `plugins/` covering MCP servers, sandbox config fragments, profiles, testing tools, and declarative agent harnesses (`claude`, `codex`, `agy`, `opencode`, `aider`, `goose`, `hermes`) targeting **`linux/amd64`, `linux/arm64`, `windows/amd64`, `windows/arm64`, and `macos/arm64`**.
 
 - **Security gates:** remote marketplaces require immutable 40-char commit SHAs or semver tags, plugins cannot downgrade isolation (`directfs: true`, `enforce_tls_sni: false`, `protect_git_hooks: false`, `remove_deny`, `git_parent_repo_mount: rw`, `allow_host_git_credential_fill: true`, etc.), binaries require 64-hex SHA-256 digests, `.mcp.json` rejects hardcoded secrets, and `gshell.disable-plugins` acts as an opt-out kill-switch.
 
 ```bash
 gshell plugin list --available --platform linux --arch amd64
-gshell plugin install harness-goose harness-hermes penguin-phone-a-friend
+gshell plugin install harness-goose harness-hermes penguin-phone-a-friend playwright
 gshell plugin build --all --out-dir dist-plugins
 gshell harness list
 ```
+
+### Playwright Browser Testing Plugin (`playwright`)
+
+`gshell plugin install playwright` installs headless browser testing support without exposing host LAN or cloud metadata:
+
+- **Tools & Browser (`tools.yaml`):** Installs Playwright (`pip` + `npm`), `@playwright/mcp`, Chromium runtime `apt` libraries, `/usr/local/bin/playwright-install-browser` (defaults to `chromium-headless-shell`), and `/usr/local/bin/chromium` (automatically passes `--no-sandbox` inside gVisor).
+- **Egress & Mounts (`policy.yaml`):** Optionally mounts `~/.cache/ms-playwright` read-only at `/opt/ms-playwright`, allows browser installer CDN redirects (`cdn.playwright.dev`, `playwright*.azureedge.net`, `storage.googleapis.com`, `playwright.download.prss.microsoft.com`) for non-browser processes, and confines browser binaries strictly via the `playwright:` policy section (`allow_cidrs`, `allow_fqdns`, `allow_ports`, `deny_cidrs`).
+- **MCP Server:** Registers `playwright` (`npx -y @playwright/mcp --browser chromium --headless --no-sandbox`) under `isolation.mode: os` with `allow_network: false`, `allow_loopback: true`, and `allow_tcp_ports: [3000, 4173, 5173, 8000, 8080, 8888]`.
 
 ## Hermes Agent Integration (`make hermes`)
 
